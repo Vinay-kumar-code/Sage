@@ -532,7 +532,7 @@ pub async fn send_chat_message(
             );
             state.pending_approvals.lock().expect("apr lock").insert(apr.id.clone(), apr.clone());
             let run = TaskRun {
-                id: run_id,
+                id: run_id.clone(),
                 session_id: payload.session_id.clone(),
                 title: format!("Save note to {filename}"),
                 source: "local".into(),
