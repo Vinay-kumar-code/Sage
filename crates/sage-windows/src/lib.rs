@@ -1,0 +1,591 @@
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use sysinfo::{Disks, Networks, System};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingSupport {
+    Direct,
+    Guided,
+    AdminRequired,
+    ManagedByPolicy,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowsSettingEntry {
+    pub id: String,
+    pub category: String,
+    pub label: String,
+    pub description: String,
+    pub support: SettingSupport,
+    pub settings_uri: String,
+    pub current_value: Option<String>,
+    pub rollback_value: Option<String>,
+    pub min_build: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsCoverageReport {
+    pub catalog_version: String,
+    pub total_entries: usize,
+    pub direct_count: usize,
+    pub guided_count: usize,
+    pub admin_required_count: usize,
+    pub managed_count: usize,
+    pub unavailable_count: usize,
+    pub direct_ratio_pct: f32,
+    pub target_pct: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppEntry {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub source: String, // "shortcut" | "alias" | "builtin"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppLaunchResult {
+    pub status: String, // "found" | "launched" | "chooser_required" | "not_found" | "blocked"
+    pub message: String,
+    pub matches: Vec<AppEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemStatusSnapshot {
+    pub sampled_at: String,
+    pub cpu_usage_pct: f32,
+    pub ram_used_gb: f64,
+    pub ram_total_gb: f64,
+    pub ram_usage_pct: f32,
+    pub disk_used_gb: f64,
+    pub disk_total_gb: f64,
+    pub battery_pct: Option<u8>,
+    pub battery_charging: Option<bool>,
+    pub battery_note: String,
+    pub active_interfaces: Vec<String>,
+    pub os_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MonitorInfo {
+    pub id: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub primary: bool,
+}
+
+pub fn build_settings_catalog() -> Vec<WindowsSettingEntry> {
+    let e = |id: &str, cat: &str, label: &str, desc: &str, support: SettingSupport, uri: &str, cur: Option<&str>| {
+        WindowsSettingEntry {
+            id: id.to_string(),
+            category: cat.to_string(),
+            label: label.to_string(),
+            description: desc.to_string(),
+            support,
+            settings_uri: uri.to_string(),
+            current_value: cur.map(String::from),
+            rollback_value: None,
+            min_build: 22000,
+        }
+    };
+    vec![
+        // Audio & Media
+        e("audio.output_volume", "Audio and media", "Output volume", "Adjust master speaker volume level (0–100%).", SettingSupport::Direct, "ms-settings:sound", None),
+        e("audio.output_mute", "Audio and media", "Mute output", "Toggle system audio mute.", SettingSupport::Direct, "ms-settings:sound", None),
+        e("audio.default_output", "Audio and media", "Default playback device", "Inspect or switch default output device.", SettingSupport::Guided, "ms-settings:sound", None),
+        e("audio.input_level", "Audio and media", "Microphone level", "Guide or adjust selected input gain.", SettingSupport::Direct, "ms-settings:sound-defaultinputproperties", None),
+        e("audio.volume_mixer", "Audio and media", "Per-app volume mixer", "Open Windows volume mixer.", SettingSupport::Guided, "ms-settings:apps-volume", None),
+        // Display
+        e("display.brightness", "Display", "Brightness", "Adjust internal panel brightness where supported.", SettingSupport::Direct, "ms-settings:display", None),
+        e("display.resolution_scale", "Display", "Resolution & scale", "Change display scale and resolution with rollback.", SettingSupport::Guided, "ms-settings:display", None),
+        e("display.night_light", "Display", "Night light", "Reduce blue light in evening hours.", SettingSupport::Guided, "ms-settings:nightlight", None),
+        // Personalization
+        e("personalization.theme_mode", "Personalization", "Windows light/dark mode", "Read or toggle Windows app theme mode independently of Sage accent.", SettingSupport::Direct, "ms-settings:personalization-colors", None),
+        e("personalization.accent", "Personalization", "Windows accent color", "Inspect OS accent color for optional matching.", SettingSupport::Direct, "ms-settings:colors", None),
+        e("personalization.wallpaper", "Personalization", "Wallpaper", "Open Windows background settings.", SettingSupport::Guided, "ms-settings:personalization-background", None),
+        e("personalization.taskbar", "Personalization", "Taskbar preferences", "Configure taskbar alignment and auto-hide.", SettingSupport::Guided, "ms-settings:taskbar", None),
+        // Connectivity
+        e("net.wifi", "Connectivity", "Wi-Fi", "Open Wi-Fi and known networks.", SettingSupport::Guided, "ms-settings:network-wifi", None),
+        e("net.bluetooth", "Connectivity", "Bluetooth & pairing", "Open Bluetooth devices and pairing.", SettingSupport::Guided, "ms-settings:bluetooth", None),
+        e("net.airplane", "Connectivity", "Airplane mode", "Open Airplane mode switch.", SettingSupport::Guided, "ms-settings:network-airplanemode", None),
+        e("net.vpn", "Connectivity", "VPN settings", "Manage configured VPN profiles.", SettingSupport::Guided, "ms-settings:network-vpn", None),
+        // Power and focus
+        e("power.mode", "Power and focus", "Power mode & battery", "Open power mode, sleep, and screen timeouts.", SettingSupport::Guided, "ms-settings:powersleep", None),
+        e("power.battery_saver", "Power and focus", "Battery saver", "Manage Windows energy saver thresholds.", SettingSupport::Guided, "ms-settings:batterysaver", None),
+        e("focus.dnd", "Power and focus", "Do not disturb", "Configure Windows notification quiet rules.", SettingSupport::Guided, "ms-settings:notifications", None),
+        // Input & accessibility
+        e("input.mouse", "Input and accessibility", "Mouse speed", "Open pointer speed settings.", SettingSupport::Direct, "ms-settings:mousetouchpad", None),
+        e("input.keyboard", "Input and accessibility", "Keyboard layouts", "Manage typing languages and layouts.", SettingSupport::Guided, "ms-settings:regionlanguage", None),
+        e("a11y.contrast", "Input and accessibility", "Contrast themes", "Open Windows high-contrast themes.", SettingSupport::Guided, "ms-settings:easeofaccess-highcontrast", None),
+        e("a11y.text_size", "Input and accessibility", "Text size", "Adjust OS text scaling.", SettingSupport::Guided, "ms-settings:easeofaccess-display", None),
+        e("a11y.captions", "Input and accessibility", "Live captions", "Open Windows captions and magnifier.", SettingSupport::Guided, "ms-settings:easeofaccess-closedcaptioning", None),
+        // Apps & system
+        e("apps.startup", "Applications and system", "Startup apps", "Review apps launched at sign-in.", SettingSupport::Guided, "ms-settings:startupapps", None),
+        e("apps.defaults", "Applications and system", "Default apps", "Choose default browser and file handlers.", SettingSupport::Guided, "ms-settings:defaultapps", None),
+        e("sys.storage", "Applications and system", "Storage", "Inspect disk usage and temporary files.", SettingSupport::Guided, "ms-settings:storagesense", None),
+        e("sys.update", "Applications and system", "Windows Update", "Check Windows Update status (admin may be needed).", SettingSupport::AdminRequired, "ms-settings:windowsupdate", None),
+        e("sys.datetime", "Applications and system", "Date, time & language", "Configure time zone and regional settings.", SettingSupport::Guided, "ms-settings:dateandtime", None),
+        // Privacy & devices
+        e("privacy.mic", "Privacy and devices", "Microphone permissions", "Guide user to protected OS consent toggles.", SettingSupport::Guided, "ms-settings:privacy-microphone", None),
+        e("privacy.camera", "Privacy and devices", "Camera permissions", "Guide user to protected camera consent toggles.", SettingSupport::Guided, "ms-settings:privacy-webcam", None),
+        e("privacy.location", "Privacy and devices", "Location permissions", "Guide user to location consent toggles.", SettingSupport::Guided, "ms-settings:privacy-location", None),
+    ]
+}
+
+pub fn coverage_report(catalog: &[WindowsSettingEntry]) -> SettingsCoverageReport {
+    let total = catalog.len();
+    let count = |s: SettingSupport| catalog.iter().filter(|e| e.support == s).count();
+    let direct = count(SettingSupport::Direct);
+    let guided = count(SettingSupport::Guided);
+    let admin = count(SettingSupport::AdminRequired);
+    let managed = count(SettingSupport::ManagedByPolicy);
+    let unavailable = count(SettingSupport::Unavailable);
+    let pct = if total == 0 {
+        0.0
+    } else {
+        ((direct as f32) / (total as f32)) * 1000.0
+    }
+    .round()
+        / 10.0;
+    SettingsCoverageReport {
+        catalog_version: "2026.1".to_string(),
+        total_entries: total,
+        direct_count: direct,
+        guided_count: guided,
+        admin_required_count: admin,
+        managed_count: managed,
+        unavailable_count: unavailable,
+        direct_ratio_pct: pct,
+        target_pct: 80.0,
+    }
+}
+
+/// Discovers installed Start Menu shortcuts on Windows plus saved user aliases.
+pub fn discover_apps(aliases: &BTreeMap<String, String>) -> Vec<AppEntry> {
+    let mut entries = Vec::new();
+    for (alias, path) in aliases {
+        entries.push(AppEntry {
+            id: format!("alias:{alias}"),
+            name: alias.clone(),
+            path: path.clone(),
+            source: "alias".to_string(),
+        });
+    }
+
+    #[cfg(windows)]
+    {
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        if let Ok(program_data) = std::env::var("ProgramData") {
+            dirs.push(Path::new(&program_data).join("Microsoft\\Windows\\Start Menu\\Programs"));
+        }
+        if let Ok(app_data) = std::env::var("APPDATA") {
+            dirs.push(Path::new(&app_data).join("Microsoft\\Windows\\Start Menu\\Programs"));
+        }
+        for root in dirs {
+            collect_lnk_recursive(&root, 0, &mut entries);
+        }
+    }
+
+    entries.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    entries.dedup_by(|a, b| a.name.eq_ignore_ascii_case(&b.name) && a.path == b.path);
+    entries
+}
+
+#[cfg(windows)]
+fn collect_lnk_recursive(dir: &Path, depth: usize, out: &mut Vec<AppEntry>) {
+    if depth > 4 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_lnk_recursive(&p, depth + 1, out);
+        } else if p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("lnk"))
+            .unwrap_or(false)
+        {
+            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                if !stem.to_lowercase().contains("uninstall") {
+                    out.push(AppEntry {
+                        id: format!("lnk:{}", p.to_string_lossy()),
+                        name: stem.to_string(),
+                        path: p.to_string_lossy().to_string(),
+                        source: "shortcut".to_string(),
+                    });
+                }
+            }
+        }
+    }
+}
+
+pub fn resolve_app_launch(query: &str, catalog: &[AppEntry]) -> AppLaunchResult {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return AppLaunchResult {
+            status: "not_found".to_string(),
+            message: "No application name supplied.".to_string(),
+            matches: vec![],
+        };
+    }
+    let exact: Vec<AppEntry> = catalog
+        .iter()
+        .filter(|a| a.name.to_lowercase() == q)
+        .cloned()
+        .collect();
+    if exact.len() == 1 {
+        return AppLaunchResult {
+            status: "found".to_string(),
+            message: format!("Matched {}", exact[0].name),
+            matches: exact,
+        };
+    }
+    if exact.len() > 1 {
+        return AppLaunchResult {
+            status: "chooser_required".to_string(),
+            message: format!("Multiple entries matched '{query}'. Choose one."),
+            matches: exact,
+        };
+    }
+    let partial: Vec<AppEntry> = catalog
+        .iter()
+        .filter(|a| a.name.to_lowercase().contains(&q))
+        .take(10)
+        .cloned()
+        .collect();
+    if partial.len() == 1 {
+        return AppLaunchResult {
+            status: "found".to_string(),
+            message: format!("Matched {}", partial[0].name),
+            matches: partial,
+        };
+    }
+    if partial.len() > 1 {
+        return AppLaunchResult {
+            status: "chooser_required".to_string(),
+            message: format!("{} apps matched '{query}'. Pick which one to open.", partial.len()),
+            matches: partial,
+        };
+    }
+    AppLaunchResult {
+        status: "not_found".to_string(),
+        message: format!("Could not find '{query}'. Add an alias or pick its executable path."),
+        matches: vec![],
+    }
+}
+
+pub fn open_path_or_uri(target: &str) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        use std::process::Command;
+        // Safe shell-free invocation via rundll32 url.dll,FileProtocolHandler for https/ms-settings/local file
+        let status = Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", target])
+            .spawn()
+            .map_err(|e| format!("Failed to launch target: {e}"))?;
+        let _ = status.id();
+        Ok(format!("Requested Windows to open '{target}'."))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(format!("Dry-run open on non-Windows host: '{target}'"))
+    }
+}
+
+pub fn execute_power_action(action: &str) -> Result<String, String> {
+    match action {
+        "lock" => {
+            #[cfg(windows)]
+            unsafe {
+                let ok = windows_sys::Win32::System::Shutdown::LockWorkStation();
+                if ok == 0 {
+                    return Err("Windows LockWorkStation failed.".to_string());
+                }
+                Ok("Workstation locked.".to_string())
+            }
+            #[cfg(not(windows))]
+            {
+                Ok("Simulated lock (Windows-only action).".to_string())
+            }
+        }
+        "sleep" => {
+            #[cfg(windows)]
+            unsafe {
+                let ok = windows_sys::Win32::System::Power::SetSuspendState(0, 0, 0);
+                if ok == 0 {
+                    return Err("Windows SetSuspendState failed.".to_string());
+                }
+                Ok("Sleep requested.".to_string())
+            }
+            #[cfg(not(windows))]
+            {
+                Ok("Simulated sleep (Windows-only action).".to_string())
+            }
+        }
+        "restart" => {
+            #[cfg(windows)]
+            {
+                std::process::Command::new("shutdown")
+                    .args(["/r", "/t", "5"])
+                    .spawn()
+                    .map_err(|e| e.to_string())?;
+                Ok("Restart scheduled in 5 seconds.".to_string())
+            }
+            #[cfg(not(windows))]
+            {
+                Ok("Simulated restart (Windows-only action).".to_string())
+            }
+        }
+        "shutdown" => {
+            #[cfg(windows)]
+            {
+                std::process::Command::new("shutdown")
+                    .args(["/s", "/t", "5"])
+                    .spawn()
+                    .map_err(|e| e.to_string())?;
+                Ok("Shutdown scheduled in 5 seconds.".to_string())
+            }
+            #[cfg(not(windows))]
+            {
+                Ok("Simulated shutdown (Windows-only action).".to_string())
+            }
+        }
+        other => Err(format!("Unsupported power action: {other}")),
+    }
+}
+
+pub fn sample_system_status() -> SystemStatusSnapshot {
+    let mut sys = System::new_all();
+    sys.refresh_cpu_all();
+    let cpu = sys.global_cpu_usage();
+    let ram_total = sys.total_memory() as f64 / 1_073_741_824.0;
+    let ram_used = sys.used_memory() as f64 / 1_073_741_824.0;
+    let ram_pct = if ram_total > 0.0 {
+        ((ram_used / ram_total) * 100.0) as f32
+    } else {
+        0.0
+    };
+
+    let disks = Disks::new_with_refreshed_list();
+    let mut disk_total = 0.0f64;
+    let mut disk_avail = 0.0f64;
+    for d in disks.list() {
+        disk_total += d.total_space() as f64 / 1_073_741_824.0;
+        disk_avail += d.available_space() as f64 / 1_073_741_824.0;
+    }
+
+    let networks = Networks::new_with_refreshed_list();
+    let active_interfaces: Vec<String> = networks
+        .list()
+        .keys()
+        .cloned()
+        .take(12)
+        .collect();
+
+    let (battery_pct, battery_charging, battery_note) = read_battery();
+
+    SystemStatusSnapshot {
+        sampled_at: Utc::now().to_rfc3339(),
+        cpu_usage_pct: (cpu * 10.0).round() / 10.0,
+        ram_used_gb: (ram_used * 100.0).round() / 100.0,
+        ram_total_gb: (ram_total * 100.0).round() / 100.0,
+        ram_usage_pct: (ram_pct * 10.0).round() / 10.0,
+        disk_used_gb: ((disk_total - disk_avail).max(0.0) * 10.0).round() / 10.0,
+        disk_total_gb: (disk_total * 10.0).round() / 10.0,
+        battery_pct,
+        battery_charging,
+        battery_note,
+        active_interfaces,
+        os_name: System::long_os_version().unwrap_or_else(|| std::env::consts::OS.to_string()),
+    }
+}
+
+pub fn list_top_processes(limit: usize) -> Vec<serde_json::Value> {
+    let mut sys = System::new_all();
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    let mut list: Vec<_> = sys
+        .processes()
+        .values()
+        .map(|p| {
+            (
+                p.memory(),
+                serde_json::json!({
+                    "pid": p.pid().as_u32(),
+                    "name": p.name().to_string_lossy(),
+                    "memoryMb": ((p.memory() as f64 / 1_048_576.0) * 10.0).round() / 10.0,
+                    "cpuPct": (p.cpu_usage() * 10.0).round() / 10.0,
+                }),
+            )
+        })
+        .collect();
+    list.sort_by(|a, b| b.0.cmp(&a.0));
+    list.into_iter().take(limit.clamp(1, 50)).map(|(_, v)| v).collect()
+}
+
+pub fn list_network_summary() -> serde_json::Value {
+    let networks = Networks::new_with_refreshed_list();
+    let interfaces: Vec<_> = networks
+        .list()
+        .iter()
+        .map(|(name, data)| {
+            serde_json::json!({
+                "name": name,
+                "receivedBytes": data.total_received(),
+                "transmittedBytes": data.total_transmitted(),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "host": System::host_name().unwrap_or_else(|| "unknown".into()),
+        "onlineInterfaces": interfaces.len(),
+        "interfaces": interfaces,
+    })
+}
+
+pub fn media_control_action(action: &str, _value: Option<u8>) -> Result<String, String> {
+    match action {
+        "volume_up" | "volume_down" | "mute" | "play_pause" | "next" | "previous" => {
+            #[cfg(windows)]
+            {
+                let vk: u16 = match action {
+                    "volume_up" => 0xAF,   // VK_VOLUME_UP
+                    "volume_down" => 0xAE, // VK_VOLUME_DOWN
+                    "mute" => 0xAD,        // VK_VOLUME_MUTE
+                    "play_pause" => 0xB3,  // VK_MEDIA_PLAY_PAUSE
+                    "next" => 0xB0,        // VK_MEDIA_NEXT_TRACK
+                    "previous" => 0xB1,    // VK_MEDIA_PREV_TRACK
+                    _ => return Err("Unknown media action".into()),
+                };
+                unsafe {
+                    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+                        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+                    };
+                    let inputs = [
+                        INPUT {
+                            r#type: INPUT_KEYBOARD,
+                            Anonymous: INPUT_0 {
+                                ki: KEYBDINPUT {
+                                    wVk: vk,
+                                    wScan: 0,
+                                    dwFlags: 0,
+                                    time: 0,
+                                    dwExtraInfo: 0,
+                                },
+                            },
+                        },
+                        INPUT {
+                            r#type: INPUT_KEYBOARD,
+                            Anonymous: INPUT_0 {
+                                ki: KEYBDINPUT {
+                                    wVk: vk,
+                                    wScan: 0,
+                                    dwFlags: KEYEVENTF_KEYUP,
+                                    time: 0,
+                                    dwExtraInfo: 0,
+                                },
+                            },
+                        },
+                    ];
+                    let sent = SendInput(2, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32);
+                    if sent != 2 {
+                        return Err("SendInput did not dispatch both media key events.".into());
+                    }
+                }
+                Ok(format!("Media key sent: {action}"))
+            }
+            #[cfg(not(windows))]
+            {
+                Ok(format!("Simulated media control: {action}"))
+            }
+        }
+        other => Err(format!("Unsupported media action: {other}")),
+    }
+}
+
+#[cfg(windows)]
+fn read_battery() -> (Option<u8>, Option<bool>, String) {
+    unsafe {
+        use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+        let mut status: SYSTEM_POWER_STATUS = std::mem::zeroed();
+        if GetSystemPowerStatus(&mut status) == 0 {
+            return (None, None, "Battery sensor unavailable.".into());
+        }
+        if status.BatteryLifePercent == 255 {
+            return (None, None, "No battery present (desktop AC power).".into());
+        }
+        let charging = status.ACLineStatus == 1;
+        (Some(status.BatteryLifePercent), Some(charging), "OK".into())
+    }
+}
+
+#[cfg(not(windows))]
+fn read_battery() -> (Option<u8>, Option<bool>, String) {
+    (None, None, "Battery sensor unavailable on this platform.".into())
+}
+
+pub fn get_active_window_summary() -> (Option<String>, Option<String>) {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW};
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return (None, None);
+        }
+        let mut buf = [0u16; 512];
+        let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        let title = if len > 0 {
+            Some(String::from_utf16_lossy(&buf[..len as usize]))
+        } else {
+            None
+        };
+        (title, None)
+    }
+    #[cfg(not(windows))]
+    {
+        (None, None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_apps_require_chooser() {
+        let apps = vec![
+            AppEntry { id: "1".into(), name: "Notes".into(), path: "C:\\a\\Notes.lnk".into(), source: "shortcut".into() },
+            AppEntry { id: "2".into(), name: "Notes".into(), path: "C:\\b\\Notes.lnk".into(), source: "shortcut".into() },
+        ];
+        let res = resolve_app_launch("notes", &apps);
+        assert_eq!(res.status, "chooser_required");
+        assert_eq!(res.matches.len(), 2);
+    }
+
+    #[test]
+    fn settings_catalog_reports_honest_counts() {
+        let cat = build_settings_catalog();
+        let rep = coverage_report(&cat);
+        assert_eq!(rep.total_entries, cat.len());
+        assert_eq!(
+            rep.direct_count + rep.guided_count + rep.admin_required_count + rep.managed_count + rep.unavailable_count,
+            rep.total_entries
+        );
+    }
+}

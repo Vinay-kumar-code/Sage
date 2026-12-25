@@ -1,0 +1,374 @@
+export type ThemeMode = 'dark' | 'light' | 'high_contrast';
+export type ControlMode = 'observe' | 'guide' | 'execute';
+export type ProviderRoute = 'local_only' | 'gemini_live' | 'gemini_text' | 'open_router' | 'ollama';
+export type ToolPermissionMode = 'automatic' | 'ask' | 'disabled';
+
+export interface ThemePalette {
+  version: number;
+  mode: ThemeMode;
+  accent: string;
+  accentHover: string;
+  accentActive: string;
+  accentSoft: string;
+  accentBorder: string;
+  accentFocus: string;
+  onAccent: string;
+  contrastRatioOnAccent: number;
+  cssVars: Record<string, string>;
+}
+
+export interface ShortcutBindings {
+  summon: string;
+  pushToTalk: string;
+  screenPicker: string;
+  emergencyStop: string;
+  legacyAltJ: boolean;
+}
+
+export interface AppearanceSettings {
+  accentColor: string;
+  themeMode: ThemeMode;
+  followWindowsAccent: boolean;
+  reducedMotion: boolean;
+  recentColors: string[];
+}
+
+export interface VoiceSettings {
+  enabled: boolean;
+  wakeWordEnabled: boolean;
+  wakeSensitivity: number;
+  noiseCalibration: number;
+  echoSuppression: boolean;
+  language: string;
+  voiceName: string;
+  speechSpeed: number;
+  chimeEnabled: boolean;
+  inputDevice: string | null;
+  muted: boolean;
+  recognitionMode: string;
+}
+
+export interface ProviderSettings {
+  activeRoute: ProviderRoute;
+  localOnly: boolean;
+  geminiTextModel: string;
+  geminiLiveModel: string;
+  openrouterModel: string;
+  ollamaBaseUrl: string;
+  ollamaModel: string;
+  imageProvider: string;
+  hermesBaseUrl: string;
+  hermesProfile: string;
+  hermesModel: string | null;
+}
+
+export interface FocusSettings {
+  strictEyeCareEnabled: boolean;
+  eyeCareIntervalSecs: number;
+  eyeCareBreakSecs: number;
+  eyeCareWarningSecs: number;
+  pomodoroFocusMins: number;
+  pomodoroBreakMins: number;
+  healthAlertsEnabled: boolean;
+  batteryLowPct: number;
+  batteryFullPct: number;
+  highRamPct: number;
+  highCpuPct: number;
+  quietHoursEnabled: boolean;
+  quietHoursStart: string;
+  quietHoursEnd: string;
+  timerChimeEnabled: boolean;
+  spokenAlertsEnabled: boolean;
+}
+
+export interface AppSettings {
+  appearance: AppearanceSettings;
+  shortcuts: ShortcutBindings;
+  voice: VoiceSettings;
+  providers: ProviderSettings;
+  focus: FocusSettings;
+  launchAtSignIn: boolean;
+  notesDir: string;
+  outputDir: string;
+  approvedFolders: string[];
+  siteAliases: Record<string, string>;
+  toolPermissions: Record<string, ToolPermissionMode>;
+  auditRetentionDays: number;
+  activeWorkspace: string;
+  assistantInstructions: string;
+  cuaMaxActions: number;
+  cuaMaxDurationSecs: number;
+  externalCuaEndpoint: string;
+}
+
+export interface KeyStatus {
+  name: string;
+  label: string;
+  source: 'vault' | 'env' | 'missing' | string;
+  configured: boolean;
+}
+
+export interface RuntimeSnapshot {
+  version: string;
+  voiceState: string;
+  controlMode: ControlMode;
+  sharingActive: boolean;
+  sharingSource: string | null;
+  sharingRecipient: string | null;
+  sharingStartedAt: string | null;
+  activeWindowTitle: string | null;
+  activeProcessName: string | null;
+  lastError: string | null;
+  emergencyStopped: boolean;
+  platform: string;
+}
+
+export interface TimerEntry {
+  id: string;
+  requestId: string;
+  kind: 'countdown' | 'reminder' | 'stopwatch' | 'pomodoro';
+  label: string;
+  state: 'running' | 'paused' | 'completed' | 'stopped';
+  hidden: boolean;
+  totalSecs: number;
+  remainingSecs: number;
+  elapsedSecs: number;
+  lapsSecs: number[];
+  phaseLabel: string | null;
+  cycle: number;
+  maxCycles: number;
+}
+
+export interface EyeCareState {
+  enabled: boolean;
+  phase: 'disabled' | 'counting' | 'preparing' | 'blackout' | 'restoring';
+  intervalSecs: number;
+  breakSecs: number;
+  warningSecs: number;
+  activeElapsedSecs: number;
+  blackoutCoveredSecs: number;
+  coverageVerified: boolean;
+  lockedOrAsleep: boolean;
+  completedBreaks: number;
+  interruptedBreaks: number;
+}
+
+export interface FocusSnapshot {
+  timers: TimerEntry[];
+  eyeCare: EyeCareState;
+}
+
+export interface ChatMessage {
+  id: string;
+  sessionId: string;
+  role: string;
+  content: string;
+  route: string | null;
+  attachments: string[];
+  includedContext: string[];
+  createdAt: string;
+}
+
+export interface ChatSession {
+  id: string;
+  title: string;
+  workspace: string;
+  privateMode: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ApprovalRequest {
+  id: string;
+  runId: string;
+  stepId: string;
+  toolName: string;
+  title: string;
+  target: string;
+  preview: string;
+  destination: string | null;
+  payloadHash: string;
+  editable: boolean;
+  expiresAt: string | null;
+}
+
+export interface TaskStep {
+  id: string;
+  seq: number;
+  title: string;
+  toolName: string;
+  status: string;
+  detail: string;
+  undoToken: string | null;
+  approvalId: string | null;
+}
+
+export interface TaskRun {
+  id: string;
+  sessionId: string;
+  title: string;
+  source: string;
+  status: string;
+  routeLabel: string;
+  steps: TaskStep[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ChecklistItem {
+  id: string;
+  text: string;
+  done: boolean;
+}
+
+export type WidgetBlock =
+  | { kind: 'clock'; id: string }
+  | { kind: 'timer'; id: string; binding: string }
+  | { kind: 'audio_meter'; id: string }
+  | { kind: 'resource_graph'; id: string }
+  | { kind: 'checklist'; id: string; items: ChecklistItem[] }
+  | { kind: 'text'; id: string; label: string | null; editable: boolean; value: string }
+  | { kind: 'markdown'; id: string; content: string }
+  | { kind: 'html'; id: string; html: string; css: string };
+
+export interface WidgetWindow {
+  monitor: string;
+  boundsDip: [number, number, number, number];
+  alwaysOnTop: boolean;
+  clickThrough: boolean;
+  opacity: number;
+  locked: boolean;
+  visible: boolean;
+}
+
+export interface WidgetRecord {
+  id: string;
+  revision: number;
+  kind: 'native' | 'panel' | 'html';
+  title: string;
+  window: WidgetWindow;
+  theme: string;
+  blocks: WidgetBlock[];
+  grants: string[];
+  updatedAt: string;
+}
+
+export interface MemoryEntry {
+  id: string;
+  workspace: string;
+  category: string;
+  content: string;
+  pinned: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface McpServerConfig {
+  id: string;
+  name: string;
+  transport: string;
+  endpointOrCommand: string;
+  args: string[];
+  workingDir: string | null;
+  envSecretRefs: Record<string, string>;
+  headerSecretRefs: Record<string, string>;
+  autoConnect: boolean;
+  enabled: boolean;
+}
+
+export interface McpToolInfo {
+  serverId: string;
+  namespacedName: string;
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+}
+
+export interface HermesRunRecord {
+  localRequestId: string;
+  idempotencyKey: string;
+  remoteRunId: string | null;
+  profile: string;
+  sessionId: string;
+  instruction: string;
+  status: string;
+  lastEventSeq: number;
+  outputText: string;
+  errorText: string | null;
+  artifacts: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WindowsSettingEntry {
+  id: string;
+  category: string;
+  label: string;
+  description: string;
+  support: 'direct' | 'guided' | 'admin_required' | 'managed_by_policy' | 'unavailable';
+  settingsUri: string;
+  currentValue: string | null;
+  rollbackValue: string | null;
+  minBuild: number;
+}
+
+export interface SettingsCoverageReport {
+  catalogVersion: string;
+  totalEntries: number;
+  directCount: number;
+  guidedCount: number;
+  adminRequiredCount: number;
+  managedCount: number;
+  unavailableCount: number;
+  directRatioPct: number;
+  targetPct: number;
+}
+
+export interface SystemStatusSnapshot {
+  sampledAt: string;
+  cpuUsagePct: number;
+  ramUsedGb: number;
+  ramTotalGb: number;
+  ramUsagePct: number;
+  diskUsedGb: number;
+  diskTotalGb: number;
+  batteryPct: number | null;
+  batteryCharging: boolean | null;
+  batteryNote: string;
+  activeInterfaces: string[];
+  osName: string;
+}
+
+export interface BootstrapPayload {
+  settings: AppSettings;
+  palette: ThemePalette;
+  runtime: RuntimeSnapshot;
+  focus: FocusSnapshot;
+  widgets: WidgetRecord[];
+  layouts: { name: string; savedAt: string }[];
+  keyStatuses: KeyStatus[];
+  sessions: ChatSession[];
+  tasks: TaskRun[];
+  mcpServers: McpServerConfig[];
+  hermesRuns: HermesRunRecord[];
+  audio: {
+    state: string;
+    muted: boolean;
+    wakeEnabled: boolean;
+    wakeModelReady: boolean;
+    availableInputs: string[];
+    assets: { id: string; label: string; kind: string; installed: boolean; local: boolean; sizeMb: number; note: string }[];
+  };
+  cua: {
+    driverKind: string;
+    connected: boolean;
+    version: string;
+    supportedActions: string[];
+    targetApp: string | null;
+    lastSelfTest: string | null;
+    lastSelfTestOk: boolean;
+  };
+  shortcuts: Record<string, string>;
+  toolDescriptors: { name: string; category: string; description: string; cloudRequired: boolean }[];
+  pendingApprovals: ApprovalRequest[];
+}

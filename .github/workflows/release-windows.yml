@@ -1,0 +1,243 @@
+name: Build & Release Sage (Windows x64)
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - '.gitignore'
+      - '.env.example'
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      version_tag:
+        description: 'Optional explicit version tag override (e.g. v0.2.0)'
+        required: false
+        default: ''
+      bump:
+        description: 'Auto-increment part when VERSION already matches a release tag'
+        required: false
+        default: 'patch'
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sage-windows-${{ github.event_name == 'pull_request' && github.event.pull_request.number || 'release' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build-windows:
+    name: Build, Test & Release Sage.exe
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: '. -> target'
+
+      - name: Derive version & next release tag
+        id: meta
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_FULL: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          VERSION_OVERRIDE: ${{ inputs.version_tag }}
+          BUMP_PART: ${{ inputs.bump }}
+        run: |
+          set -euo pipefail
+          git fetch --tags --force
+
+          BASE_VERSION=$(tr -d '\r\n ' < VERSION)
+          BUMP="${BUMP_PART:-patch}"
+          SHOULD_RELEASE="false"
+          TAG_NAME=""
+
+          LATEST_TAG=$( {
+            git tag --list 'v[0-9]*.[0-9]*.[0-9]*'
+            gh release list --repo "$GITHUB_REPOSITORY" --limit 200 --json tagName --jq '.[].tagName' 2>/dev/null || true
+          } | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true )
+
+          bump_semver() {
+            local ver="${1#v}"
+            local part="$2"
+            IFS='.' read -r maj min pat <<< "$ver"
+            maj=${maj:-0}; min=${min:-0}; pat=${pat:-0}
+            case "$part" in
+              major) maj=$((maj + 1)); min=0; pat=0 ;;
+              minor) min=$((min + 1)); pat=0 ;;
+              *) pat=$((pat + 1)) ;;
+            esac
+            echo "${maj}.${min}.${pat}"
+          }
+
+          if [[ "$REF_FULL" == refs/tags/v* ]]; then
+            TAG_NAME="$REF_NAME"
+            VERSION_NAME="${TAG_NAME#v}"
+            SHOULD_RELEASE="true"
+          elif [[ "$EVENT_NAME" == "workflow_dispatch" && -n "$VERSION_OVERRIDE" ]]; then
+            TAG_NAME="$VERSION_OVERRIDE"
+            [[ "$TAG_NAME" == v* ]] || TAG_NAME="v${TAG_NAME}"
+            VERSION_NAME="${TAG_NAME#v}"
+            SHOULD_RELEASE="true"
+          elif [[ "$EVENT_NAME" == "pull_request" ]]; then
+            VERSION_NAME="${BASE_VERSION}"
+            TAG_NAME=""
+            SHOULD_RELEASE="false"
+          else
+            BASE_TAG="v${BASE_VERSION}"
+            USE_BASE="false"
+            if ! git rev-parse -q --verify "refs/tags/${BASE_TAG}" >/dev/null 2>&1; then
+              if [[ -z "$LATEST_TAG" ]]; then
+                USE_BASE="true"
+              else
+                HIGHEST=$(printf '%s\n%s\n' "$LATEST_TAG" "$BASE_TAG" | sort -V | tail -n 1)
+                if [[ "$HIGHEST" == "$BASE_TAG" && "$BASE_TAG" != "$LATEST_TAG" ]]; then
+                  USE_BASE="true"
+                fi
+              fi
+            fi
+
+            if [[ "$USE_BASE" == "true" ]]; then
+              TAG_NAME="$BASE_TAG"
+              VERSION_NAME="$BASE_VERSION"
+            elif [[ -n "$LATEST_TAG" ]]; then
+              VERSION_NAME=$(bump_semver "$LATEST_TAG" "$BUMP")
+              TAG_NAME="v${VERSION_NAME}"
+            else
+              TAG_NAME="$BASE_TAG"
+              VERSION_NAME="$BASE_VERSION"
+            fi
+            SHOULD_RELEASE="true"
+          fi
+
+          if [[ "$SHOULD_RELEASE" == "true" ]]; then
+            if [[ ! "$VERSION_NAME" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "Invalid semver version: $VERSION_NAME"
+              exit 1
+            fi
+            node scripts/bump-version.mjs "$VERSION_NAME"
+          fi
+
+          echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "should_release=${SHOULD_RELEASE}" >> "$GITHUB_OUTPUT"
+          echo "Sage build version=${VERSION_NAME} tag=${TAG_NAME:-none} release=${SHOULD_RELEASE} (latest_tag=${LATEST_TAG:-none})"
+
+      - name: Install UI dependencies & typecheck
+        shell: bash
+        run: |
+          npm --prefix ui ci
+          npm --prefix ui run check
+          npm --prefix ui run build
+
+      - name: Run Rust workspace unit tests
+        shell: bash
+        run: |
+          if [ -f Cargo.lock ]; then
+            cargo test --workspace --locked
+          else
+            cargo test --workspace
+          fi
+
+      - name: Build Tauri Windows x64 installer & executable
+        shell: bash
+        working-directory: apps/sage-desktop
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: node ../../ui/node_modules/@tauri-apps/cli/tauri.js build
+
+      - name: Collect executables & SHA-256 checksums
+        id: pkg
+        shell: bash
+        env:
+          VNAME: ${{ steps.meta.outputs.version_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          SETUP_EXE=$(find target/release/bundle/nsis -maxdepth 2 -name "*-setup.exe" | head -n 1 || true)
+          RAW_EXE="target/release/sage.exe"
+
+          if [[ ! -f "$RAW_EXE" ]]; then
+            echo "Expected portable executable not found at $RAW_EXE"
+            exit 1
+          fi
+
+          OUT_PORTABLE="dist/Sage-v${VNAME}-x64-portable.exe"
+          cp "$RAW_EXE" "$OUT_PORTABLE"
+
+          ASSETS=("$OUT_PORTABLE")
+          if [[ -n "$SETUP_EXE" && -f "$SETUP_EXE" ]]; then
+            OUT_SETUP="dist/Sage-v${VNAME}-x64-setup.exe"
+            cp "$SETUP_EXE" "$OUT_SETUP"
+            ASSETS+=("$OUT_SETUP")
+          else
+            echo "::warning::NSIS setup executable was not produced; uploading portable executable."
+          fi
+
+          (cd dist && sha256sum *.exe > SHA256SUMS.txt)
+          ls -lh dist
+          echo "has_setup=$([[ -f "dist/Sage-v${VNAME}-x64-setup.exe" ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sage-windows-${{ steps.meta.outputs.version_name }}
+          path: dist/*
+          retention-days: 90
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.should_release == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag_name }}
+          VNAME: ${{ steps.meta.outputs.version_name }}
+        run: |
+          set -euo pipefail
+          NOTES=$(printf '%s\n\n### Windows 11 Downloads\n- **Sage-v%s-x64-setup.exe** — Recommended installer (adds Start Menu entry & optional sign-in launch).\n- **Sage-v%s-x64-portable.exe** — Standalone single executable (no installer needed).\n- **SHA256SUMS.txt** — Checksums to verify downloads.\n\nAll API keys stay client-side inside Windows Credential Manager (**Settings → Connections**). No secrets are bundled inside the build.\n' \
+            "Automated Sage Windows 11 x64 release for \`${TAG}\`." \
+            "$VNAME" "$VNAME")
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" --notes "$NOTES"
+          else
+            gh release create "$TAG" dist/* \
+              --target "$GITHUB_SHA" \
+              --title "Sage ${TAG}" \
+              --notes "$NOTES" \
+              --generate-notes
+          fi

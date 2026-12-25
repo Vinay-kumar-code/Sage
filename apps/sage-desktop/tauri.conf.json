@@ -1,0 +1,61 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Sage",
+  "version": "0.1.0",
+  "identifier": "dev.sage.desktop",
+  "build": {
+    "beforeDevCommand": "npm --prefix ../../ui run dev",
+    "beforeBuildCommand": "npm --prefix ../../ui run build",
+    "devUrl": "http://localhost:5173",
+    "frontendDist": "../../ui/dist"
+  },
+  "app": {
+    "withGlobalTauri": false,
+    "security": {
+      "csp": "default-src 'self' asset: http://asset.localhost https://asset.localhost; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: asset: http://asset.localhost https://asset.localhost; frame-src 'self' data: blob:; connect-src ipc: http://ipc.localhost https://ipc.localhost"
+    },
+    "trayIcon": {
+      "id": "sage-tray",
+      "iconPath": "icons/icon.png",
+      "tooltip": "Sage — Smart Agent for Guidance and Execution",
+      "showMenuOnLeftClick": false
+    },
+    "windows": [
+      {
+        "label": "main",
+        "title": "Sage",
+        "width": 1160,
+        "height": 760,
+        "minWidth": 680,
+        "minHeight": 500,
+        "resizable": true,
+        "center": true,
+        "visible": true,
+        "decorations": true
+      }
+    ]
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ],
+    "category": "Productivity",
+    "shortDescription": "Windows 11 desktop assistant for guidance, focus, widgets, and safe execution",
+    "longDescription": "Sage (Smart Agent for Guidance and Execution) is a local-first Windows 11 desktop assistant with timers, strict 20-20-20 eye breaks, isolated floating widgets, unified accent theming, Windows settings catalog, Gemini/OpenRouter/Ollama adapters, visual guidance overlays, CUA guardrails, MCP servers, and Hermes delegation.",
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper",
+        "silent": true
+      },
+      "nsis": {
+        "installMode": "currentUser",
+        "displayLanguageSelector": false
+      }
+    }
+  }
+}

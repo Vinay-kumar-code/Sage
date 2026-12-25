@@ -1,0 +1,14 @@
+[package]
+name = "sage-mcp"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+chrono.workspace = true
+reqwest.workspace = true
+sage-store.workspace = true
+sage-tools.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true

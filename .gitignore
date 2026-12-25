@@ -1,0 +1,45 @@
+# Secrets and local environment overrides (NEVER commit real keys)
+.env
+.env.local
+.env.*.local
+*.key
+*.pem
+*.pfx
+*.p12
+*.jks
+*.keystore
+
+# Rust build artifacts
+target/
+**/*.rs.bk
+
+# Node / UI build outputs
+node_modules/
+ui/dist/
+ui/.svelte-kit/
+ui/.vite/
+dist/
+*.log
+
+# Tauri generated schemas and transient artifacts
+apps/sage-desktop/gen/
+apps/sage-desktop/target/
+
+# Local SQLite database, runtime data, captures, temp notes
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+captures/
+runtime-data/
+temp/
+
+# OS / Editor noise
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo

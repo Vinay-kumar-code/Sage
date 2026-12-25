@@ -1,0 +1,504 @@
+use chrono::{DateTime, Local, Utc};
+use chrono_tz::Tz;
+use sage_core::{eval_expression, sha256_hex};
+use sage_store::{NoteRecord, SageStore};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum ToolError {
+    #[error("Blocked by Local only mode: {0}")]
+    LocalOnlyBlocked(String),
+    #[error("Invalid input: {0}")]
+    InvalidInput(String),
+    #[error("Permission or path restriction: {0}")]
+    PathBlocked(String),
+    #[error("IO error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("Network error: {0}")]
+    Network(#[from] reqwest::Error),
+    #[error("Store error: {0}")]
+    Store(#[from] sage_store::StoreError),
+    #[error("Clipboard error: {0}")]
+    Clipboard(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolDescriptor {
+    pub name: String,
+    pub category: String,
+    pub description: String,
+    pub cloud_required: bool,
+}
+
+pub fn builtin_tool_descriptors() -> Vec<ToolDescriptor> {
+    let t = |name: &str, cat: &str, desc: &str, cloud: bool| ToolDescriptor {
+        name: name.to_string(),
+        category: cat.to_string(),
+        description: desc.to_string(),
+        cloud_required: cloud,
+    };
+    vec![
+        t("get_current_datetime", "Clock", "Local date, weekday, time zone, and 12/24-hour time.", false),
+        t("get_system_status", "System", "CPU, RAM, disk, network, and battery readings.", false),
+        t("calculate", "Clock", "Safe recursive math parser (no code execution).", false),
+        t("web_search", "Web", "DuckDuckGo search with cited links.", true),
+        t("fetch_webpage", "Web", "Extract bounded text from a web page.", true),
+        t("get_weather", "Web", "Open-Meteo weather with city disambiguation.", true),
+        t("wikipedia_summary", "Web", "Short Wikipedia article summary and link.", true),
+        t("open_website", "Web", "Resolve alias or HTTPS URL.", false),
+        t("open_application", "Windows", "Resolve shortcut or alias and launch app.", false),
+        t("media_control", "Media", "Volume, mute, play/pause, next/previous.", false),
+        t("read_clipboard", "Files", "Read clipboard text after consent.", false),
+        t("write_clipboard", "Files", "Replace clipboard text after preview.", false),
+        t("list_directory", "Files", "List approved folder with types and sizes.", false),
+        t("read_text_file", "Files", "Read bounded UTF-8 file from approved folder.", false),
+        t("save_note", "Files", "Idempotent Markdown note append with undo.", false),
+        t("world_clock", "Local MCP", "Compare two named IANA time zones.", false),
+        t("top_processes", "Local MCP", "Top N processes ordered by memory.", false),
+        t("network_summary", "Local MCP", "Local host and interface summary.", false),
+        t("unit_convert", "Local MCP", "Convert between compatible unit families.", false),
+        t("format_json", "Local MCP", "Validate and pretty-print JSON safely.", false),
+    ]
+}
+
+pub fn get_current_datetime(now_utc: Option<DateTime<Utc>>) -> serde_json::Value {
+    let dt: DateTime<Local> = now_utc.map(DateTime::from).unwrap_or_else(Local::now);
+    json!({
+        "iso": dt.to_rfc3339(),
+        "date": dt.format("%Y-%m-%d").to_string(),
+        "weekday": dt.format("%A").to_string(),
+        "timeZone": dt.format("%Z (UTC%:z)").to_string(),
+        "time24h": dt.format("%H:%M:%S").to_string(),
+        "time12h": dt.format("%I:%M:%S %p").to_string(),
+    })
+}
+
+pub fn calculate(expression: &str) -> Result<serde_json::Value, ToolError> {
+    let val = eval_expression(expression).map_err(|e| ToolError::InvalidInput(e.to_string()))?;
+    Ok(json!({ "expression": expression, "result": val }))
+}
+
+pub fn resolve_website_url(target: &str, aliases: &BTreeMap<String, String>) -> Result<String, ToolError> {
+    let key = target.trim().to_lowercase();
+    let candidate = aliases
+        .get(&key)
+        .cloned()
+        .unwrap_or_else(|| {
+            if target.starts_with("http://") || target.starts_with("https://") {
+                target.trim().to_string()
+            } else {
+                format!("https://{}", target.trim())
+            }
+        });
+    let parsed = url::Url::parse(&candidate)
+        .map_err(|e| ToolError::InvalidInput(format!("Invalid URL: {e}")))?;
+    if parsed.scheme() != "https" && parsed.scheme() != "http" {
+        return Err(ToolError::InvalidInput(format!(
+            "Unsupported URL scheme '{}'. Only https/http are allowed.",
+            parsed.scheme()
+        )));
+    }
+    Ok(parsed.to_string())
+}
+
+/// Ensures `candidate` resolves inside one of the user-approved folders (blocking traversal/symlink escapes).
+pub fn ensure_within_approved(candidate: &Path, approved_folders: &[String]) -> Result<PathBuf, ToolError> {
+    let canon = candidate
+        .canonicalize()
+        .map_err(|e| ToolError::InvalidInput(format!("Path unavailable: {e}")))?;
+    for root in approved_folders {
+        if let Ok(canon_root) = Path::new(root).canonicalize() {
+            if canon.starts_with(&canon_root) {
+                return Ok(canon);
+            }
+        }
+    }
+    Err(ToolError::PathBlocked(
+        "Path is outside approved folders. Add the folder in Settings → Storage first.".to_string(),
+    ))
+}
+
+pub fn list_directory(dir: &Path, approved_folders: &[String]) -> Result<Vec<serde_json::Value>, ToolError> {
+    let safe_dir = ensure_within_approved(dir, approved_folders)?;
+    let mut items = Vec::new();
+    for entry in std::fs::read_dir(&safe_dir)? {
+        let entry = entry?;
+        let p = entry.path();
+        if ensure_within_approved(&p, approved_folders).is_err() {
+            continue;
+        }
+        let meta = entry.metadata()?;
+        items.push(json!({
+            "name": entry.file_name().to_string_lossy(),
+            "kind": if meta.is_dir() { "dir" } else { "file" },
+            "sizeBytes": meta.len(),
+        }));
+    }
+    Ok(items)
+}
+
+pub fn read_text_file(path: &Path, approved_folders: &[String], max_bytes: usize) -> Result<serde_json::Value, ToolError> {
+    let safe = ensure_within_approved(path, approved_folders)?;
+    let bytes = std::fs::read(&safe)?;
+    let truncated = bytes.len() > max_bytes;
+    let slice = if truncated { &bytes[..max_bytes] } else { &bytes[..] };
+    let text = String::from_utf8_lossy(slice).to_string();
+    Ok(json!({
+        "path": safe.to_string_lossy(),
+        "truncated": truncated,
+        "totalBytes": bytes.len(),
+        "content": text,
+    }))
+}
+
+/// Idempotently appends Markdown text to `<notes_dir>/<filename>` and records hash-checked undo info.
+pub fn save_note_append(
+    store: &SageStore,
+    request_id: &str,
+    notes_dir: &Path,
+    filename: &str,
+    content: &str,
+) -> Result<serde_json::Value, ToolError> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return Err(ToolError::InvalidInput("Note text is empty. Supply text before saving.".into()));
+    }
+    let clean_name = Path::new(filename)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ToolError::InvalidInput("Invalid note filename.".into()))?;
+    let payload_hash = sha256_hex(&format!("{clean_name}::{trimmed}"));
+
+    if let Some(existing) = store.check_idempotency(request_id)? {
+        if existing.payload_hash != payload_hash {
+            return Err(ToolError::InvalidInput("Request ID already used with different note content.".into()));
+        }
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&existing.result_json) {
+            return Ok(val);
+        }
+    }
+
+    std::fs::create_dir_all(notes_dir)?;
+    let full_path = notes_dir.join(clean_name);
+    let previous = if full_path.exists() {
+        Some(std::fs::read_to_string(&full_path)?)
+    } else {
+        None
+    };
+    let pre_hash = sha256_hex(previous.as_deref().unwrap_or(""));
+    let updated = match &previous {
+        Some(existing) if !existing.is_empty() && !existing.ends_with('\n') => {
+            format!("{existing}\n{trimmed}\n")
+        }
+        Some(existing) => format!("{existing}{trimmed}\n"),
+        None => format!("{trimmed}\n"),
+    };
+    let post_hash = sha256_hex(&updated);
+    std::fs::write(&full_path, &updated)?;
+
+    let undo_id = sage_core::new_id("note");
+    store.save_note_record(&NoteRecord {
+        id: undo_id.clone(),
+        path: full_path.to_string_lossy().to_string(),
+        pre_hash,
+        post_hash,
+        previous_content: previous,
+        appended_text: trimmed.to_string(),
+        created_at: Utc::now(),
+        undone: false,
+    })?;
+
+    let result = json!({
+        "ok": true,
+        "path": full_path.to_string_lossy(),
+        "appended": trimmed,
+        "undoToken": undo_id,
+    });
+    store.save_idempotency(request_id, &payload_hash, &result.to_string())?;
+    Ok(result)
+}
+
+pub fn undo_note_append(store: &SageStore, undo_token: &str) -> Result<String, ToolError> {
+    let mut rec = store
+        .get_note_record(undo_token)?
+        .ok_or_else(|| ToolError::InvalidInput("Undo record not found.".into()))?;
+    if rec.undone {
+        return Ok("Note edit was already undone.".into());
+    }
+    let current = std::fs::read_to_string(&rec.path).unwrap_or_default();
+    if sha256_hex(&current) != rec.post_hash {
+        return Err(ToolError::InvalidInput(
+            "File changed since Sage wrote to it. Refusing unsafe undo.".into(),
+        ));
+    }
+    match &rec.previous_content {
+        Some(prev) => std::fs::write(&rec.path, prev)?,
+        None => std::fs::remove_file(&rec.path)?,
+    }
+    rec.undone = true;
+    store.save_note_record(&rec)?;
+    Ok(format!("Restored {}", rec.path))
+}
+
+pub fn read_clipboard_text() -> Result<String, ToolError> {
+    let mut cb = arboard::Clipboard::new().map_err(|e| ToolError::Clipboard(e.to_string()))?;
+    cb.get_text().map_err(|e| ToolError::Clipboard(e.to_string()))
+}
+
+pub fn write_clipboard_text(text: &str) -> Result<(), ToolError> {
+    let mut cb = arboard::Clipboard::new().map_err(|e| ToolError::Clipboard(e.to_string()))?;
+    cb.set_text(text.to_string())
+        .map_err(|e| ToolError::Clipboard(e.to_string()))
+}
+
+fn http_client() -> Result<reqwest::Client, ToolError> {
+    Ok(reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .user_agent("SageDesktop/0.1")
+        .build()?)
+}
+
+pub async fn web_search(query: &str, limit: usize, local_only: bool) -> Result<serde_json::Value, ToolError> {
+    if local_only {
+        return Err(ToolError::LocalOnlyBlocked(format!(
+            "Web search blocked. Query preserved: '{query}'."
+        )));
+    }
+    let encoded = urlencoding::encode(query);
+    let url = format!("https://api.duckduckgo.com/?q={encoded}&format=json&no_html=1&skip_disambig=1");
+    let json: serde_json::Value = http_client()?.get(&url).send().await?.json().await?;
+    let mut results = Vec::new();
+    if let (Some(text), Some(src)) = (json["AbstractText"].as_str(), json["AbstractURL"].as_str()) {
+        if !text.is_empty() && !src.is_empty() {
+            results.push(json!({
+                "title": json["Heading"].as_str().unwrap_or(query),
+                "url": src,
+                "snippet": text,
+            }));
+        }
+    }
+    if let Some(topics) = json["RelatedTopics"].as_array() {
+        for topic in topics {
+            if results.len() >= limit.max(1) {
+                break;
+            }
+            if let (Some(txt), Some(href)) = (topic["Text"].as_str(), topic["FirstURL"].as_str()) {
+                results.push(json!({ "title": txt.chars().take(64).collect::<String>(), "url": href, "snippet": txt }));
+            }
+        }
+    }
+    Ok(json!({ "query": query, "results": results }))
+}
+
+pub async fn fetch_webpage(raw_url: &str, max_chars: usize, local_only: bool) -> Result<serde_json::Value, ToolError> {
+    if local_only {
+        return Err(ToolError::LocalOnlyBlocked("Web fetch blocked in Local only mode.".into()));
+    }
+    let safe_url = resolve_website_url(raw_url, &BTreeMap::new())?;
+    let html = http_client()?.get(&safe_url).send().await?.text().await?;
+    let text = strip_html_tags(&html);
+    let truncated = text.chars().count() > max_chars;
+    let body: String = text.chars().take(max_chars).collect();
+    Ok(json!({ "url": safe_url, "truncated": truncated, "content": body }))
+}
+
+fn strip_html_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() / 2);
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                out.push(' ');
+            }
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub async fn wikipedia_summary(topic: &str, local_only: bool) -> Result<serde_json::Value, ToolError> {
+    if local_only {
+        return Err(ToolError::LocalOnlyBlocked("Wikipedia lookup blocked in Local only mode.".into()));
+    }
+    let slug = urlencoding::encode(&topic.trim().replace(' ', "_"));
+    let url = format!("https://en.wikipedia.org/api/rest_v1/page/summary/{slug}");
+    let resp = http_client()?.get(&url).send().await?;
+    if resp.status().as_u16() == 404 {
+        return Ok(json!({ "found": false, "topic": topic, "message": "No Wikipedia article found for that topic." }));
+    }
+    let val: serde_json::Value = resp.json().await?;
+    Ok(json!({
+        "found": true,
+        "title": val["title"].as_str().unwrap_or(topic),
+        "extract": val["extract"].as_str().unwrap_or(""),
+        "url": val["content_urls"]["desktop"]["page"].as_str().unwrap_or(""),
+    }))
+}
+
+pub async fn get_weather(city: &str, local_only: bool) -> Result<serde_json::Value, ToolError> {
+    if local_only {
+        return Err(ToolError::LocalOnlyBlocked("Weather lookup blocked in Local only mode.".into()));
+    }
+    let geo_url = format!(
+        "https://geocoding-api.open-meteo.com/v1/search?name={}&count=3&language=en&format=json",
+        urlencoding::encode(city)
+    );
+    let geo: serde_json::Value = http_client()?.get(&geo_url).send().await?.json().await?;
+    let Some(places) = geo["results"].as_array() else {
+        return Ok(json!({ "found": false, "message": format!("No location found matching '{city}'.") }));
+    };
+    if places.is_empty() {
+        return Ok(json!({ "found": false, "message": format!("No location found matching '{city}'.") }));
+    }
+    if places.len() > 1 {
+        let opts: Vec<_> = places
+            .iter()
+            .map(|p| format!("{}, {}", p["name"].as_str().unwrap_or(""), p["country"].as_str().unwrap_or("")))
+            .collect();
+        // Return top match alongside disambiguation list so user sees similarly named places.
+        let p = &places[0];
+        let lat = p["latitude"].as_f64().unwrap_or(0.0);
+        let lon = p["longitude"].as_f64().unwrap_or(0.0);
+        let forecast = fetch_meteo(lat, lon).await?;
+        return Ok(json!({
+            "found": true,
+            "location": opts[0],
+            "otherMatches": &opts[1..],
+            "weather": forecast,
+        }));
+    }
+    let p = &places[0];
+    let forecast = fetch_meteo(p["latitude"].as_f64().unwrap_or(0.0), p["longitude"].as_f64().unwrap_or(0.0)).await?;
+    Ok(json!({
+        "found": true,
+        "location": format!("{}, {}", p["name"].as_str().unwrap_or(""), p["country"].as_str().unwrap_or("")),
+        "otherMatches": [],
+        "weather": forecast,
+    }))
+}
+
+async fn fetch_meteo(lat: f64, lon: f64) -> Result<serde_json::Value, ToolError> {
+    let url = format!(
+        "https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&current=temperature_2m,relative_humidity_2m,wind_speed_10m"
+    );
+    let data: serde_json::Value = http_client()?.get(&url).send().await?.json().await?;
+    Ok(json!({
+        "time": data["current"]["time"],
+        "temperatureC": data["current"]["temperature_2m"],
+        "humidityPct": data["current"]["relative_humidity_2m"],
+        "windKmh": data["current"]["wind_speed_10m"],
+    }))
+}
+
+// --- The 5 rebuilt Rust Local MCP Utilities ---
+
+pub fn mcp_world_clock(zone_a: &str, zone_b: &str, instant_utc: Option<DateTime<Utc>>) -> Result<serde_json::Value, ToolError> {
+    let tz_a: Tz = zone_a
+        .parse()
+        .map_err(|_| ToolError::InvalidInput(format!("Invalid IANA time zone: '{zone_a}'")))?;
+    let tz_b: Tz = zone_b
+        .parse()
+        .map_err(|_| ToolError::InvalidInput(format!("Invalid IANA time zone: '{zone_b}'")))?;
+    let now = instant_utc.unwrap_or_else(Utc::now);
+    let a = now.with_timezone(&tz_a);
+    let b = now.with_timezone(&tz_b);
+    Ok(json!({
+        "utc": now.to_rfc3339(),
+        "zoneA": { "zone": zone_a, "date": a.format("%Y-%m-%d").to_string(), "time": a.format("%H:%M:%S").to_string() },
+        "zoneB": { "zone": zone_b, "date": b.format("%Y-%m-%d").to_string(), "time": b.format("%H:%M:%S").to_string() },
+    }))
+}
+
+pub fn mcp_top_processes(limit: usize) -> serde_json::Value {
+    json!({ "processes": sage_windows::list_top_processes(limit) })
+}
+
+pub fn mcp_network_summary() -> serde_json::Value {
+    sage_windows::list_network_summary()
+}
+
+pub fn mcp_unit_convert(value: f64, from: &str, to: &str) -> Result<serde_json::Value, ToolError> {
+    let f = from.trim().to_ascii_lowercase();
+    let t = to.trim().to_ascii_lowercase();
+    let result = match (f.as_str(), t.as_str()) {
+        ("c" | "celsius", "f" | "fahrenheit") => value * 9.0 / 5.0 + 32.0,
+        ("f" | "fahrenheit", "c" | "celsius") => (value - 32.0) * 5.0 / 9.0,
+        ("c" | "celsius", "k" | "kelvin") => value + 273.15,
+        ("k" | "kelvin", "c" | "celsius") => value - 273.15,
+        ("km", "mi" | "miles") => value * 0.621371,
+        ("mi" | "miles", "km") => value / 0.621371,
+        ("m", "ft" | "feet") => value * 3.28084,
+        ("ft" | "feet", "m") => value / 3.28084,
+        ("kg", "lb" | "lbs") => value * 2.20462,
+        ("lb" | "lbs", "kg") => value / 2.20462,
+        ("gb", "mb") => value * 1024.0,
+        ("mb", "gb") => value / 1024.0,
+        (a, b) if a == b => value,
+        _ => {
+            return Err(ToolError::InvalidInput(format!(
+                "Cannot convert between incompatible units '{from}' and '{to}'."
+            )))
+        }
+    };
+    Ok(json!({ "input": value, "from": from, "to": to, "result": (result * 10000.0).round() / 10000.0 }))
+}
+
+pub fn mcp_format_json(raw: &str) -> Result<serde_json::Value, ToolError> {
+    let parsed: serde_json::Value = serde_json::from_str(raw)
+        .map_err(|e| ToolError::InvalidInput(format!("Malformed JSON (original preserved): {e}")))?;
+    let formatted = serde_json::to_string_pretty(&parsed)
+        .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
+    Ok(json!({ "formatted": formatted }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unit_convert_and_json_format_and_world_clock() {
+        let c2f = mcp_unit_convert(0.0, "celsius", "fahrenheit").unwrap();
+        assert_eq!(c2f["result"].as_f64().unwrap(), 32.0);
+        assert!(mcp_unit_convert(10.0, "celsius", "km").is_err());
+
+        let fmt = mcp_format_json("{\"b\":1,\"a\":{\"x\":true}}").unwrap();
+        assert!(fmt["formatted"].as_str().unwrap().contains('\n'));
+        assert!(mcp_format_json("{bad").is_err());
+
+        let dt = DateTime::parse_from_rfc3339("2026-12-25T23:30:00Z").unwrap().with_timezone(&Utc);
+        let wc = mcp_world_clock("UTC", "Asia/Tokyo", Some(dt)).unwrap();
+        assert_eq!(wc["zoneA"]["date"], "2026-12-25");
+        assert_eq!(wc["zoneB"]["date"], "2026-12-26");
+        assert!(mcp_world_clock("Invalid/Zone", "UTC", Some(dt)).is_err());
+    }
+
+    #[test]
+    fn website_rejects_bad_scheme() {
+        assert!(resolve_website_url("javascript:alert(1)", &BTreeMap::new()).is_err());
+    }
+
+    #[test]
+    fn note_append_idempotency_and_undo() {
+        let store = SageStore::open_in_memory().unwrap();
+        let dir = std::env::temp_dir().join(format!("sage-note-test-{}", Utc::now().timestamp_nanos_opt().unwrap_or(0)));
+        let r1 = save_note_append(&store, "req-note-1", &dir, "Focus.md", "Plan sprint").unwrap();
+        let r2 = save_note_append(&store, "req-note-1", &dir, "Focus.md", "Plan sprint").unwrap();
+        assert_eq!(r1["undoToken"], r2["undoToken"]);
+        let content = std::fs::read_to_string(dir.join("Focus.md")).unwrap();
+        assert_eq!(content.matches("Plan sprint").count(), 1);
+        let tok = r1["undoToken"].as_str().unwrap();
+        undo_note_append(&store, tok).unwrap();
+        assert!(!dir.join("Focus.md").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

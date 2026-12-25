@@ -1,0 +1,887 @@
+use chrono::{DateTime, Utc};
+use directories::ProjectDirs;
+use rusqlite::{params, Connection, OptionalExtension};
+use sage_core::{
+    AppSettings, AuditEntry, ChatMessage, ChatSession, KeyStatus, MemoryEntry, TaskRun,
+};
+use sage_widgets::{default_study_panel, NamedLayout, WidgetRecord};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use thiserror::Error;
+
+const VAULT_SERVICE: &str = "dev.sage.desktop";
+
+pub const MANAGED_KEYS: &[(&str, &str)] = &[
+    ("GEMINI_API_KEY", "Google Gemini API key"),
+    ("OPENROUTER_API_KEY", "OpenRouter API key"),
+    ("HUGGINGFACE_API_KEY", "Hugging Face API key"),
+    ("HERMES_API_KEY", "Hermes API token"),
+];
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("Database error: {0}")]
+    Db(#[from] rusqlite::Error),
+    #[error("Serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("IO error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("Vault error: {0}")]
+    Vault(String),
+    #[error("Conflict: {0}")]
+    Conflict(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NoteRecord {
+    pub id: String,
+    pub path: String,
+    pub pre_hash: String,
+    pub post_hash: String,
+    pub previous_content: Option<String>,
+    pub appended_text: String,
+    pub created_at: DateTime<Utc>,
+    pub undone: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IdempotencyEntry {
+    pub request_id: String,
+    pub payload_hash: String,
+    pub result_json: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpServerConfig {
+    pub id: String,
+    pub name: String,
+    pub transport: String, // "stdio" | "streamable_http" | "sse" | "builtin"
+    pub endpoint_or_command: String,
+    pub args: Vec<String>,
+    pub working_dir: Option<String>,
+    pub env_secret_refs: BTreeMap<String, String>,
+    pub header_secret_refs: BTreeMap<String, String>,
+    pub auto_connect: bool,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HermesRunRecord {
+    pub local_request_id: String,
+    pub idempotency_key: String,
+    pub remote_run_id: Option<String>,
+    pub profile: String,
+    pub session_id: String,
+    pub instruction: String,
+    pub status: String, // "pending_submit" | "queued" | "running" | "stop_requested" | "completed" | "failed" | "cancelled" | "interrupted" | "unknown"
+    pub last_event_seq: u64,
+    pub output_text: String,
+    pub error_text: Option<String>,
+    pub artifacts: Vec<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+pub struct SageStore {
+    conn: Mutex<Connection>,
+    pub data_dir: PathBuf,
+}
+
+impl SageStore {
+    pub fn default_data_dir() -> PathBuf {
+        if let Ok(custom) = std::env::var("SAGE_DATA_DIR") {
+            let trimmed = custom.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
+        if let Some(proj) = ProjectDirs::from("dev", "sage", "Sage") {
+            return proj.data_local_dir().to_path_buf();
+        }
+        PathBuf::from(".").join(".sage-data")
+    }
+
+    pub fn default_notes_dir() -> PathBuf {
+        if let Ok(custom) = std::env::var("SAGE_NOTES_DIR") {
+            let trimmed = custom.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
+        if let Some(user_dirs) = directories::UserDirs::new() {
+            if let Some(docs) = user_dirs.document_dir() {
+                return docs.join("Sage").join("Notes");
+            }
+            return user_dirs.home_dir().join("Documents").join("Sage").join("Notes");
+        }
+        Self::default_data_dir().join("Notes")
+    }
+
+    pub fn open_default() -> Result<Self, StoreError> {
+        let dir = Self::default_data_dir();
+        std::fs::create_dir_all(&dir)?;
+        let db_path = dir.join("sage.db");
+        Self::open_at(&db_path, dir)
+    }
+
+    pub fn open_in_memory() -> Result<Self, StoreError> {
+        let conn = Connection::open_in_memory()?;
+        let store = Self {
+            conn: Mutex::new(conn),
+            data_dir: std::env::temp_dir().join("sage-test-data"),
+        };
+        store.migrate()?;
+        Ok(store)
+    }
+
+    pub fn open_at(db_path: &Path, data_dir: PathBuf) -> Result<Self, StoreError> {
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(db_path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        let store = Self {
+            conn: Mutex::new(conn),
+            data_dir,
+        };
+        store.migrate()?;
+        Ok(store)
+    }
+
+    fn migrate(&self) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("store lock");
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS kv_store (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS chat_sessions (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                workspace TEXT NOT NULL,
+                private_mode INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS chat_messages (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                route TEXT,
+                attachments_json TEXT NOT NULL,
+                included_context_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (session_id) REFERENCES chat_sessions(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS task_runs (
+                id TEXT PRIMARY KEY,
+                payload_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS idempotency (
+                request_id TEXT PRIMARY KEY,
+                payload_hash TEXT NOT NULL,
+                result_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS note_ledger (
+                id TEXT PRIMARY KEY,
+                payload_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS widgets (
+                id TEXT PRIMARY KEY,
+                payload_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS named_layouts (
+                name TEXT PRIMARY KEY,
+                payload_json TEXT NOT NULL,
+                saved_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS memories (
+                id TEXT PRIMARY KEY,
+                workspace TEXT NOT NULL,
+                category TEXT NOT NULL,
+                content TEXT NOT NULL,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS app_aliases (
+                alias TEXT PRIMARY KEY,
+                target_path TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS mcp_servers (
+                id TEXT PRIMARY KEY,
+                payload_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS hermes_runs (
+                local_request_id TEXT PRIMARY KEY,
+                payload_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS audit_log (
+                id TEXT PRIMARY KEY,
+                timestamp TEXT NOT NULL,
+                source TEXT NOT NULL,
+                action TEXT NOT NULL,
+                decision TEXT NOT NULL,
+                duration_ms INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                summary TEXT NOT NULL
+            );
+            "#,
+        )?;
+        Ok(())
+    }
+
+    pub fn load_settings(&self) -> Result<AppSettings, StoreError> {
+        let mut settings = match self.get_kv("app_settings")? {
+            Some(json) => serde_json::from_str::<AppSettings>(&json)?,
+            None => {
+                let mut s = AppSettings::default();
+                s.notes_dir = Self::default_notes_dir().to_string_lossy().to_string();
+                s.output_dir = self.data_dir.join("Outputs").to_string_lossy().to_string();
+                s.approved_folders = vec![s.notes_dir.clone(), s.output_dir.clone()];
+                s
+            }
+        };
+        // Bootstrap non-secret defaults from environment if empty
+        if settings.providers.hermes_base_url.is_empty() {
+            if let Ok(v) = std::env::var("HERMES_BASE_URL") {
+                if !v.trim().is_empty() {
+                    settings.providers.hermes_base_url = v.trim().to_string();
+                }
+            }
+        }
+        if settings.notes_dir.is_empty() {
+            settings.notes_dir = Self::default_notes_dir().to_string_lossy().to_string();
+        }
+        if settings.output_dir.is_empty() {
+            settings.output_dir = self.data_dir.join("Outputs").to_string_lossy().to_string();
+        }
+        Ok(settings)
+    }
+
+    pub fn save_settings(&self, settings: &AppSettings) -> Result<(), StoreError> {
+        self.set_kv("app_settings", &serde_json::to_string(settings)?)
+    }
+
+    pub fn get_kv(&self, key: &str) -> Result<Option<String>, StoreError> {
+        let conn = self.conn.lock().expect("store lock");
+        let val = conn
+            .query_row("SELECT value FROM kv_store WHERE key = ?1", params![key], |r| r.get(0))
+            .optional()?;
+        Ok(val)
+    }
+
+    pub fn set_kv(&self, key: &str, value: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("store lock");
+        conn.execute(
+            "INSERT INTO kv_store (key, value, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![key, value, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn check_idempotency(&self, request_id: &str) -> Result<Option<IdempotencyEntry>, StoreError> {
+        let conn = self.conn.lock().expect("store lock");
+        let row = conn
+            .query_row(
+                "SELECT request_id, payload_hash, result_json FROM idempotency WHERE request_id = ?1",
+                params![request_id],
+                |r| {
+                    Ok(IdempotencyEntry {
+                        request_id: r.get(0)?,
+                        payload_hash: r.get(1)?,
+                        result_json: r.get(2)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn save_idempotency(
+        &self,
+        request_id: &str,
+        payload_hash: &str,
+        result_json: &str,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("store lock");
+        conn.execute(
+            "INSERT OR IGNORE INTO idempotency (request_id, payload_hash, result_json, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![request_id, payload_hash, result_json, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_session(&self, session: &ChatSession) -> Result<(), StoreError> {
+        if session.private_mode {
+            return Ok(()); // Private sessions are kept only in memory and discarded on close.
+        }
+        let conn = self.conn.lock().expect("store lock");
+        conn.execute(
+            "INSERT INTO chat_sessions (id, title, workspace, private_mode, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET title = excluded.title, workspace = excluded.workspace, updated_at = excluded.updated_at",
+            params![
+                session.id,
+                session.title,
+                session.workspace,
+                session.private_mode as i32,
+                session.created_at.to_rfc3339(),
+                session.updated_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_sessions(&self) -> Result<Vec<ChatSession>, StoreError> {
+        let conn = self.conn.lock().expect("store lock");
+        let mut stmt = conn.prepare(
+            "SELECT id, title, workspace, private_mode, created_at, updated_at
+             FROM chat_sessions ORDER BY updated_at DESC LIMIT 100",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let ca: String = r.get(4)?;
+            let ua: String = r.get(5)?;
+            Ok(ChatSession {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                workspace: r.get(2)?,
+                private_mode: r.get::<_, i32>(3)? != 0,
+                created_at: DateTime::parse_from_rfc3339(&ca)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+                updated_at: DateTime::parse_from_rfc3339(&ua)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn save_message(&self, msg: &ChatMessage, private_mode: bool) -> Result<(), StoreError> {
+        if private_mode {
+            return Ok(());
+        }
+        let conn = self.conn.lock().expect("store lock");
+        conn.execute(
+            "INSERT INTO chat_messages (id, session_id, role, content, route, attachments_json, included_context_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                msg.id,
+                msg.session_id,
+                msg.role,
+                msg.content,
+                msg.route,
+                serde_json::to_string(&msg.attachments)?,
+                serde_json::to_string(&msg.included_context)?,
+                msg.created_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_messages(&self, session_id: &str) -> Result<Vec<ChatMessage>, StoreError> {
+        let conn = self.conn.lock().expect("store lock");
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, role, content, route, attachments_json, included_context_json, created_at
+             FROM chat_messages WHERE session_id = ?1 ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map(params![session_id], |r| {
+            let att: String = r.get(5)?;
+            let ctx: String = r.get(6)?;
+            let ca: String = r.get(7)?;
+            Ok(ChatMessage {
+                id: r.get(0)?,
+                session_id: r.get(1)?,
+                role: r.get(2)?,
+                content: r.get(3)?,
+                route: r.get(4)?,
+                attachments: serde_json::from_str(&att).unwrap_or_default(),
+                included_context: serde_json::from_str(&ctx).unwrap_or_default(),
+                created_at: DateTime::parse_from_rfc3339(&ca)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn clear_messages(&self, session_id: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("store lock");
+        conn.execute("DELETE FROM chat_messages WHERE session_id = ?1", params![session_id])?;
+        Ok(())
+    }
+
+    pub fn save_task_run(&self, run: &TaskRun) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("store lock");
+        conn.execute(
+            "INSERT INTO task_runs (id, payload_json, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json, updated_at = excluded.updated_at",
+            params![run.id, serde_json::to_string(run)?, run.updated_at.to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_task_runs(&self) -> Result<Vec<TaskRun>, StoreError> {
+        let conn = self.conn.lock().expect("store lock");
+        let mut stmt = conn.prepare("SELECT payload_json FROM task_runs ORDER BY updated_at DESC LIMIT 100")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let Ok(run) = serde_json::from_str::<TaskRun>(&row?) {
+                out.push(run);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn save_note_record(&self, rec: &NoteRecord) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("store lock");
+        conn.execute(
+            "INSERT INTO note_ledger (id, payload_json, created_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json",
+            params![rec.id, serde_json::to_string(rec)?, rec.created_at.to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_note_record(&self, id: &str) -> Result<Option<NoteRecord>, StoreError> {
+        let conn = self.conn.lock().expect("store lock");
+        let json: Option<String> = conn
+            .query_row("SELECT payload_json FROM note_ledger WHERE id = ?1", params![id], |r| r.get(0))
+            .optional()?;
+        Ok(json.and_then(|s| serde_json::from_str(&s).ok()))
+    }
+
+    pub fn save_widget(&self, widget: &WidgetRecord) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("store lock");
+        conn.execute(
+            "INSERT INTO widgets (id, payload_json, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json, updated_at = excluded.updated_at",
+            params![widget.id, serde_json::to_string(widget)?, widget.updated_at.to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_widget(&self, id: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("store lock");
+        conn.execute("DELETE FROM widgets WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn list_widgets(&self) -> Result<Vec<WidgetRecord>, StoreError> {
+        let conn = self.conn.lock().expect("store lock");
+        let mut stmt = conn.prepare("SELECT payload_json FROM widgets ORDER BY updated_at ASC")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let Ok(w) = serde_json::from_str::<WidgetRecord>(&row?) {
+                out.push(w);
+            }
+        }
+        drop(stmt);
+        drop(conn);
+        if out.is_empty() {
+            let study = default_study_panel();
+            self.save_widget(&study)?;
+            out.push(study);
+        }
+        Ok(out)
+    }
+
+    pub fn save_layout(&self, layout: &NamedLayout) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("store lock");
+        conn.execute(
+            "INSERT INTO named_layouts (name, payload_json, saved_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(name) DO UPDATE SET payload_json = excluded.payload_json, saved_at = excluded.saved_at",
+            params![layout.name, serde_json::to_string(layout)?, layout.saved_at.to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_layouts(&self) -> Result<Vec<NamedLayout>, StoreError> {
+        let conn = self.conn.lock().expect("store lock");
+        let mut stmt = conn.prepare("SELECT payload_json FROM named_layouts ORDER BY saved_at DESC")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        Ok(rows.filter_map(|r| r.ok().and_then(|s| serde_json::from_str(&s).ok())).collect())
+    }
+
+    pub fn save_memory(&self, entry: &MemoryEntry, private_mode: bool) -> Result<(), StoreError> {
+        if private_mode {
+            return Err(StoreError::Conflict(
+                "Private chat cannot persist memories.".to_string(),
+            ));
+        }
+        let conn = self.conn.lock().expect("store lock");
+        conn.execute(
+            "INSERT INTO memories (id, workspace, category, content, pinned, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET category = excluded.category, content = excluded.content, pinned = excluded.pinned, updated_at = excluded.updated_at",
+            params![
+                entry.id,
+                entry.workspace,
+                entry.category,
+                entry.content,
+                entry.pinned as i32,
+                entry.created_at.to_rfc3339(),
+                entry.updated_at.to_rfc3339(),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn recall_memories(&self, workspace: &str, query: Option<&str>) -> Result<Vec<MemoryEntry>, StoreError> {
+        let conn = self.conn.lock().expect("store lock");
+        let mut stmt = conn.prepare(
+            "SELECT id, workspace, category, content, pinned, created_at, updated_at
+             FROM memories WHERE workspace = ?1 ORDER BY pinned DESC, updated_at DESC",
+        )?;
+        let q = query.map(|s| s.trim().to_lowercase()).unwrap_or_default();
+        let rows = stmt.query_map(params![workspace], |r| {
+            let ca: String = r.get(5)?;
+            let ua: String = r.get(6)?;
+            Ok(MemoryEntry {
+                id: r.get(0)?,
+                workspace: r.get(1)?,
+                category: r.get(2)?,
+                content: r.get(3)?,
+                pinned: r.get::<_, i32>(4)? != 0,
+                created_at: DateTime::parse_from_rfc3339(&ca).map(|d| d.with_timezone(&Utc)).unwrap_or_else(|_| Utc::now()),
+                updated_at: DateTime::parse_from_rfc3339(&ua).map(|d| d.with_timezone(&Utc)).unwrap_or_else(|_| Utc::now()),
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let e = row?;
+            if q.is_empty()
+                || e.content.to_lowercase().contains(&q)
+                || e.category.to_lowercase().contains(&q)
+            {
+                out.push(e);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn delete_memory(&self, id: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("store lock");
+        conn.execute("DELETE FROM memories WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn clear_memories(&self, workspace: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("store lock");
+        conn.execute("DELETE FROM memories WHERE workspace = ?1", params![workspace])?;
+        Ok(())
+    }
+
+    pub fn save_app_alias(&self, alias: &str, target_path: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("store lock");
+        conn.execute(
+            "INSERT INTO app_aliases (alias, target_path, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(alias) DO UPDATE SET target_path = excluded.target_path, updated_at = excluded.updated_at",
+            params![alias.to_lowercase(), target_path, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_app_aliases(&self) -> Result<BTreeMap<String, String>, StoreError> {
+        let conn = self.conn.lock().expect("store lock");
+        let mut stmt = conn.prepare("SELECT alias, target_path FROM app_aliases")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut map = BTreeMap::new();
+        for r in rows {
+            let (k, v) = r?;
+            map.insert(k, v);
+        }
+        Ok(map)
+    }
+
+    pub fn save_mcp_server(&self, srv: &McpServerConfig) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("store lock");
+        conn.execute(
+            "INSERT INTO mcp_servers (id, payload_json, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json, updated_at = excluded.updated_at",
+            params![srv.id, serde_json::to_string(srv)?, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_mcp_server(&self, id: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("store lock");
+        conn.execute("DELETE FROM mcp_servers WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn list_mcp_servers(&self) -> Result<Vec<McpServerConfig>, StoreError> {
+        let conn = self.conn.lock().expect("store lock");
+        let mut stmt = conn.prepare("SELECT payload_json FROM mcp_servers ORDER BY updated_at ASC")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out: Vec<McpServerConfig> = rows
+            .filter_map(|r| r.ok().and_then(|s| serde_json::from_str(&s).ok()))
+            .collect();
+        drop(stmt);
+        drop(conn);
+        if !out.iter().any(|s| s.id == "sage-local-utilities") {
+            let builtin = McpServerConfig {
+                id: "sage-local-utilities".to_string(),
+                name: "Sage Local Utilities".to_string(),
+                transport: "builtin".to_string(),
+                endpoint_or_command: "builtin://local-utilities".to_string(),
+                args: vec![],
+                working_dir: None,
+                env_secret_refs: BTreeMap::new(),
+                header_secret_refs: BTreeMap::new(),
+                auto_connect: true,
+                enabled: true,
+            };
+            self.save_mcp_server(&builtin)?;
+            out.insert(0, builtin);
+        }
+        Ok(out)
+    }
+
+    pub fn save_hermes_run(&self, run: &HermesRunRecord) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("store lock");
+        conn.execute(
+            "INSERT INTO hermes_runs (local_request_id, payload_json, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(local_request_id) DO UPDATE SET payload_json = excluded.payload_json, updated_at = excluded.updated_at",
+            params![run.local_request_id, serde_json::to_string(run)?, run.updated_at.to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_hermes_runs(&self, profile: Option<&str>) -> Result<Vec<HermesRunRecord>, StoreError> {
+        let conn = self.conn.lock().expect("store lock");
+        let mut stmt = conn.prepare("SELECT payload_json FROM hermes_runs ORDER BY updated_at DESC LIMIT 200")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let Ok(run) = serde_json::from_str::<HermesRunRecord>(&row?) {
+                if profile.is_none() || profile == Some(run.profile.as_str()) {
+                    out.push(run);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn append_audit(&self, entry: &AuditEntry) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("store lock");
+        conn.execute(
+            "INSERT INTO audit_log (id, timestamp, source, action, decision, duration_ms, status, summary)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                entry.id,
+                entry.timestamp.to_rfc3339(),
+                entry.source,
+                entry.action,
+                entry.decision,
+                entry.duration_ms as i64,
+                entry.status,
+                entry.summary,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_audit(&self, limit: usize) -> Result<Vec<AuditEntry>, StoreError> {
+        let conn = self.conn.lock().expect("store lock");
+        let mut stmt = conn.prepare(
+            "SELECT id, timestamp, source, action, decision, duration_ms, status, summary
+             FROM audit_log ORDER BY timestamp DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            let ts: String = r.get(1)?;
+            Ok(AuditEntry {
+                id: r.get(0)?,
+                timestamp: DateTime::parse_from_rfc3339(&ts).map(|d| d.with_timezone(&Utc)).unwrap_or_else(|_| Utc::now()),
+                source: r.get(2)?,
+                action: r.get(3)?,
+                decision: r.get(4)?,
+                duration_ms: r.get::<_, i64>(5)? as u64,
+                status: r.get(6)?,
+                summary: r.get(7)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn export_sanitized_profile(&self) -> Result<serde_json::Value, StoreError> {
+        Ok(serde_json::json!({
+            "exportedAt": Utc::now().to_rfc3339(),
+            "settings": self.load_settings()?,
+            "widgets": self.list_widgets()?,
+            "layouts": self.list_layouts()?,
+            "appAliases": self.list_app_aliases()?,
+            "note": "Credentials and raw secrets are excluded by design."
+        }))
+    }
+
+    /// Reads a secret from Windows Credential Manager (when on Windows), otherwise env var.
+    pub fn get_secret(&self, key_name: &str) -> Option<String> {
+        if let Some(v) = vault_get(key_name) {
+            if !v.is_empty() {
+                return Some(v);
+            }
+        }
+        std::env::var(key_name).ok().filter(|v| !v.trim().is_empty())
+    }
+
+    pub fn set_secret(&self, key_name: &str, value: &str) -> Result<(), StoreError> {
+        if value.trim().is_empty() {
+            return vault_delete(key_name);
+        }
+        vault_set(key_name, value.trim())
+    }
+
+    pub fn delete_secret(&self, key_name: &str) -> Result<(), StoreError> {
+        vault_delete(key_name)
+    }
+
+    pub fn list_key_statuses(&self) -> Vec<KeyStatus> {
+        MANAGED_KEYS
+            .iter()
+            .map(|(name, label)| {
+                let in_vault = vault_get(name).map(|v| !v.is_empty()).unwrap_or(false);
+                let in_env = std::env::var(name)
+                    .map(|v| !v.trim().is_empty())
+                    .unwrap_or(false);
+                let (source, configured) = if in_vault {
+                    ("vault", true)
+                } else if in_env {
+                    ("env", true)
+                } else {
+                    ("missing", false)
+                };
+                KeyStatus {
+                    name: (*name).to_string(),
+                    label: (*label).to_string(),
+                    source: source.to_string(),
+                    configured,
+                }
+            })
+            .collect()
+    }
+}
+
+#[cfg(windows)]
+fn vault_get(key: &str) -> Option<String> {
+    keyring::Entry::new(VAULT_SERVICE, key)
+        .ok()?
+        .get_password()
+        .ok()
+}
+
+#[cfg(windows)]
+fn vault_set(key: &str, val: &str) -> Result<(), StoreError> {
+    let entry = keyring::Entry::new(VAULT_SERVICE, key).map_err(|e| StoreError::Vault(e.to_string()))?;
+    entry
+        .set_password(val)
+        .map_err(|e| StoreError::Vault(e.to_string()))
+}
+
+#[cfg(windows)]
+fn vault_delete(key: &str) -> Result<(), StoreError> {
+    let entry = keyring::Entry::new(VAULT_SERVICE, key).map_err(|e| StoreError::Vault(e.to_string()))?;
+    match entry.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(e) => Err(StoreError::Vault(e.to_string())),
+    }
+}
+
+#[cfg(not(windows))]
+static FALLBACK_VAULT: std::sync::OnceLock<Mutex<BTreeMap<String, String>>> = std::sync::OnceLock::new();
+
+#[cfg(not(windows))]
+fn vault_get(key: &str) -> Option<String> {
+    FALLBACK_VAULT
+        .get_or_init(|| Mutex::new(BTreeMap::new()))
+        .lock()
+        .ok()?
+        .get(key)
+        .cloned()
+}
+
+#[cfg(not(windows))]
+fn vault_set(key: &str, val: &str) -> Result<(), StoreError> {
+    let _ = VAULT_SERVICE;
+    FALLBACK_VAULT
+        .get_or_init(|| Mutex::new(BTreeMap::new()))
+        .lock()
+        .expect("vault lock")
+        .insert(key.to_string(), val.to_string());
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn vault_delete(key: &str) -> Result<(), StoreError> {
+    FALLBACK_VAULT
+        .get_or_init(|| Mutex::new(BTreeMap::new()))
+        .lock()
+        .expect("vault lock")
+        .remove(key);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_memory_scope_and_private_mode() {
+        let store = SageStore::open_in_memory().unwrap();
+        let entry = MemoryEntry {
+            id: "m1".into(),
+            workspace: "Atlas".into(),
+            category: "notes".into(),
+            content: "Save notes in the Atlas folder".into(),
+            pinned: true,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        store.save_memory(&entry, false).unwrap();
+        assert_eq!(store.recall_memories("Atlas", Some("Atlas")).unwrap().len(), 1);
+        assert_eq!(store.recall_memories("Other", Some("Atlas")).unwrap().len(), 0);
+        assert!(store.save_memory(&entry, true).is_err());
+    }
+
+    #[test]
+    fn idempotency_prevents_duplicate_records() {
+        let store = SageStore::open_in_memory().unwrap();
+        store.save_idempotency("req-1", "hash-a", "{\"ok\":true}").unwrap();
+        let found = store.check_idempotency("req-1").unwrap().unwrap();
+        assert_eq!(found.payload_hash, "hash-a");
+    }
+}

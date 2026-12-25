@@ -1,0 +1,150 @@
+use crate::blackout::BlackoutCoordinator;
+use sage_audio::AudioPipelineStatus;
+use sage_core::{AppSettings, ControlMode, RuntimeSnapshot, VoiceState};
+use sage_cua::CuaCoordinator;
+use sage_focus::FocusScheduler;
+use sage_overlay::OverlayStore;
+use sage_policy::PolicyEngine;
+use sage_store::SageStore;
+use sage_vision::{NewestFrameQueue, ShareSessionState};
+use sage_widgets::WidgetHistory;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use tokio_util::sync::CancellationToken;
+
+pub struct AppState {
+    pub store: Arc<SageStore>,
+    pub settings: Mutex<AppSettings>,
+    pub focus: Mutex<FocusScheduler>,
+    pub policy: Mutex<PolicyEngine>,
+    pub cua: Mutex<CuaCoordinator>,
+    pub overlay: Mutex<OverlayStore>,
+    pub share: Mutex<ShareSessionState>,
+    pub frame_queue: Mutex<NewestFrameQueue>,
+    pub audio: Mutex<AudioPipelineStatus>,
+    pub widget_history: Mutex<WidgetHistory>,
+    pub blackout: Mutex<BlackoutCoordinator>,
+    pub pending_approvals: Mutex<HashMap<String, sage_core::ApprovalRequest>>,
+    pub pending_power_tokens: Mutex<HashMap<String, (String, chrono::DateTime<chrono::Utc>)>>,
+    pub private_messages: Mutex<HashMap<String, Vec<sage_core::ChatMessage>>>,
+    pub voice_state: Mutex<VoiceState>,
+    pub last_error: Mutex<Option<String>>,
+    pub cancel_token: Mutex<CancellationToken>,
+    pub theme_version: Mutex<u32>,
+    pub shortcut_status: Mutex<HashMap<String, String>>,
+    pub windows_hidden_for_blackout: Mutex<Vec<String>>,
+}
+
+impl AppState {
+    pub fn load() -> anyhow::Result<Self> {
+        let store = Arc::new(SageStore::open_default()?);
+        let settings = store.load_settings()?;
+        let mut focus = FocusScheduler::new();
+        focus.eye_care.interval_secs = settings.focus.eye_care_interval_secs;
+        focus.eye_care.break_secs = settings.focus.eye_care_break_secs;
+        focus.eye_care.warning_secs = settings.focus.eye_care_warning_secs;
+        let _ = focus.set_eye_care_enabled(settings.focus.strict_eye_care_enabled);
+
+        let policy = PolicyEngine::new(
+            settings.providers.local_only,
+            settings.tool_permissions.clone(),
+        );
+        let mut audio = AudioPipelineStatus::default();
+        audio.muted = settings.voice.muted;
+        audio.wake_enabled = settings.voice.wake_word_enabled;
+        audio.selected_input = settings.voice.input_device.clone();
+
+        Ok(Self {
+            store,
+            settings: Mutex::new(settings),
+            focus: Mutex::new(focus),
+            policy: Mutex::new(policy),
+            cua: Mutex::new(CuaCoordinator::default()),
+            overlay: Mutex::new(OverlayStore::new()),
+            share: Mutex::new(ShareSessionState::default()),
+            frame_queue: Mutex::new(NewestFrameQueue::default()),
+            audio: Mutex::new(audio),
+            widget_history: Mutex::new(WidgetHistory::default()),
+            blackout: Mutex::new(BlackoutCoordinator::default()),
+            pending_approvals: Mutex::new(HashMap::new()),
+            pending_power_tokens: Mutex::new(HashMap::new()),
+            private_messages: Mutex::new(HashMap::new()),
+            voice_state: Mutex::new(VoiceState::Ready),
+            last_error: Mutex::new(None),
+            cancel_token: Mutex::new(CancellationToken::new()),
+            theme_version: Mutex::new(1),
+            shortcut_status: Mutex::new(HashMap::new()),
+            windows_hidden_for_blackout: Mutex::new(Vec::new()),
+        })
+    }
+
+    pub fn runtime_snapshot(&self) -> RuntimeSnapshot {
+        let share = self.share.lock().expect("share lock");
+        let cua = self.cua.lock().expect("cua lock");
+        let voice_state = *self.voice_state.lock().expect("voice lock");
+        let last_error = self.last_error.lock().expect("err lock").clone();
+        let (active_window_title, active_process_name) =
+            sage_windows::get_active_window_summary();
+
+        RuntimeSnapshot {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            voice_state,
+            control_mode: cua.mode,
+            sharing_active: share.active,
+            sharing_source: share.source.as_ref().map(|s| s.title.clone()),
+            sharing_recipient: share.recipient_model.clone(),
+            sharing_started_at: share.started_at,
+            active_window_title,
+            active_process_name,
+            last_error,
+            emergency_stopped: cua.emergency_stopped,
+            platform: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+        }
+    }
+
+    pub fn emergency_stop_all(&self) -> String {
+        // Cancel pending async token and replace with a fresh token for later work.
+        {
+            let mut tok = self.cancel_token.lock().expect("cancel lock");
+            tok.cancel();
+            *tok = CancellationToken::new();
+        }
+        self.cua.lock().expect("cua lock").emergency_stop();
+        {
+            let mut share = self.share.lock().expect("share lock");
+            let mut q = self.frame_queue.lock().expect("queue lock");
+            share.stop("emergency_stop", &mut q);
+        }
+        self.audio.lock().expect("audio lock").stop_speech();
+        self.overlay
+            .lock()
+            .expect("overlay lock")
+            .apply(sage_overlay::AnnotationOp::Clear { monitor_id: None });
+        self.policy.lock().expect("policy lock").revoke_all_grants();
+        *self.voice_state.lock().expect("voice lock") = VoiceState::Ready;
+        let _ = self.store.append_audit(&sage_core::AuditEntry {
+            id: sage_core::new_id("aud"),
+            timestamp: chrono::Utc::now(),
+            source: "emergency_stop".to_string(),
+            action: "stop_all".to_string(),
+            decision: "user".to_string(),
+            duration_ms: 0,
+            status: "ok".to_string(),
+            summary: "Stopped automation, screen sharing, overlays, and queued speech. Strict eye breaks remain active if scheduled.".to_string(),
+        });
+        "Emergency stop completed. Automation, sharing, overlays, and speech stopped.".to_string()
+    }
+
+    pub fn is_eye_care_blackout(&self) -> bool {
+        self.focus.lock().expect("focus lock").eye_care.phase == sage_focus::EyeCarePhase::Blackout
+    }
+
+    pub fn set_control_mode(&self, mode: ControlMode) {
+        let mut cua = self.cua.lock().expect("cua lock");
+        cua.mode = mode;
+        if mode != ControlMode::Execute {
+            cua.grant = None;
+            cua.status.target_app = None;
+        }
+    }
+}

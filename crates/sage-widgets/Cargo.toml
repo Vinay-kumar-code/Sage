@@ -1,0 +1,11 @@
+[package]
+name = "sage-widgets"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+chrono.workspace = true
+regex.workspace = true
+sage-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true

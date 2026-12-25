@@ -1,0 +1,1637 @@
+use crate::state::AppState;
+use chrono::{Duration, Utc};
+use sage_core::{
+    derive_palette, parse_local_intent, AppSettings, ApprovalDecision, ApprovalRequest, AuditEntry,
+    ChatMessage, ChatSession, ControlMode, KeyStatus, LocalIntent, MemoryEntry, ProviderRoute,
+    RuntimeSnapshot, SageRequest, StepStatus, TaskRun, TaskStep, ThemePalette, VoiceState,
+};
+use sage_focus::{FocusSnapshot, TimerEntry, TimerKind};
+use sage_hermes::{HermesCapabilities, HermesClient};
+use sage_mcp::{McpServerStatus, McpToolInfo};
+use sage_models::ConnectionTestResult;
+use sage_overlay::{Annotation, AnnotationOp};
+use sage_policy::PolicyOutcome;
+use sage_store::{HermesRunRecord, McpServerConfig};
+use sage_vision::CaptureSource;
+use sage_widgets::{
+    build_isolated_srcdoc, update_checklist_item, NamedLayout, UpdateOutcome, WidgetRecord,
+};
+use sage_windows::{
+    build_settings_catalog, coverage_report, discover_apps, execute_power_action,
+    media_control_action, open_path_or_uri, resolve_app_launch, sample_system_status, AppEntry,
+    AppLaunchResult, SettingsCoverageReport, SystemStatusSnapshot, WindowsSettingEntry,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
+use tauri_plugin_autostart::ManagerExt;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BootstrapPayload {
+    pub settings: AppSettings,
+    pub palette: ThemePalette,
+    pub runtime: RuntimeSnapshot,
+    pub focus: FocusSnapshot,
+    pub widgets: Vec<WidgetRecord>,
+    pub layouts: Vec<NamedLayout>,
+    pub key_statuses: Vec<KeyStatus>,
+    pub sessions: Vec<ChatSession>,
+    pub tasks: Vec<TaskRun>,
+    pub mcp_servers: Vec<McpServerConfig>,
+    pub hermes_runs: Vec<HermesRunRecord>,
+    pub audio: sage_audio::AudioPipelineStatus,
+    pub cua: sage_cua::CuaDriverStatus,
+    pub shortcuts: std::collections::HashMap<String, String>,
+    pub tool_descriptors: Vec<sage_tools::ToolDescriptor>,
+    pub pending_approvals: Vec<ApprovalRequest>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsCatalogPayload {
+    pub entries: Vec<WindowsSettingEntry>,
+    pub report: SettingsCoverageReport,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatTurnResponse {
+    pub session_id: String,
+    pub user_message: ChatMessage,
+    pub assistant_message: ChatMessage,
+    pub task_run: Option<TaskRun>,
+    pub approval: Option<ApprovalRequest>,
+    pub navigate_to: Option<String>,
+    pub focus: FocusSnapshot,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendChatPayload {
+    pub session_id: String,
+    pub text: String,
+    pub workspace: String,
+    pub private_mode: bool,
+    pub excluded_memory_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PowerConfirmChallenge {
+    pub token: String,
+    pub action: String,
+    pub message: String,
+    pub expires_at: String,
+}
+
+#[tauri::command]
+pub fn get_bootstrap(state: State<'_, Arc<AppState>>) -> Result<BootstrapPayload, String> {
+    let settings = state.settings.lock().expect("settings lock").clone();
+    let tv = *state.theme_version.lock().expect("tv lock");
+    let palette = derive_palette(&settings.appearance.accent_color, settings.appearance.theme_mode, tv);
+    let runtime = state.runtime_snapshot();
+    let focus = state.focus.lock().expect("focus lock").snapshot();
+    let widgets = state.store.list_widgets().map_err(|e| e.to_string())?;
+    let layouts = state.store.list_layouts().map_err(|e| e.to_string())?;
+    let key_statuses = state.store.list_key_statuses();
+    let sessions = state.store.list_sessions().map_err(|e| e.to_string())?;
+    let tasks = state.store.list_task_runs().map_err(|e| e.to_string())?;
+    let mcp_servers = state.store.list_mcp_servers().map_err(|e| e.to_string())?;
+    let hermes_runs = state.store.list_hermes_runs(None).map_err(|e| e.to_string())?;
+    let audio = state.audio.lock().expect("audio lock").clone();
+    let cua = state.cua.lock().expect("cua lock").status.clone();
+    let shortcuts = state.shortcut_status.lock().expect("sc lock").clone();
+    let pending_approvals = state
+        .pending_approvals
+        .lock()
+        .expect("apr lock")
+        .values()
+        .cloned()
+        .collect();
+
+    Ok(BootstrapPayload {
+        settings,
+        palette,
+        runtime,
+        focus,
+        widgets,
+        layouts,
+        key_statuses,
+        sessions,
+        tasks,
+        mcp_servers,
+        hermes_runs,
+        audio,
+        cua,
+        shortcuts,
+        tool_descriptors: sage_tools::builtin_tool_descriptors(),
+        pending_approvals,
+    })
+}
+
+#[tauri::command]
+pub fn get_runtime_snapshot(state: State<'_, Arc<AppState>>) -> RuntimeSnapshot {
+    state.runtime_snapshot()
+}
+
+#[tauri::command]
+pub fn preview_accent(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    accent_color: String,
+    mode: sage_core::ThemeMode,
+) -> ThemePalette {
+    let mut tv = state.theme_version.lock().expect("tv lock");
+    *tv += 1;
+    let palette = derive_palette(&accent_color, mode, *tv);
+    let _ = app.emit("sage:theme", &palette);
+    palette
+}
+
+#[tauri::command]
+pub fn save_settings(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    new_settings: AppSettings,
+) -> Result<ThemePalette, String> {
+    if state.is_eye_care_blackout() && !new_settings.focus.strict_eye_care_enabled {
+        return Err("Cannot disable Strict 20-20-20 during an active blackout.".into());
+    }
+    state.store.save_settings(&new_settings).map_err(|e| e.to_string())?;
+
+    {
+        let mut policy = state.policy.lock().expect("policy lock");
+        policy.local_only = new_settings.providers.local_only;
+        policy.permissions = new_settings.tool_permissions.clone();
+    }
+    {
+        let mut focus = state.focus.lock().expect("focus lock");
+        focus.eye_care.interval_secs = new_settings.focus.eye_care_interval_secs.max(60);
+        focus.eye_care.break_secs = new_settings.focus.eye_care_break_secs.max(5);
+        focus.eye_care.warning_secs = new_settings.focus.eye_care_warning_secs;
+        focus.set_eye_care_enabled(new_settings.focus.strict_eye_care_enabled)?;
+    }
+    {
+        let mut audio = state.audio.lock().expect("audio lock");
+        audio.set_muted(new_settings.voice.muted);
+        audio.wake_enabled = new_settings.voice.wake_word_enabled;
+        audio.selected_input = new_settings.voice.input_device.clone();
+    }
+
+    let palette = {
+        let mut tv = state.theme_version.lock().expect("tv lock");
+        *tv += 1;
+        derive_palette(&new_settings.appearance.accent_color, new_settings.appearance.theme_mode, *tv)
+    };
+    *state.settings.lock().expect("settings lock") = new_settings;
+    let _ = app.emit("sage:theme", &palette);
+    let _ = app.emit("sage:state-changed", ());
+    Ok(palette)
+}
+
+#[tauri::command]
+pub fn list_key_statuses(state: State<'_, Arc<AppState>>) -> Vec<KeyStatus> {
+    state.store.list_key_statuses()
+}
+
+#[tauri::command]
+pub fn save_secret(
+    state: State<'_, Arc<AppState>>,
+    key_name: String,
+    value: String,
+) -> Result<Vec<KeyStatus>, String> {
+    state
+        .store
+        .set_secret(&key_name, &value)
+        .map_err(|e| e.to_string())?;
+    let _ = state.store.append_audit(&AuditEntry {
+        id: sage_core::new_id("aud"),
+        timestamp: Utc::now(),
+        source: "settings".into(),
+        action: "save_secret".into(),
+        decision: "user".into(),
+        duration_ms: 0,
+        status: "ok".into(),
+        summary: format!("Updated credential reference '{key_name}' in Vault."),
+    });
+    Ok(state.store.list_key_statuses())
+}
+
+#[tauri::command]
+pub fn delete_secret(
+    state: State<'_, Arc<AppState>>,
+    key_name: String,
+) -> Result<Vec<KeyStatus>, String> {
+    state
+        .store
+        .delete_secret(&key_name)
+        .map_err(|e| e.to_string())?;
+    Ok(state.store.list_key_statuses())
+}
+
+#[tauri::command]
+pub fn set_autostart(app: AppHandle, state: State<'_, Arc<AppState>>, enabled: bool) -> Result<bool, String> {
+    let mgr = app.autolaunch();
+    if enabled {
+        mgr.enable().map_err(|e| e.to_string())?;
+    } else {
+        mgr.disable().map_err(|e| e.to_string())?;
+    }
+    let mut settings = state.settings.lock().expect("settings lock");
+    settings.launch_at_sign_in = enabled;
+    let _ = state.store.save_settings(&settings);
+    Ok(enabled)
+}
+
+#[tauri::command]
+pub fn list_sessions(state: State<'_, Arc<AppState>>) -> Result<Vec<ChatSession>, String> {
+    state.store.list_sessions().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn create_session(
+    state: State<'_, Arc<AppState>>,
+    title: String,
+    workspace: String,
+    private_mode: bool,
+) -> Result<ChatSession, String> {
+    let now = Utc::now();
+    let sess = ChatSession {
+        id: sage_core::new_id("sess"),
+        title,
+        workspace,
+        private_mode,
+        created_at: now,
+        updated_at: now,
+    };
+    state
+        .store
+        .upsert_session(&sess)
+        .map_err(|e| e.to_string())?;
+    Ok(sess)
+}
+
+#[tauri::command]
+pub fn get_messages(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    private_mode: bool,
+) -> Result<Vec<ChatMessage>, String> {
+    if private_mode {
+        return Ok(state
+            .private_messages
+            .lock()
+            .expect("priv lock")
+            .get(&session_id)
+            .cloned()
+            .unwrap_or_default());
+    }
+    state
+        .store
+        .list_messages(&session_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn clear_session(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    private_mode: bool,
+) -> Result<(), String> {
+    if private_mode {
+        state
+            .private_messages
+            .lock()
+            .expect("priv lock")
+            .remove(&session_id);
+        return Ok(());
+    }
+    state
+        .store
+        .clear_messages(&session_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn send_chat_message(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    payload: SendChatPayload,
+) -> Result<ChatTurnResponse, String> {
+    let settings = state.settings.lock().expect("settings lock").clone();
+    let now = Utc::now();
+
+    // Workspace-scoped memories (excluded in private mode or if user unchecked).
+    let included_memories = if payload.private_mode {
+        Vec::new()
+    } else {
+        state
+            .store
+            .recall_memories(&payload.workspace, None)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|m| !payload.excluded_memory_ids.contains(&m.id))
+            .collect::<Vec<_>>()
+    };
+    let included_labels: Vec<String> = included_memories
+        .iter()
+        .map(|m| format!("{}: {}", m.category, m.content))
+        .collect();
+
+    let user_msg = ChatMessage {
+        id: sage_core::new_id("msg"),
+        session_id: payload.session_id.clone(),
+        role: "user".into(),
+        content: payload.text.clone(),
+        route: None,
+        attachments: vec![],
+        included_context: included_labels.clone(),
+        created_at: now,
+    };
+
+    if payload.private_mode {
+        state
+            .private_messages
+            .lock()
+            .expect("priv lock")
+            .entry(payload.session_id.clone())
+            .or_default()
+            .push(user_msg.clone());
+    } else {
+        let sess = ChatSession {
+            id: payload.session_id.clone(),
+            title: payload.text.chars().take(42).collect(),
+            workspace: payload.workspace.clone(),
+            private_mode: false,
+            created_at: now,
+            updated_at: now,
+        };
+        let _ = state.store.upsert_session(&sess);
+        let _ = state.store.save_message(&user_msg, false);
+    }
+
+    let intent = parse_local_intent(&payload.text);
+    let mut task_run: Option<TaskRun> = None;
+    let mut approval: Option<ApprovalRequest> = None;
+    let mut navigate_to: Option<String> = None;
+    let mut route_label = "Local".to_string();
+
+    let assistant_text = match intent {
+        LocalIntent::Help => {
+            "Local commands work offline without API keys:\n- `Start a 25-minute timer` (or `and save my plan: ...`)\n- `sqrt(144) + 25 * 4` or `/calc ...`\n- `/time` or `/status`\n- `/stopwatch`, `/pomodoro`, `stop all timers`\n- `/note <text>` to preview appending to Focus.md\n- `/search`, `/weather`, `/wiki` (blocked in Local only mode)\n- `/open <app or https://url>`\n- `/widget <description>` to open the widget builder\n- `/stop` for emergency stop".to_string()
+        }
+        LocalIntent::StopAllControl => state.emergency_stop_all(),
+        LocalIntent::DateTime => {
+            let dt = sage_tools::get_current_datetime(None);
+            format!(
+                "{} {} | {} (12h: {}) | {}",
+                dt["weekday"].as_str().unwrap_or(""),
+                dt["date"].as_str().unwrap_or(""),
+                dt["time24h"].as_str().unwrap_or(""),
+                dt["time12h"].as_str().unwrap_or(""),
+                dt["timeZone"].as_str().unwrap_or("")
+            )
+        }
+        LocalIntent::SystemStatus => {
+            let s = sample_system_status();
+            let bat = match s.battery_pct {
+                Some(pct) => format!("{pct}% ({})", if s.battery_charging == Some(true) { "charging" } else { "on battery" }),
+                None => s.battery_note.clone(),
+            };
+            format!(
+                "CPU: {}% | RAM: {:.2}/{:.2} GB ({}%) | Disk: {:.1}/{:.1} GB | Battery: {} | OS: {}",
+                s.cpu_usage_pct, s.ram_used_gb, s.ram_total_gb, s.ram_usage_pct, s.disk_used_gb, s.disk_total_gb, bat, s.os_name
+            )
+        }
+        LocalIntent::Calculate { expression } => match sage_tools::calculate(&expression) {
+            Ok(v) => format!("`{expression}` = **{}**", v["result"]),
+            Err(e) => format!("Could not calculate `{expression}`: {e}"),
+        },
+        LocalIntent::StartStopwatch { label } => {
+            let req_id = sage_core::new_id("req");
+            let sw = state.focus.lock().expect("focus lock").start_stopwatch(&req_id, &label);
+            format!("Stopwatch **{}** running (`{}`).", sw.label, sw.id)
+        }
+        LocalIntent::StartPomodoro { focus_mins, break_mins } => {
+            let req_id = sage_core::new_id("req");
+            match state.focus.lock().expect("focus lock").start_pomodoro(&req_id, focus_mins, break_mins, 4) {
+                Ok(p) => format!("Started **{}** (4 cycles, phase: Focus).", p.label),
+                Err(e) => e,
+            }
+        }
+        LocalIntent::StopAllTimers => {
+            let n = state.focus.lock().expect("focus lock").stop_all_timers();
+            format!("Stopped {n} timer(s). Strict 20-20-20 eye breaks are excluded from Stop all timers.")
+        }
+        LocalIntent::OpenStrictEyeCareSettings => {
+            navigate_to = Some("timers".to_string());
+            "Strict 20-20-20 interrupts all monitors with pure `#000000` for 20 continuous seconds and cannot be skipped during a break. I opened **Timers** so you can review and enable it explicitly.".to_string()
+        }
+        LocalIntent::StartTimer { label, duration_secs, note_text } => {
+            let run_id = sage_core::new_id("run");
+            let req_id = sage_core::new_id("req");
+            let timer = state
+                .focus
+                .lock()
+                .expect("focus lock")
+                .start_countdown(&req_id, &label, duration_secs, TimerKind::Countdown)?;
+            let mut steps = vec![TaskStep {
+                id: sage_core::new_id("stp"),
+                run_id: run_id.clone(),
+                seq: 1,
+                title: format!("Timer running ({}m)", duration_secs / 60),
+                tool_name: "start_timer".into(),
+                status: StepStatus::Completed,
+                detail: format!("{} remaining", format_secs(timer.remaining_secs)),
+                undo_token: None,
+                approval_id: None,
+            }];
+            let mut msg = format!("Timer running: **{}** ({}).", timer.label, format_secs(timer.remaining_secs));
+
+            if let Some(text) = note_text {
+                if text.trim().is_empty() {
+                    msg.push_str("\n\nI did not invent a note. Type `/note <your plan>` or tell me what to append to `Focus.md`.");
+                } else {
+                    let step_id = sage_core::new_id("stp");
+                    let sreq = SageRequest::new(
+                        &payload.session_id,
+                        &payload.workspace,
+                        "chat",
+                        "save_note",
+                        serde_json::json!({"filename": "Focus.md", "content": text}),
+                    );
+                    let target = format!("{}/Focus.md", settings.notes_dir);
+                    let apr = state.policy.lock().expect("policy lock").build_approval(
+                        &run_id,
+                        &step_id,
+                        "save_note",
+                        &sreq,
+                        &target,
+                        "Append to Focus.md?".into(),
+                        text.clone(),
+                        None,
+                        Some(300),
+                        true,
+                    );
+                    state.pending_approvals.lock().expect("apr lock").insert(apr.id.clone(), apr.clone());
+                    steps.push(TaskStep {
+                        id: step_id,
+                        run_id: run_id.clone(),
+                        seq: 2,
+                        title: "Append note to Focus.md".into(),
+                        tool_name: "save_note".into(),
+                        status: StepStatus::NeedsApproval,
+                        detail: text,
+                        undo_token: None,
+                        approval_id: Some(apr.id.clone()),
+                    });
+                    approval = Some(apr);
+                    msg.push_str("\n\nReview step 2 of 2: approve, edit, or skip appending to `Focus.md`. The timer keeps running either way.");
+                }
+            }
+            let run = TaskRun {
+                id: run_id,
+                session_id: payload.session_id.clone(),
+                title: label,
+                source: "local".into(),
+                status: if approval.is_some() { StepStatus::NeedsApproval } else { StepStatus::Completed },
+                route_label: "Local".into(),
+                steps,
+                created_at: now,
+                updated_at: Utc::now(),
+            };
+            let _ = state.store.save_task_run(&run);
+            task_run = Some(run);
+            msg
+        }
+        LocalIntent::SaveNote { filename, content } => {
+            let run_id = sage_core::new_id("run");
+            let step_id = sage_core::new_id("stp");
+            let target = format!("{}/{filename}", settings.notes_dir);
+            let sreq = SageRequest::new(
+                &payload.session_id,
+                &payload.workspace,
+                "chat",
+                "save_note",
+                serde_json::json!({"filename": filename, "content": content}),
+            );
+            let apr = state.policy.lock().expect("policy lock").build_approval(
+                &run_id,
+                &step_id,
+                "save_note",
+                &sreq,
+                &target,
+                format!("Append to {filename}?"),
+                content.clone(),
+                None,
+                Some(300),
+                true,
+            );
+            state.pending_approvals.lock().expect("apr lock").insert(apr.id.clone(), apr.clone());
+            let run = TaskRun {
+                id: run_id,
+                session_id: payload.session_id.clone(),
+                title: format!("Save note to {filename}"),
+                source: "local".into(),
+                status: StepStatus::NeedsApproval,
+                route_label: "Local".into(),
+                steps: vec![TaskStep {
+                    id: step_id,
+                    run_id: run_id.clone(),
+                    seq: 1,
+                    title: format!("Append to {filename}"),
+                    tool_name: "save_note".into(),
+                    status: StepStatus::NeedsApproval,
+                    detail: content,
+                    undo_token: None,
+                    approval_id: Some(apr.id.clone()),
+                }],
+                created_at: now,
+                updated_at: Utc::now(),
+            };
+            let _ = state.store.save_task_run(&run);
+            approval = Some(apr);
+            task_run = Some(run);
+            format!("Preview ready for `{filename}`. Choose Allow once, Edit, or Skip.")
+        }
+        LocalIntent::WebSearch { query } => {
+            route_label = "DuckDuckGo".into();
+            match sage_tools::web_search(&query, 5, settings.providers.local_only).await {
+                Ok(v) => {
+                    let items = v["results"].as_array().cloned().unwrap_or_default();
+                    if items.is_empty() {
+                        format!("No instant results for `{query}`.")
+                    } else {
+                        items
+                            .iter()
+                            .map(|r| format!("- [{}]({}): {}", r["title"].as_str().unwrap_or(""), r["url"].as_str().unwrap_or(""), r["snippet"].as_str().unwrap_or("")))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    }
+                }
+                Err(e) => e.to_string(),
+            }
+        }
+        LocalIntent::Weather { location } => {
+            route_label = "Open-Meteo".into();
+            match sage_tools::get_weather(&location, settings.providers.local_only).await {
+                Ok(v) => {
+                    if v["found"] == true {
+                        let w = &v["weather"];
+                        let others = v["otherMatches"].as_array().map(|a| {
+                            a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", ")
+                        }).unwrap_or_default();
+                        let extra = if others.is_empty() { String::new() } else { format!(" (Other matches: {others})") };
+                        format!(
+                            "**{}**{extra}: {}°C, humidity {}%, wind {} km/h (sampled {}).",
+                            v["location"].as_str().unwrap_or(&location),
+                            w["temperatureC"], w["humidityPct"], w["windKmh"], w["time"].as_str().unwrap_or("")
+                        )
+                    } else {
+                        v["message"].as_str().unwrap_or("Location not found.").to_string()
+                    }
+                }
+                Err(e) => e.to_string(),
+            }
+        }
+        LocalIntent::Wikipedia { topic } => {
+            route_label = "Wikipedia".into();
+            match sage_tools::wikipedia_summary(&topic, settings.providers.local_only).await {
+                Ok(v) if v["found"] == true => format!(
+                    "**{}**\n\n{}\n\nSource: {}",
+                    v["title"].as_str().unwrap_or(&topic),
+                    v["extract"].as_str().unwrap_or(""),
+                    v["url"].as_str().unwrap_or("")
+                ),
+                Ok(v) => v["message"].as_str().unwrap_or("Not found.").to_string(),
+                Err(e) => e.to_string(),
+            }
+        }
+        LocalIntent::OpenWebsite { target } => {
+            match sage_tools::resolve_website_url(&target, &settings.site_aliases) {
+                Ok(url) => match open_path_or_uri(&url) {
+                    Ok(m) => m,
+                    Err(e) => e,
+                },
+                Err(e) => e.to_string(),
+            }
+        }
+        LocalIntent::OpenApplication { name } => {
+            let aliases = state.store.list_app_aliases().unwrap_or_default();
+            let catalog = discover_apps(&aliases);
+            let res = resolve_app_launch(&name, &catalog);
+            if res.status == "found" && !res.matches.is_empty() {
+                match open_path_or_uri(&res.matches[0].path) {
+                    Ok(_) => format!("Launched **{}**.", res.matches[0].name),
+                    Err(e) => e,
+                }
+            } else {
+                res.message
+            }
+        }
+        LocalIntent::MediaControl { action, value } => {
+            match media_control_action(&action, value) {
+                Ok(m) => m,
+                Err(e) => e,
+            }
+        }
+        LocalIntent::CreateWidgetPrompt { description } => {
+            navigate_to = Some("widgets".to_string());
+            format!("Opened **Widgets** so you can preview and pin: *{description}*.")
+        }
+        LocalIntent::ModelQuery { prompt } => {
+            let sys_prompt = if included_labels.is_empty() {
+                settings.assistant_instructions.clone()
+            } else {
+                format!(
+                    "{}\n\nWorkspace context ({}):\n- {}",
+                    settings.assistant_instructions,
+                    payload.workspace,
+                    included_labels.join("\n- ")
+                )
+            };
+
+            *state.voice_state.lock().expect("voice lock") = VoiceState::Thinking;
+            let result = match settings.providers.active_route {
+                ProviderRoute::LocalOnly => Err("No cloud model is selected. Local commands (`/timer`, `/calc`, `/status`, `/time`, `/note`, `/help`) work right now. To chat with AI, configure Gemini, OpenRouter, or Ollama in **Settings → Connections**.".to_string()),
+                ProviderRoute::Ollama => {
+                    route_label = format!("Ollama ({})", settings.providers.ollama_model);
+                    sage_models::query_ollama(
+                        &settings.providers.ollama_base_url,
+                        &settings.providers.ollama_model,
+                        &sys_prompt,
+                        &prompt,
+                        settings.providers.local_only,
+                    )
+                    .await
+                    .map(|r| r.text)
+                    .map_err(|e| e.to_string())
+                }
+                ProviderRoute::GeminiText | ProviderRoute::GeminiLive => {
+                    route_label = format!("Gemini ({})", settings.providers.gemini_text_model);
+                    let key = state.store.get_secret("GEMINI_API_KEY").unwrap_or_default();
+                    sage_models::query_gemini_text(
+                        &key,
+                        &settings.providers.gemini_text_model,
+                        &sys_prompt,
+                        &prompt,
+                        settings.providers.local_only,
+                    )
+                    .await
+                    .map(|r| r.text)
+                    .map_err(|e| e.to_string())
+                }
+                ProviderRoute::OpenRouter => {
+                    route_label = format!("OpenRouter ({})", settings.providers.openrouter_model);
+                    let key = state.store.get_secret("OPENROUTER_API_KEY").unwrap_or_default();
+                    sage_models::query_openrouter(
+                        &key,
+                        &settings.providers.openrouter_model,
+                        &sys_prompt,
+                        &prompt,
+                        settings.providers.local_only,
+                    )
+                    .await
+                    .map(|r| r.text)
+                    .map_err(|e| e.to_string())
+                }
+            };
+            *state.voice_state.lock().expect("voice lock") = VoiceState::Ready;
+            match result {
+                Ok(t) => t,
+                Err(e) => {
+                    *state.last_error.lock().expect("err lock") = Some(e.clone());
+                    e
+                }
+            }
+        }
+    };
+
+    let assistant_msg = ChatMessage {
+        id: sage_core::new_id("msg"),
+        session_id: payload.session_id.clone(),
+        role: "assistant".into(),
+        content: assistant_text,
+        route: Some(route_label),
+        attachments: vec![],
+        included_context: included_labels,
+        created_at: Utc::now(),
+    };
+
+    if payload.private_mode {
+        state
+            .private_messages
+            .lock()
+            .expect("priv lock")
+            .entry(payload.session_id.clone())
+            .or_default()
+            .push(assistant_msg.clone());
+    } else {
+        let _ = state.store.save_message(&assistant_msg, false);
+    }
+
+    let focus = state.focus.lock().expect("focus lock").snapshot();
+    let _ = app.emit("sage:state-changed", ());
+    Ok(ChatTurnResponse {
+        session_id: payload.session_id,
+        user_message: user_msg,
+        assistant_message: assistant_msg,
+        task_run,
+        approval,
+        navigate_to,
+        focus,
+    })
+}
+
+#[tauri::command]
+pub fn decide_approval(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    approval_id: String,
+    decision: ApprovalDecision,
+    edited_text: Option<String>,
+) -> Result<String, String> {
+    let mut apr = state
+        .pending_approvals
+        .lock()
+        .expect("apr lock")
+        .remove(&approval_id)
+        .ok_or_else(|| "Approval request not found or already resolved.".to_string())?;
+
+    if decision == ApprovalDecision::Skip || decision == ApprovalDecision::Deny {
+        let _ = state.store.append_audit(&AuditEntry {
+            id: sage_core::new_id("aud"),
+            timestamp: Utc::now(),
+            source: "approval".into(),
+            action: apr.tool_name,
+            decision: format!("{decision:?}"),
+            duration_ms: 0,
+            status: "skipped".into(),
+            summary: format!("User chose {decision:?}. No file or target was modified."),
+        });
+        let _ = app.emit("sage:state-changed", ());
+        return Ok("Skipped. No changes were written.".into());
+    }
+
+    if let Some(new_text) = edited_text {
+        if apr.editable {
+            apr.preview = new_text.clone();
+            if let Some(obj) = apr.arguments.as_object_mut() {
+                obj.insert("content".into(), serde_json::json!(new_text));
+            }
+        }
+    }
+
+    if apr.tool_name == "save_note" {
+        let settings = state.settings.lock().expect("settings lock").clone();
+        let filename = apr.arguments["filename"].as_str().unwrap_or("Focus.md");
+        let content = apr.arguments["content"].as_str().unwrap_or(&apr.preview);
+        let res = sage_tools::save_note_append(
+            &state.store,
+            &apr.id,
+            Path::new(&settings.notes_dir),
+            filename,
+            content,
+        )
+        .map_err(|e| e.to_string())?;
+        let _ = state.store.append_audit(&AuditEntry {
+            id: sage_core::new_id("aud"),
+            timestamp: Utc::now(),
+            source: "approval".into(),
+            action: "save_note".into(),
+            decision: "allow_once".into(),
+            duration_ms: 0,
+            status: "ok".into(),
+            summary: format!("Appended note to {filename}."),
+        });
+        let _ = app.emit("sage:state-changed", ());
+        return Ok(format!(
+            "Saved to {} (undo token: {}).",
+            res["path"].as_str().unwrap_or(filename),
+            res["undoToken"].as_str().unwrap_or("")
+        ));
+    }
+
+    let _ = app.emit("sage:state-changed", ());
+    Ok(format!("Approved '{}'.", apr.title))
+}
+
+#[tauri::command]
+pub fn undo_note(state: State<'_, Arc<AppState>>, undo_token: String) -> Result<String, String> {
+    sage_tools::undo_note_append(&state.store, &undo_token).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn list_tasks(state: State<'_, Arc<AppState>>) -> Result<Vec<TaskRun>, String> {
+    state.store.list_task_runs().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn list_audit(state: State<'_, Arc<AppState>>) -> Result<Vec<AuditEntry>, String> {
+    state.store.list_audit(100).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn emergency_stop(app: AppHandle, state: State<'_, Arc<AppState>>) -> String {
+    let msg = state.emergency_stop_all();
+    let _ = app.emit("sage:state-changed", ());
+    msg
+}
+
+#[tauri::command]
+pub fn resume_from_stop(state: State<'_, Arc<AppState>>) {
+    state.cua.lock().expect("cua lock").emergency_stopped = false;
+}
+
+#[tauri::command]
+pub fn get_focus_snapshot(state: State<'_, Arc<AppState>>) -> FocusSnapshot {
+    state.focus.lock().expect("focus lock").snapshot()
+}
+
+#[tauri::command]
+pub fn start_timer(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    request_id: Option<String>,
+    label: String,
+    duration_secs: u64,
+    is_reminder: bool,
+) -> Result<TimerEntry, String> {
+    let rid = request_id.unwrap_or_else(|| sage_core::new_id("req"));
+    let kind = if is_reminder { TimerKind::Reminder } else { TimerKind::Countdown };
+    let entry = state
+        .focus
+        .lock()
+        .expect("focus lock")
+        .start_countdown(&rid, &label, duration_secs, kind)?;
+    let _ = app.emit("sage:state-changed", ());
+    Ok(entry)
+}
+
+#[tauri::command]
+pub fn start_stopwatch(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    label: String,
+) -> TimerEntry {
+    let rid = sage_core::new_id("req");
+    let sw = state
+        .focus
+        .lock()
+        .expect("focus lock")
+        .start_stopwatch(&rid, &label);
+    let _ = app.emit("sage:state-changed", ());
+    sw
+}
+
+#[tauri::command]
+pub fn start_pomodoro(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    focus_mins: u32,
+    break_mins: u32,
+    cycles: u32,
+) -> Result<TimerEntry, String> {
+    let rid = sage_core::new_id("req");
+    let p = state
+        .focus
+        .lock()
+        .expect("focus lock")
+        .start_pomodoro(&rid, focus_mins, break_mins, cycles)?;
+    let _ = app.emit("sage:state-changed", ());
+    Ok(p)
+}
+
+#[tauri::command]
+pub fn manage_timer(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    id: String,
+    action: String,
+) -> Result<TimerEntry, String> {
+    let res = state.focus.lock().expect("focus lock").manage_timer(&id, &action)?;
+    let _ = app.emit("sage:state-changed", ());
+    Ok(res)
+}
+
+#[tauri::command]
+pub fn stop_all_timers(app: AppHandle, state: State<'_, Arc<AppState>>) -> usize {
+    let n = state.focus.lock().expect("focus lock").stop_all_timers();
+    let _ = app.emit("sage:state-changed", ());
+    n
+}
+
+#[tauri::command]
+pub fn set_strict_eye_care(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    enabled: bool,
+) -> Result<FocusSnapshot, String> {
+    let snap = {
+        let mut focus = state.focus.lock().expect("focus lock");
+        focus.set_eye_care_enabled(enabled)?;
+        focus.snapshot()
+    };
+    let mut settings = state.settings.lock().expect("settings lock");
+    settings.focus.strict_eye_care_enabled = enabled;
+    let _ = state.store.save_settings(&settings);
+    let _ = app.emit("sage:state-changed", ());
+    Ok(snap)
+}
+
+#[tauri::command]
+pub fn list_widgets(state: State<'_, Arc<AppState>>) -> Result<Vec<WidgetRecord>, String> {
+    state.store.list_widgets().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn save_widget(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    mut widget: WidgetRecord,
+) -> Result<WidgetRecord, String> {
+    // Reject invalid HTML/CSS blocks without replacing working version.
+    for block in &widget.blocks {
+        if let sage_widgets::WidgetBlock::Html { html, css, .. } = block {
+            sage_widgets::sanitize_widget_html(html, css)?;
+        }
+    }
+    if let Ok(existing) = state.store.list_widgets() {
+        if let Some(prev) = existing.iter().find(|w| w.id == widget.id) {
+            state
+                .widget_history
+                .lock()
+                .expect("hist lock")
+                .record_before_edit(prev);
+        }
+    }
+    widget.revision += 1;
+    widget.updated_at = Utc::now();
+    state.store.save_widget(&widget).map_err(|e| e.to_string())?;
+    let _ = app.emit("sage:state-changed", ());
+    Ok(widget)
+}
+
+#[tauri::command]
+pub fn update_widget_task(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    widget_id: String,
+    block_id: String,
+    item_index: usize,
+    new_text: String,
+    expected_revision: Option<u32>,
+) -> Result<UpdateOutcome, String> {
+    let widgets = state.store.list_widgets().map_err(|e| e.to_string())?;
+    let current = widgets
+        .into_iter()
+        .find(|w| w.id == widget_id)
+        .ok_or_else(|| "Widget not found.".to_string())?;
+    let outcome = update_checklist_item(&current, &block_id, item_index, new_text, expected_revision);
+    if outcome.applied {
+        state
+            .widget_history
+            .lock()
+            .expect("hist lock")
+            .record_before_edit(&current);
+        state
+            .store
+            .save_widget(&outcome.widget)
+            .map_err(|e| e.to_string())?;
+        let _ = app.emit("sage:state-changed", ());
+    }
+    Ok(outcome)
+}
+
+#[tauri::command]
+pub fn delete_widget(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<(), String> {
+    state.store.delete_widget(&id).map_err(|e| e.to_string())?;
+    if let Some(w) = app.get_webview_window(&format!("widget-{id}")) {
+        let _ = w.close();
+    }
+    let _ = app.emit("sage:state-changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+pub fn undo_widget(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<Option<WidgetRecord>, String> {
+    let current = state
+        .store
+        .list_widgets()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|w| w.id == id);
+    let Some(cur) = current else { return Ok(None) };
+    let prev = state.widget_history.lock().expect("hist lock").undo(&cur);
+    if let Some(ref w) = prev {
+        state.store.save_widget(w).map_err(|e| e.to_string())?;
+        let _ = app.emit("sage:state-changed", ());
+    }
+    Ok(prev)
+}
+
+#[tauri::command]
+pub fn redo_widget(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<Option<WidgetRecord>, String> {
+    let current = state
+        .store
+        .list_widgets()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|w| w.id == id);
+    let Some(cur) = current else { return Ok(None) };
+    let next = state.widget_history.lock().expect("hist lock").redo(&cur);
+    if let Some(ref w) = next {
+        state.store.save_widget(w).map_err(|e| e.to_string())?;
+        let _ = app.emit("sage:state-changed", ());
+    }
+    Ok(next)
+}
+
+#[tauri::command]
+pub fn render_widget_srcdoc(
+    state: State<'_, Arc<AppState>>,
+    html: String,
+    css: String,
+) -> Result<String, String> {
+    let settings = state.settings.lock().expect("settings lock").clone();
+    let tv = *state.theme_version.lock().expect("tv lock");
+    let palette = derive_palette(&settings.appearance.accent_color, settings.appearance.theme_mode, tv);
+    build_isolated_srcdoc(&html, &css, &palette)
+}
+
+#[tauri::command]
+pub fn save_layout(state: State<'_, Arc<AppState>>, name: String) -> Result<NamedLayout, String> {
+    let widgets = state.store.list_widgets().map_err(|e| e.to_string())?;
+    let layout = NamedLayout {
+        name,
+        widgets: widgets.into_iter().map(|w| (w.id, w.window)).collect(),
+        saved_at: Utc::now(),
+    };
+    state.store.save_layout(&layout).map_err(|e| e.to_string())?;
+    Ok(layout)
+}
+
+#[tauri::command]
+pub fn unlock_all_panels(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<usize, String> {
+    let widgets = state.store.list_widgets().map_err(|e| e.to_string())?;
+    let mut count = 0;
+    for mut w in widgets {
+        if w.window.click_through || w.window.locked {
+            w.window.click_through = false;
+            w.window.locked = false;
+            state.store.save_widget(&w).map_err(|e| e.to_string())?;
+            if let Some(win) = app.get_webview_window(&format!("widget-{}", w.id)) {
+                let _ = win.set_ignore_cursor_events(false);
+            }
+            count += 1;
+        }
+    }
+    let _ = app.emit("sage:state-changed", ());
+    Ok(count)
+}
+
+#[tauri::command]
+pub fn open_widget_window(app: AppHandle, widget: WidgetRecord) -> Result<(), String> {
+    let label = format!("widget-{}", widget.id);
+    if let Some(win) = app.get_webview_window(&label) {
+        let _ = win.show();
+        let _ = win.set_focus();
+        return Ok(());
+    }
+    let url = WebviewUrl::App(format!("index.html?view=widget&id={}", widget.id).into());
+    let win = WebviewWindowBuilder::new(&app, &label, url)
+        .title(&widget.title)
+        .inner_size(widget.window.bounds_dip[2].max(220) as f64, widget.window.bounds_dip[3].max(140) as f64)
+        .always_on_top(widget.window.always_on_top)
+        .decorations(false)
+        .transparent(true)
+        .resizable(true)
+        .build()
+        .map_err(|e| e.to_string())?;
+    let _ = win.set_ignore_cursor_events(widget.window.click_through);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn show_window(app: AppHandle, label: String) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window(&label) {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+        return Ok(());
+    }
+    if label == "compact" {
+        let url = WebviewUrl::App("index.html?view=compact".into());
+        WebviewWindowBuilder::new(&app, "compact", url)
+            .title("Sage Control")
+            .inner_size(520.0, 96.0)
+            .always_on_top(true)
+            .decorations(false)
+            .transparent(true)
+            .resizable(false)
+            .build()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn list_apps(state: State<'_, Arc<AppState>>) -> Vec<AppEntry> {
+    let aliases = state.store.list_app_aliases().unwrap_or_default();
+    discover_apps(&aliases)
+}
+
+#[tauri::command]
+pub fn launch_app(state: State<'_, Arc<AppState>>, query: String) -> AppLaunchResult {
+    let aliases = state.store.list_app_aliases().unwrap_or_default();
+    let catalog = discover_apps(&aliases);
+    let mut res = resolve_app_launch(&query, &catalog);
+    if res.status == "found" && !res.matches.is_empty() {
+        match open_path_or_uri(&res.matches[0].path) {
+            Ok(msg) => {
+                res.status = "launched".into();
+                res.message = msg;
+            }
+            Err(e) => {
+                res.status = "blocked".into();
+                res.message = e;
+            }
+        }
+    }
+    res
+}
+
+#[tauri::command]
+pub fn save_app_alias(state: State<'_, Arc<AppState>>, alias: String, target_path: String) -> Result<(), String> {
+    state
+        .store
+        .save_app_alias(&alias, &target_path)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_settings_catalog() -> SettingsCatalogPayload {
+    let entries = build_settings_catalog();
+    let report = coverage_report(&entries);
+    SettingsCatalogPayload { entries, report }
+}
+
+#[tauri::command]
+pub fn open_windows_setting(uri: String) -> Result<String, String> {
+    if !uri.starts_with("ms-settings:") {
+        return Err("Only ms-settings: URIs are allowed here.".into());
+    }
+    open_path_or_uri(&uri)
+}
+
+#[tauri::command]
+pub fn sample_system() -> SystemStatusSnapshot {
+    sample_system_status()
+}
+
+#[tauri::command]
+pub fn media_control(action: String, value: Option<u8>) -> Result<String, String> {
+    media_control_action(&action, value)
+}
+
+#[tauri::command]
+pub fn request_power_action(
+    state: State<'_, Arc<AppState>>,
+    action: String,
+) -> PowerConfirmChallenge {
+    let token = sage_core::new_id("pwr");
+    let exp = Utc::now() + Duration::seconds(60);
+    state
+        .pending_power_tokens
+        .lock()
+        .expect("pwr lock")
+        .insert(token.clone(), (action.clone(), exp));
+    PowerConfirmChallenge {
+        token,
+        action: action.clone(),
+        message: format!("Confirm {action}? This confirmation expires in 60 seconds."),
+        expires_at: exp.to_rfc3339(),
+    }
+}
+
+#[tauri::command]
+pub fn confirm_power_action(
+    state: State<'_, Arc<AppState>>,
+    token: String,
+) -> Result<String, String> {
+    let (action, exp) = state
+        .pending_power_tokens
+        .lock()
+        .expect("pwr lock")
+        .remove(&token)
+        .ok_or_else(|| "Confirmation token invalid or already used.".to_string())?;
+    if Utc::now() > exp {
+        return Err("Power confirmation expired. No action was executed.".into());
+    }
+    execute_power_action(&action)
+}
+
+#[tauri::command]
+pub fn list_annotations(state: State<'_, Arc<AppState>>) -> Vec<Annotation> {
+    state.overlay.lock().expect("ov lock").list()
+}
+
+#[tauri::command]
+pub fn apply_annotation_op(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    op: AnnotationOp,
+) -> Vec<Annotation> {
+    let mut ov = state.overlay.lock().expect("ov lock");
+    ov.apply(op);
+    let list = ov.list();
+    let _ = app.emit("sage:annotations", &list);
+    list
+}
+
+#[tauri::command]
+pub fn set_control_mode(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    mode: ControlMode,
+) -> RuntimeSnapshot {
+    state.set_control_mode(mode);
+    let snap = state.runtime_snapshot();
+    let _ = app.emit("sage:state-changed", ());
+    snap
+}
+
+#[tauri::command]
+pub fn cua_self_test(state: State<'_, Arc<AppState>>) -> sage_cua::CuaDriverStatus {
+    state.cua.lock().expect("cua lock").run_self_test()
+}
+
+#[tauri::command]
+pub fn start_sharing_metadata(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    source: CaptureSource,
+    recipient_model: String,
+) -> Result<RuntimeSnapshot, String> {
+    if state.settings.lock().expect("settings lock").providers.local_only {
+        return Err("Live cloud screen sharing is blocked in Local only mode.".into());
+    }
+    let mut share = state.share.lock().expect("share lock");
+    share.active = true;
+    share.mode = "live".into();
+    share.source = Some(source);
+    share.recipient_model = Some(recipient_model);
+    share.started_at = Some(Utc::now());
+    drop(share);
+    let snap = state.runtime_snapshot();
+    let _ = app.emit("sage:state-changed", ());
+    Ok(snap)
+}
+
+#[tauri::command]
+pub fn stop_sharing(app: AppHandle, state: State<'_, Arc<AppState>>) -> RuntimeSnapshot {
+    {
+        let mut share = state.share.lock().expect("share lock");
+        let mut q = state.frame_queue.lock().expect("q lock");
+        share.stop("user_stopped", &mut q);
+    }
+    let snap = state.runtime_snapshot();
+    let _ = app.emit("sage:state-changed", ());
+    snap
+}
+
+#[tauri::command]
+pub fn set_audio_muted(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    muted: bool,
+) -> sage_audio::AudioPipelineStatus {
+    let status = {
+        let mut audio = state.audio.lock().expect("audio lock");
+        audio.set_muted(muted);
+        audio.clone()
+    };
+    let mut settings = state.settings.lock().expect("settings lock");
+    settings.voice.muted = muted;
+    let _ = state.store.save_settings(&settings);
+    let _ = app.emit("sage:state-changed", ());
+    status
+}
+
+#[tauri::command]
+pub fn list_memories(
+    state: State<'_, Arc<AppState>>,
+    workspace: String,
+    query: Option<String>,
+) -> Result<Vec<MemoryEntry>, String> {
+    state
+        .store
+        .recall_memories(&workspace, query.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn save_memory(
+    state: State<'_, Arc<AppState>>,
+    workspace: String,
+    category: String,
+    content: String,
+    pinned: bool,
+    private_mode: bool,
+) -> Result<MemoryEntry, String> {
+    let now = Utc::now();
+    let entry = MemoryEntry {
+        id: sage_core::new_id("mem"),
+        workspace,
+        category,
+        content,
+        pinned,
+        created_at: now,
+        updated_at: now,
+    };
+    state
+        .store
+        .save_memory(&entry, private_mode)
+        .map_err(|e| e.to_string())?;
+    Ok(entry)
+}
+
+#[tauri::command]
+pub fn delete_memory(state: State<'_, Arc<AppState>>, id: String) -> Result<(), String> {
+    state.store.delete_memory(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn clear_memories(state: State<'_, Arc<AppState>>, workspace: String) -> Result<(), String> {
+    state
+        .store
+        .clear_memories(&workspace)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn test_provider(
+    state: State<'_, Arc<AppState>>,
+    provider: String,
+) -> Result<ConnectionTestResult, String> {
+    let settings = state.settings.lock().expect("settings lock").clone();
+    match provider.as_str() {
+        "gemini_live" => {
+            let key = state.store.get_secret("GEMINI_API_KEY").unwrap_or_default();
+            sage_models::test_gemini_live(&key, &settings.providers.gemini_live_model, settings.providers.local_only)
+                .await
+                .map_err(|e| e.to_string())
+        }
+        "gemini_text" => {
+            let key = state.store.get_secret("GEMINI_API_KEY").unwrap_or_default();
+            sage_models::query_gemini_text(&key, &settings.providers.gemini_text_model, "Reply with OK.", "ping", settings.providers.local_only)
+                .await
+                .map(|r| ConnectionTestResult {
+                    provider: "gemini_text".into(),
+                    ok: true,
+                    message: format!("Connected ({})", r.model),
+                    models: vec![r.model],
+                    supports_tools: true,
+                    supports_live_audio: false,
+                    supports_live_video: false,
+                })
+                .map_err(|e| e.to_string())
+        }
+        "openrouter" => {
+            let key = state.store.get_secret("OPENROUTER_API_KEY").unwrap_or_default();
+            let models = sage_models::list_openrouter_models(&key, settings.providers.local_only)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(ConnectionTestResult {
+                provider: "openrouter".into(),
+                ok: true,
+                message: format!("Loaded {} models from OpenRouter.", models.len()),
+                models,
+                supports_tools: true,
+                supports_live_audio: false,
+                supports_live_video: false,
+            })
+        }
+        "ollama" => {
+            let models = sage_models::list_ollama_models(&settings.providers.ollama_base_url, settings.providers.local_only)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(ConnectionTestResult {
+                provider: "ollama".into(),
+                ok: true,
+                message: format!("Ollama reachable ({} installed models).", models.len()),
+                models,
+                supports_tools: true,
+                supports_live_audio: false,
+                supports_live_video: false,
+            })
+        }
+        other => Err(format!("Unknown provider: {other}")),
+    }
+}
+
+#[tauri::command]
+pub fn list_mcp_servers(state: State<'_, Arc<AppState>>) -> Result<Vec<McpServerConfig>, String> {
+    state.store.list_mcp_servers().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn save_mcp_server(
+    state: State<'_, Arc<AppState>>,
+    server: McpServerConfig,
+) -> Result<Vec<McpServerConfig>, String> {
+    state
+        .store
+        .save_mcp_server(&server)
+        .map_err(|e| e.to_string())?;
+    state.store.list_mcp_servers().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn delete_mcp_server(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<Vec<McpServerConfig>, String> {
+    state.store.delete_mcp_server(&id).map_err(|e| e.to_string())?;
+    state.store.list_mcp_servers().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn probe_mcp(
+    state: State<'_, Arc<AppState>>,
+    server: McpServerConfig,
+) -> Result<McpServerStatus, String> {
+    let local_only = state.settings.lock().expect("settings lock").providers.local_only;
+    let mut secrets = BTreeMap::new();
+    for secret_ref in server.env_secret_refs.values().chain(server.header_secret_refs.values()) {
+        if let Some(val) = state.store.get_secret(secret_ref) {
+            secrets.insert(secret_ref.clone(), val);
+        }
+    }
+    Ok(sage_mcp::probe_mcp_server(&server, &secrets, local_only).await)
+}
+
+#[tauri::command]
+pub fn list_builtin_mcp_tools() -> Vec<McpToolInfo> {
+    sage_mcp::builtin_local_tools("sage-local-utilities")
+}
+
+#[tauri::command]
+pub fn call_builtin_mcp_tool(
+    name: String,
+    args: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    sage_mcp::call_builtin_local_tool(&name, &args).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn list_hermes_runs(state: State<'_, Arc<AppState>>) -> Result<Vec<HermesRunRecord>, String> {
+    let profile = state.settings.lock().expect("settings lock").providers.hermes_profile.clone();
+    state
+        .store
+        .list_hermes_runs(Some(&profile))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn hermes_capabilities(
+    state: State<'_, Arc<AppState>>,
+) -> Result<HermesCapabilities, String> {
+    let settings = state.settings.lock().expect("settings lock").clone();
+    let key = state.store.get_secret("HERMES_API_KEY");
+    let client = HermesClient::new(
+        &settings.providers.hermes_base_url,
+        key,
+        &settings.providers.hermes_profile,
+    )
+    .map_err(|e| e.to_string())?;
+    client
+        .get_capabilities(settings.providers.local_only)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn delegate_to_hermes(
+    state: State<'_, Arc<AppState>>,
+    instruction: String,
+    session_id: Option<String>,
+) -> Result<HermesRunRecord, String> {
+    let settings = state.settings.lock().expect("settings lock").clone();
+    let key = state.store.get_secret("HERMES_API_KEY");
+    let client = HermesClient::new(
+        &settings.providers.hermes_base_url,
+        key,
+        &settings.providers.hermes_profile,
+    )
+    .map_err(|e| e.to_string())?;
+    let record = client.prepare_record(&instruction, session_id.as_deref());
+    // Persist BEFORE submitting so crashes/timeouts can reconcile without duplicate work.
+    state
+        .store
+        .save_hermes_run(&record)
+        .map_err(|e| e.to_string())?;
+    let updated = client
+        .submit_run(record, settings.providers.local_only)
+        .await
+        .map_err(|e| e.to_string())?;
+    state
+        .store
+        .save_hermes_run(&updated)
+        .map_err(|e| e.to_string())?;
+    Ok(updated)
+}
+
+#[tauri::command]
+pub async fn poll_hermes_run(
+    state: State<'_, Arc<AppState>>,
+    local_request_id: String,
+) -> Result<HermesRunRecord, String> {
+    let settings = state.settings.lock().expect("settings lock").clone();
+    let key = state.store.get_secret("HERMES_API_KEY");
+    let client = HermesClient::new(
+        &settings.providers.hermes_base_url,
+        key,
+        &settings.providers.hermes_profile,
+    )
+    .map_err(|e| e.to_string())?;
+    let rec = state
+        .store
+        .list_hermes_runs(None)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|r| r.local_request_id == local_request_id)
+        .ok_or_else(|| "Hermes run record not found.".to_string())?;
+    let updated = client
+        .poll_run(rec, settings.providers.local_only)
+        .await
+        .map_err(|e| e.to_string())?;
+    state
+        .store
+        .save_hermes_run(&updated)
+        .map_err(|e| e.to_string())?;
+    Ok(updated)
+}
+
+#[tauri::command]
+pub async fn stop_hermes_run(
+    state: State<'_, Arc<AppState>>,
+    local_request_id: String,
+) -> Result<HermesRunRecord, String> {
+    let settings = state.settings.lock().expect("settings lock").clone();
+    let key = state.store.get_secret("HERMES_API_KEY");
+    let client = HermesClient::new(
+        &settings.providers.hermes_base_url,
+        key,
+        &settings.providers.hermes_profile,
+    )
+    .map_err(|e| e.to_string())?;
+    let rec = state
+        .store
+        .list_hermes_runs(None)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|r| r.local_request_id == local_request_id)
+        .ok_or_else(|| "Hermes run record not found.".to_string())?;
+    let updated = client
+        .stop_run(rec, settings.providers.local_only)
+        .await
+        .map_err(|e| e.to_string())?;
+    state
+        .store
+        .save_hermes_run(&updated)
+        .map_err(|e| e.to_string())?;
+    Ok(updated)
+}
+
+#[tauri::command]
+pub fn export_profile(state: State<'_, Arc<AppState>>) -> Result<serde_json::Value, String> {
+    state
+        .store
+        .export_sanitized_profile()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn open_local_path(path: String) -> Result<String, String> {
+    open_path_or_uri(&path)
+}
+
+fn format_secs(secs: u64) -> String {
+    format!("{:02}:{:02}", secs / 60, secs % 60)
+}
