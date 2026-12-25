@@ -555,7 +555,7 @@ mod tests {
     #[test]
     fn strict_eye_care_cannot_be_stopped_by_stop_all_and_needs_full_coverage() {
         let mut sched = FocusScheduler::new();
-        sched.start_countdown("t1", "Work", 600, TimerKind::Countdown).unwrap();
+        sched.start_countdown("t1", "Work", 1800, TimerKind::Countdown).unwrap();
         sched.set_eye_care_enabled(true).unwrap();
         sched.tick(20 * 60);
         assert_eq!(sched.eye_care.phase, EyeCarePhase::Blackout);
