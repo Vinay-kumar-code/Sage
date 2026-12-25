@@ -649,15 +649,19 @@ pub async fn send_chat_message(
         LocalIntent::ModelQuery { prompt } => {
             if settings.providers.local_only {
                 "Offline mode is enabled. Local commands (`/timer`, `/calc`, `/status`, `/time`, `/note`, `/stopwatch`, `/pomodoro`, `/help`) work right now. Turn off Offline mode in **Connections** to use Gemini Live.".to_string()
-            } else if let Some(handle) = state.live.lock().expect("live lock").clone() {
-                route_label = format!("Gemini Live ({})", handle.model);
-                match handle.tx.send(LiveOutgoing::Text { text: prompt }).await {
-                    Ok(()) => "Sent to your active Gemini Live session. Listen for the spoken reply or live transcript.".to_string(),
-                    Err(_) => "Gemini Live session ended before your message could be sent. Click **Start Live** to reconnect.".to_string(),
-                }
             } else {
-                route_label = "Local".into();
-                "Text-only models are disabled in Sage. Click **Start Live** to talk with Gemini Live (voice + screen share), or use offline commands like `/timer`, `/calc`, `/status`, `/time`, `/note`, and `/help`.".to_string()
+                // Drop MutexGuard before awaiting the channel send so the future stays Send.
+                let live_handle = state.live.lock().expect("live lock").clone();
+                if let Some(handle) = live_handle {
+                    route_label = format!("Gemini Live ({})", handle.model);
+                    match handle.tx.send(LiveOutgoing::Text { text: prompt }).await {
+                        Ok(()) => "Sent to your active Gemini Live session. Listen for the spoken reply or live transcript.".to_string(),
+                        Err(_) => "Gemini Live session ended before your message could be sent. Click **Start Live** to reconnect.".to_string(),
+                    }
+                } else {
+                    route_label = "Local".into();
+                    "Text-only models are disabled in Sage. Click **Start Live** to talk with Gemini Live (voice + screen share), or use offline commands like `/timer`, `/calc`, `/status`, `/time`, `/note`, and `/help`.".to_string()
+                }
             }
         }
     };

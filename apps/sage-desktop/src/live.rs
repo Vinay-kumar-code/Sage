@@ -291,7 +291,7 @@ pub async fn start_live_session(
     let task_state = Arc::clone(&state);
 
     tauri::async_runtime::spawn(async move {
-        let mut close_reason = "Session ended.".to_string();
+        let close_reason: String;
 
         loop {
             tokio::select! {
