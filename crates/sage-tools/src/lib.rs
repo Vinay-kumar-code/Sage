@@ -330,7 +330,8 @@ pub async fn wikipedia_summary(topic: &str, local_only: bool) -> Result<serde_js
     if local_only {
         return Err(ToolError::LocalOnlyBlocked("Wikipedia lookup blocked in Local only mode.".into()));
     }
-    let slug = urlencoding::encode(&topic.trim().replace(' ', "_"));
+    let normalized = topic.trim().replace(' ', "_");
+    let slug = urlencoding::encode(&normalized);
     let url = format!("https://en.wikipedia.org/api/rest_v1/page/summary/{slug}");
     let resp = http_client()?.get(&url).send().await?;
     if resp.status().as_u16() == 404 {
