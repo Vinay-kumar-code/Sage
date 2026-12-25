@@ -3,6 +3,8 @@ import type { ThemePalette } from './types';
 declare global {
   interface Window {
     __TAURI_INTERNALS__?: unknown;
+    __SAGE_VIEW__?: 'main' | 'compact' | 'widget' | 'blackout';
+    __SAGE_WIDGET_ID__?: string;
   }
 }
 

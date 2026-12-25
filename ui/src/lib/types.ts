@@ -1,6 +1,6 @@
 export type ThemeMode = 'dark' | 'light' | 'high_contrast';
 export type ControlMode = 'observe' | 'guide' | 'execute';
-export type ProviderRoute = 'local_only' | 'gemini_live' | 'gemini_text' | 'open_router' | 'ollama';
+export type ProviderRoute = 'gemini_live';
 export type ToolPermissionMode = 'automatic' | 'ask' | 'disabled';
 
 export interface ThemePalette {
@@ -51,16 +51,33 @@ export interface VoiceSettings {
 export interface ProviderSettings {
   activeRoute: ProviderRoute;
   localOnly: boolean;
-  geminiTextModel: string;
   geminiLiveModel: string;
-  openrouterModel: string;
-  ollamaBaseUrl: string;
-  ollamaModel: string;
-  imageProvider: string;
+  geminiLiveApiVersion: 'auto' | 'v1beta' | 'v1alpha' | string;
   hermesBaseUrl: string;
   hermesProfile: string;
   hermesModel: string | null;
 }
+
+export interface LiveModelInfo {
+  id: string;
+  displayName: string;
+  description: string;
+  source: 'api' | 'preset' | string;
+  bidiConfirmed: boolean;
+}
+
+export type LiveEventPayload =
+  | { kind: 'ready'; model: string; apiVersion: string; setupMode: string }
+  | { kind: 'audio'; data: string; sampleRate: number }
+  | { kind: 'input_transcript'; text: string }
+  | { kind: 'output_transcript'; text: string }
+  | { kind: 'model_text'; text: string }
+  | { kind: 'interrupted' }
+  | { kind: 'turn_complete' }
+  | { kind: 'tool_call'; name: string; summary: string }
+  | { kind: 'go_away'; message: string }
+  | { kind: 'error'; message: string }
+  | { kind: 'closed'; reason: string };
 
 export interface FocusSettings {
   strictEyeCareEnabled: boolean;
@@ -112,6 +129,9 @@ export interface RuntimeSnapshot {
   version: string;
   voiceState: string;
   controlMode: ControlMode;
+  liveActive: boolean;
+  liveModel: string | null;
+  liveApiVersion: string | null;
   sharingActive: boolean;
   sharingSource: string | null;
   sharingRecipient: string | null;
@@ -229,6 +249,7 @@ export type WidgetBlock =
   | { kind: 'checklist'; id: string; items: ChecklistItem[] }
   | { kind: 'text'; id: string; label: string | null; editable: boolean; value: string }
   | { kind: 'markdown'; id: string; content: string }
+  | { kind: 'table'; id: string; headers: string[]; rows: string[][] }
   | { kind: 'html'; id: string; html: string; css: string };
 
 export interface WidgetWindow {

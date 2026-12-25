@@ -71,7 +71,8 @@ html, body, #app {
 html.transparent-window,
 html.transparent-window body,
 html.transparent-window #app {
-  background: transparent;
+  background: transparent !important;
+  overflow: hidden;
 }
 
 html.reduced-motion *,

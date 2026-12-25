@@ -319,6 +319,97 @@ pub fn update_checklist_item(
     }
 }
 
+/// Toggles a checklist item's `done` flag without resetting timers or overwriting sibling items.
+pub fn toggle_checklist_item(
+    current: &WidgetRecord,
+    block_id: &str,
+    item_index: usize,
+    expected_revision: Option<u32>,
+) -> UpdateOutcome {
+    if let Some(exp) = expected_revision {
+        if exp != current.revision {
+            return UpdateOutcome {
+                applied: false,
+                conflict: Some(format!(
+                    "Widget changed while editing (expected rev {exp}, current rev {}).",
+                    current.revision
+                )),
+                widget: current.clone(),
+            };
+        }
+    }
+    let mut next = current.clone();
+    for block in &mut next.blocks {
+        if let WidgetBlock::Checklist { id, items } = block {
+            if id == block_id {
+                if let Some(item) = items.get_mut(item_index) {
+                    item.done = !item.done;
+                    next.revision += 1;
+                    next.updated_at = Utc::now();
+                    return UpdateOutcome {
+                        applied: true,
+                        conflict: None,
+                        widget: next,
+                    };
+                }
+            }
+        }
+    }
+    UpdateOutcome {
+        applied: false,
+        conflict: Some("Checklist block or item index not found.".to_string()),
+        widget: current.clone(),
+    }
+}
+
+/// Updates an editable text block inside a widget without touching timers or checklists.
+pub fn update_text_block(
+    current: &WidgetRecord,
+    block_id: &str,
+    new_value: String,
+    expected_revision: Option<u32>,
+) -> UpdateOutcome {
+    if let Some(exp) = expected_revision {
+        if exp != current.revision {
+            return UpdateOutcome {
+                applied: false,
+                conflict: Some(format!(
+                    "Widget changed while editing (expected rev {exp}, current rev {}).",
+                    current.revision
+                )),
+                widget: current.clone(),
+            };
+        }
+    }
+    let mut next = current.clone();
+    for block in &mut next.blocks {
+        if let WidgetBlock::Text { id, editable, value, .. } = block {
+            if id == block_id {
+                if !*editable {
+                    return UpdateOutcome {
+                        applied: false,
+                        conflict: Some("This text block is read-only.".to_string()),
+                        widget: current.clone(),
+                    };
+                }
+                *value = new_value;
+                next.revision += 1;
+                next.updated_at = Utc::now();
+                return UpdateOutcome {
+                    applied: true,
+                    conflict: None,
+                    widget: next,
+                };
+            }
+        }
+    }
+    UpdateOutcome {
+        applied: false,
+        conflict: Some("Text block not found.".to_string()),
+        widget: current.clone(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

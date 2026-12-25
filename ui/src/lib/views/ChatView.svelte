@@ -12,7 +12,15 @@
     workspace: string;
     privateMode: boolean;
     controlMode: ControlMode;
-    routeLabel: string;
+    liveModel: string;
+    liveActive: boolean;
+    liveConnecting: boolean;
+    micMuted: boolean;
+    micLevel: number;
+    sharingActive: boolean;
+    screenPreviewUrl: string;
+    liveInputDraft: string;
+    liveOutputDraft: string;
     localOnly: boolean;
     memories: MemoryEntry[];
     excludedMemoryIds: string[];
@@ -25,7 +33,9 @@
     onToggleMemory: (id: string) => void;
     onDecideApproval: (apr: ApprovalRequest, decision: 'allow_once' | 'skip' | 'deny', edited?: string) => void;
     onSetControlMode: (mode: ControlMode) => void;
-    onOpenScreenPicker: () => void;
+    onToggleLive: () => void;
+    onToggleMute: () => void;
+    onToggleScreenShare: () => void;
   }
 
   let {
@@ -33,7 +43,15 @@
     workspace,
     privateMode,
     controlMode,
-    routeLabel,
+    liveModel,
+    liveActive,
+    liveConnecting,
+    micMuted,
+    micLevel,
+    sharingActive,
+    screenPreviewUrl,
+    liveInputDraft,
+    liveOutputDraft,
     localOnly,
     memories,
     excludedMemoryIds,
@@ -46,7 +64,9 @@
     onToggleMemory,
     onDecideApproval,
     onSetControlMode,
-    onOpenScreenPicker
+    onToggleLive,
+    onToggleMute,
+    onToggleScreenShare
   }: Props = $props();
 
   let draft = $state('');
@@ -100,18 +120,48 @@
   <header class="chat-head">
     <div class="row-wrap">
       <h2 style="margin:0; font-size:17px;">{privateMode ? 'Private chat' : `Workspace: ${workspace}`}</h2>
-      <span class="badge badge-accent">{localOnly ? 'Local only' : routeLabel}</span>
+      <span class="badge" class:badge-accent={liveActive}>
+        {localOnly ? 'Offline mode' : liveActive ? `Live · ${liveModel}` : `Gemini Live (${liveModel})`}
+      </span>
       <span class="badge">{controlMode === 'execute' ? 'Execute' : controlMode === 'guide' ? 'Guide only' : 'Observe'}</span>
     </div>
+
     <div class="row-wrap">
       <div class="seg" role="group" aria-label="Control mode">
         <button class="btn btn-sm" class:btn-primary={controlMode === 'observe'} onclick={() => onSetControlMode('observe')}>Observe</button>
         <button class="btn btn-sm" class:btn-primary={controlMode === 'guide'} onclick={() => onSetControlMode('guide')}>Guide</button>
         <button class="btn btn-sm" class:btn-primary={controlMode === 'execute'} onclick={() => onSetControlMode('execute')}>Execute</button>
       </div>
-      <button class="btn btn-sm" onclick={onOpenScreenPicker} disabled={localOnly} title={localOnly ? 'Disabled in Local only mode' : 'Share a window or frame'}>
-        <Icon name="screen" size={14} /> Screen
+
+      <button
+        class="btn btn-sm"
+        class:btn-danger={liveActive}
+        class:btn-primary={!liveActive}
+        onclick={onToggleLive}
+        disabled={localOnly || liveConnecting}
+        title={localOnly ? 'Turn off Offline mode in Connections first' : 'Start or stop bidirectional Gemini Live voice'}
+      >
+        <Icon name="mic" size={14} />
+        {liveConnecting ? 'Connecting…' : liveActive ? 'End Live' : 'Start Live'}
       </button>
+
+      {#if liveActive}
+        <button class="btn btn-sm" class:btn-danger={micMuted} onclick={onToggleMute}>
+          {micMuted ? 'Unmute' : 'Mute'}
+        </button>
+      {/if}
+
+      <button
+        class="btn btn-sm"
+        class:btn-danger={sharingActive}
+        onclick={onToggleScreenShare}
+        disabled={localOnly}
+        title={localOnly ? 'Disabled in Offline mode' : 'Stream screen frames (1 FPS JPEG) to Gemini Live'}
+      >
+        <Icon name="screen" size={14} />
+        {sharingActive ? 'Stop screen' : 'Share screen'}
+      </button>
+
       <button class="btn btn-sm" class:btn-primary={privateMode} onclick={onTogglePrivate}>
         <Icon name="shield" size={14} /> {privateMode ? 'Private ON' : 'Private'}
       </button>
@@ -119,10 +169,36 @@
     </div>
   </header>
 
+  {#if liveActive || sharingActive}
+    <div class="card live-strip">
+      <div class="row-wrap" style="justify-content:space-between; width:100%;">
+        <div class="row" style="gap:10px;">
+          <span class="live-dot"></span>
+          <div>
+            <strong>{liveActive ? 'Gemini Live connected' : 'Preparing screen share'}</strong>
+            <div class="subtle">
+              {micMuted ? 'Microphone muted' : 'Streaming 16 kHz PCM audio'} · {sharingActive ? 'Sharing screen (1 FPS JPEG)' : 'Screen share off'}
+            </div>
+          </div>
+        </div>
+        <div class="meter-wrap" title="Microphone input level">
+          <div class="meter-fill" style={`width: ${Math.round(micLevel * 100)}%;`}></div>
+        </div>
+      </div>
+
+      {#if sharingActive && screenPreviewUrl}
+        <div class="share-preview">
+          <img src={screenPreviewUrl} alt="Live screen share preview" />
+          <div class="subtle">Sending 1 FPS JPEG to {liveModel}</div>
+        </div>
+      {/if}
+    </div>
+  {/if}
+
   {#if !privateMode && memories.length > 0}
     <div class="context-bar">
       <button class="ctx-toggle" onclick={() => (showContext = !showContext)}>
-        Included in this answer: {memories.filter((m) => !excludedMemoryIds.includes(m.id)).length} of {memories.length} workspace memories {showContext ? '▾' : '▸'}
+        Included in this session: {memories.filter((m) => !excludedMemoryIds.includes(m.id)).length} of {memories.length} workspace memories {showContext ? '▾' : '▸'}
       </button>
       {#if showContext}
         <div class="ctx-list">
@@ -143,11 +219,11 @@
   {/if}
 
   <div class="messages" aria-live="polite">
-    {#if messages.length === 0}
+    {#if messages.length === 0 && !liveInputDraft && !liveOutputDraft}
       <div class="empty card">
-        <div style="font-weight:600; margin-bottom:6px;">Ask Sage or try a local offline command</div>
+        <div style="font-weight:600; margin-bottom:6px;">Start Gemini Live voice or run a local offline command</div>
         <p class="muted" style="margin:0 0 12px;">
-          Timers, math, system status, notes, widgets, and shortcuts work without a cloud account or API keys.
+          Text-only models are removed. Click <strong>Start Live</strong> for real-time voice and screen sharing with Gemini Live, or use offline commands right here.
         </p>
         <div class="row-wrap">
           {#each quickPrompts as p}
@@ -169,6 +245,20 @@
         <div class="msg-body">{msg.content}</div>
       </article>
     {/each}
+
+    {#if liveInputDraft}
+      <article class="msg user draft">
+        <div class="msg-meta"><strong>You</strong><span class="subtle">Live transcript…</span></div>
+        <div class="msg-body">{liveInputDraft}</div>
+      </article>
+    {/if}
+
+    {#if liveOutputDraft}
+      <article class="msg draft">
+        <div class="msg-meta"><strong>Sage</strong><span class="subtle">Speaking live…</span></div>
+        <div class="msg-body">{liveOutputDraft}</div>
+      </article>
+    {/if}
 
     {#each approvals as apr}
       <div class="card approval-card">
@@ -228,7 +318,7 @@
     <button type="button" class="btn btn-sm" onclick={() => (showTools = !showTools)} title="Browse tools">/</button>
     <input
       class="input"
-      placeholder="Ask Sage or type / for tools (Up/Down for history)"
+      placeholder={liveActive ? 'Type to send into active Gemini Live session, or / for tools' : 'Type a local command (/timer, /calc, /status) or click Start Live'}
       bind:value={draft}
       onkeydown={onKeydown}
       disabled={sending}
@@ -244,6 +334,12 @@
   .chat-shell { display: flex; flex-direction: column; height: 100%; gap: 12px; }
   .chat-head { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; }
   .seg { display: inline-flex; gap: 4px; }
+  .live-strip { display: flex; flex-direction: column; gap: 10px; padding: 10px 14px; border-color: var(--sage-accent-border); }
+  .live-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--sage-accent); box-shadow: 0 0 10px var(--sage-accent); }
+  .meter-wrap { width: 120px; height: 8px; border-radius: 999px; background: var(--bg-panel); border: 1px solid var(--border); overflow: hidden; }
+  .meter-fill { height: 100%; background: var(--sage-accent); transition: width 70ms linear; }
+  .share-preview { display: flex; align-items: center; gap: 10px; }
+  .share-preview img { width: 140px; max-height: 82px; object-fit: cover; border-radius: 8px; border: 1px solid var(--border-strong); }
   .context-bar { background: var(--bg-elevated); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 8px 12px; }
   .ctx-toggle { background: none; border: none; color: var(--text-muted); font-size: 12.5px; padding: 0; }
   .ctx-list { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
@@ -252,6 +348,7 @@
   .empty { max-width: 680px; }
   .msg { padding: 12px 14px; border-radius: var(--radius); border: 1px solid var(--border); background: var(--bg-elevated); }
   .msg.user { border-color: var(--sage-accent-border); background: var(--sage-accent-soft); }
+  .msg.draft { opacity: 0.88; border-style: dashed; }
   .msg-meta { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; font-size: 12px; }
   .copy-btn { margin-left: auto; background: none; border: none; padding: 0 4px; }
   .msg-body { white-space: pre-wrap; word-break: break-word; }

@@ -2,6 +2,7 @@
 
 mod blackout;
 mod commands;
+mod live;
 mod state;
 
 use sage_focus::EyeCarePhase;
@@ -11,9 +12,36 @@ use std::time::{Duration, Instant};
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+    AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+
+/// Creates or reveals the frameless transparent floating compact bar without putting
+/// query strings inside `WebviewUrl::App` (which breaks embedded asset lookup on Windows WebView2).
+pub fn open_compact_window(app: &AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("compact") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+        return Ok(());
+    }
+    let url = WebviewUrl::App("index.html".into());
+    WebviewWindowBuilder::new(app, "compact", url)
+        .title("Sage Control")
+        .initialization_script("window.__SAGE_VIEW__ = 'compact';")
+        .inner_size(600.0, 76.0)
+        .min_inner_size(420.0, 64.0)
+        .always_on_top(true)
+        .decorations(false)
+        .transparent(true)
+        .shadow(false)
+        .resizable(false)
+        .skip_taskbar(true)
+        .center()
+        .build()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
 
 fn main() {
     // Load optional local `.env` overrides without failing when absent.
@@ -60,21 +88,10 @@ fn main() {
                     if pressed == sc.emergency_stop.to_lowercase() || pressed.contains("end") {
                         let _ = state.emergency_stop_all();
                         let _ = app.emit("sage:state-changed", ());
-                    } else if pressed == sc.summon.to_lowercase() || (sc.legacy_alt_j && pressed == "alt+j") {
-                        if let Some(win) = app.get_webview_window("compact") {
-                            let _ = win.show();
-                            let _ = win.set_focus();
-                        } else {
-                            let url = WebviewUrl::App("index.html?view=compact".into());
-                            let _ = WebviewWindowBuilder::new(app, "compact", url)
-                                .title("Sage Control")
-                                .inner_size(520.0, 96.0)
-                                .always_on_top(true)
-                                .decorations(false)
-                                .transparent(true)
-                                .resizable(false)
-                                .build();
-                        }
+                    } else if pressed == sc.summon.to_lowercase()
+                        || (sc.legacy_alt_j && pressed == "alt+j")
+                    {
+                        let _ = open_compact_window(app);
                     } else if pressed == sc.screen_picker.to_lowercase() {
                         if let Some(win) = app.get_webview_window("main") {
                             let _ = win.show();
@@ -169,11 +186,20 @@ fn main() {
                             }
                         }
                         "compact" => {
-                            let _ = commands::show_window(app.clone(), "compact".into());
+                            let _ = open_compact_window(app);
                         }
                         "mute" => {
-                            let muted = state.audio.lock().expect("audio lock").muted;
-                            state.audio.lock().expect("audio lock").set_muted(!muted);
+                            let next_muted = {
+                                let mut audio = state.audio.lock().expect("audio lock");
+                                let m = !audio.muted;
+                                audio.set_muted(m);
+                                m
+                            };
+                            if next_muted {
+                                if let Some(handle) = state.live.lock().expect("live lock").clone() {
+                                    let _ = handle.tx.try_send(live::LiveOutgoing::AudioStreamEnd);
+                                }
+                            }
                             let _ = app.emit("sage:state-changed", ());
                         }
                         "stop_control" => {
@@ -184,6 +210,8 @@ fn main() {
                             let mut share = state.share.lock().expect("share lock");
                             let mut q = state.frame_queue.lock().expect("q lock");
                             share.stop("tray", &mut q);
+                            drop(q);
+                            drop(share);
                             let _ = app.emit("sage:state-changed", ());
                         }
                         "timers" | "widgets" | "settings" => {
@@ -204,6 +232,7 @@ fn main() {
                                     }
                                 }
                             }
+                            let _ = app.emit("sage:widgets-changed", ());
                             let _ = app.emit("sage:state-changed", ());
                         }
                         "quit" => {
@@ -263,7 +292,7 @@ fn main() {
                     // Transition INTO strict 20-20-20 blackout.
                     if phase == EyeCarePhase::Blackout && last_phase != EyeCarePhase::Blackout {
                         tick_state.policy.lock().expect("policy lock").strict_blackout_active = true;
-                        tick_state.emergency_stop_all();
+                        let _ = tick_state.emergency_stop_all();
                         let mut hidden = Vec::new();
                         for (label, win) in tick_handle.webview_windows() {
                             if win.is_visible().unwrap_or(false) {
@@ -278,6 +307,7 @@ fn main() {
                             .lock()
                             .expect("focus lock")
                             .set_eye_care_coverage(covered);
+                        let _ = tick_handle.emit("sage:state-changed", ());
                     }
 
                     // Transition OUT of strict blackout only after full uninterrupted coverage.
@@ -292,6 +322,7 @@ fn main() {
                                 let _ = win.show();
                             }
                         }
+                        let _ = tick_handle.emit("sage:state-changed", ());
                     }
 
                     last_phase = phase;
@@ -344,6 +375,8 @@ fn main() {
             commands::list_widgets,
             commands::save_widget,
             commands::update_widget_task,
+            commands::toggle_widget_task,
+            commands::update_widget_text,
             commands::delete_widget,
             commands::undo_widget,
             commands::redo_widget,
@@ -352,6 +385,7 @@ fn main() {
             commands::unlock_all_panels,
             commands::open_widget_window,
             commands::show_window,
+            commands::close_window,
             commands::list_apps,
             commands::launch_app,
             commands::save_app_alias,
@@ -368,6 +402,13 @@ fn main() {
             commands::start_sharing_metadata,
             commands::stop_sharing,
             commands::set_audio_muted,
+            commands::live_start,
+            commands::live_stop,
+            commands::live_send_audio,
+            commands::live_send_video,
+            commands::live_send_text,
+            commands::list_gemini_live_models,
+            commands::list_preset_live_models,
             commands::list_memories,
             commands::save_memory,
             commands::delete_memory,

@@ -14,9 +14,7 @@ use thiserror::Error;
 const VAULT_SERVICE: &str = "dev.sage.desktop";
 
 pub const MANAGED_KEYS: &[(&str, &str)] = &[
-    ("GEMINI_API_KEY", "Google Gemini API key"),
-    ("OPENROUTER_API_KEY", "OpenRouter API key"),
-    ("HUGGINGFACE_API_KEY", "Hugging Face API key"),
+    ("GEMINI_API_KEY", "Google Gemini API key (Gemini Live)"),
     ("HERMES_API_KEY", "Hermes API token"),
 ];
 
@@ -262,7 +260,29 @@ impl SageStore {
 
     pub fn load_settings(&self) -> Result<AppSettings, StoreError> {
         let mut settings = match self.get_kv("app_settings")? {
-            Some(json) => serde_json::from_str::<AppSettings>(&json)?,
+            Some(json) => {
+                // Gracefully migrate legacy v0.1.0 settings that referenced removed text models.
+                let mut val: serde_json::Value = serde_json::from_str(&json)?;
+                if let Some(prov) = val.get_mut("providers").and_then(|p| p.as_object_mut()) {
+                    if let Some(route) = prov.get("activeRoute").and_then(|r| r.as_str()) {
+                        if route != "gemini_live" {
+                            prov.insert("activeRoute".to_string(), serde_json::json!("gemini_live"));
+                        }
+                    }
+                    let model_empty = prov
+                        .get("geminiLiveModel")
+                        .and_then(|m| m.as_str())
+                        .map(|m| m.trim().is_empty())
+                        .unwrap_or(true);
+                    if model_empty {
+                        prov.insert("geminiLiveModel".to_string(), serde_json::json!("gemini-4-live"));
+                    }
+                    if prov.get("geminiLiveApiVersion").is_none() {
+                        prov.insert("geminiLiveApiVersion".to_string(), serde_json::json!("auto"));
+                    }
+                }
+                serde_json::from_value::<AppSettings>(val)?
+            }
             None => {
                 let mut s = AppSettings::default();
                 s.notes_dir = Self::default_notes_dir().to_string_lossy().to_string();
@@ -512,10 +532,15 @@ impl SageStore {
         }
         drop(stmt);
         drop(conn);
-        if out.is_empty() {
-            let study = default_study_panel();
-            self.save_widget(&study)?;
-            out.push(study);
+        // Seed the default Study panel only once so deleting all widgets stays deleted.
+        let seeded = self.get_kv("widgets_seeded")?.is_some();
+        if !seeded {
+            if out.is_empty() {
+                let study = default_study_panel();
+                self.save_widget(&study)?;
+                out.push(study);
+            }
+            self.set_kv("widgets_seeded", "1")?;
         }
         Ok(out)
     }

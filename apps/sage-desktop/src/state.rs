@@ -1,4 +1,5 @@
 use crate::blackout::BlackoutCoordinator;
+use crate::live::{LiveOutgoing, LiveSessionHandle};
 use sage_audio::AudioPipelineStatus;
 use sage_core::{AppSettings, ControlMode, RuntimeSnapshot, VoiceState};
 use sage_cua::CuaCoordinator;
@@ -24,6 +25,7 @@ pub struct AppState {
     pub audio: Mutex<AudioPipelineStatus>,
     pub widget_history: Mutex<WidgetHistory>,
     pub blackout: Mutex<BlackoutCoordinator>,
+    pub live: Mutex<Option<LiveSessionHandle>>,
     pub pending_approvals: Mutex<HashMap<String, sage_core::ApprovalRequest>>,
     pub pending_power_tokens: Mutex<HashMap<String, (String, chrono::DateTime<chrono::Utc>)>>,
     pub private_messages: Mutex<HashMap<String, Vec<sage_core::ChatMessage>>>,
@@ -66,6 +68,7 @@ impl AppState {
             audio: Mutex::new(audio),
             widget_history: Mutex::new(WidgetHistory::default()),
             blackout: Mutex::new(BlackoutCoordinator::default()),
+            live: Mutex::new(None),
             pending_approvals: Mutex::new(HashMap::new()),
             pending_power_tokens: Mutex::new(HashMap::new()),
             private_messages: Mutex::new(HashMap::new()),
@@ -81,6 +84,7 @@ impl AppState {
     pub fn runtime_snapshot(&self) -> RuntimeSnapshot {
         let share = self.share.lock().expect("share lock");
         let cua = self.cua.lock().expect("cua lock");
+        let live_guard = self.live.lock().expect("live lock");
         let voice_state = *self.voice_state.lock().expect("voice lock");
         let last_error = self.last_error.lock().expect("err lock").clone();
         let (active_window_title, active_process_name) =
@@ -90,6 +94,9 @@ impl AppState {
             version: env!("CARGO_PKG_VERSION").to_string(),
             voice_state,
             control_mode: cua.mode,
+            live_active: live_guard.is_some(),
+            live_model: live_guard.as_ref().map(|h| h.model.clone()),
+            live_api_version: live_guard.as_ref().map(|h| h.api_version.clone()),
             sharing_active: share.active,
             sharing_source: share.source.as_ref().map(|s| s.title.clone()),
             sharing_recipient: share.recipient_model.clone(),
@@ -108,6 +115,10 @@ impl AppState {
             let mut tok = self.cancel_token.lock().expect("cancel lock");
             tok.cancel();
             *tok = CancellationToken::new();
+        }
+        // Stop any active Gemini Live session immediately.
+        if let Some(handle) = self.live.lock().expect("live lock").take() {
+            let _ = handle.tx.try_send(LiveOutgoing::Stop);
         }
         self.cua.lock().expect("cua lock").emergency_stop();
         {
@@ -130,9 +141,9 @@ impl AppState {
             decision: "user".to_string(),
             duration_ms: 0,
             status: "ok".to_string(),
-            summary: "Stopped automation, screen sharing, overlays, and queued speech. Strict eye breaks remain active if scheduled.".to_string(),
+            summary: "Stopped Gemini Live, automation, screen sharing, overlays, and queued speech. Strict eye breaks remain active if scheduled.".to_string(),
         });
-        "Emergency stop completed. Automation, sharing, overlays, and speech stopped.".to_string()
+        "Emergency stop completed. Gemini Live, automation, sharing, overlays, and speech stopped.".to_string()
     }
 
     pub fn is_eye_care_blackout(&self) -> bool {

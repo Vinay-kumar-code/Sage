@@ -1,6 +1,13 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { applyPaletteToDom, invokeCmd, isTauri, listenEvent } from './lib/api';
+  import {
+    PcmPlayer,
+    startMicCapture,
+    startScreenShare,
+    type MicCaptureController,
+    type ScreenShareController
+  } from './lib/liveClient';
   import type {
     AppSettings,
     ApprovalRequest,
@@ -10,6 +17,8 @@
     FocusSnapshot,
     HermesRunRecord,
     KeyStatus,
+    LiveEventPayload,
+    LiveModelInfo,
     McpServerConfig,
     McpToolInfo,
     MemoryEntry,
@@ -33,12 +42,38 @@
   import FloatingWidget from './lib/views/FloatingWidget.svelte';
 
   type Tab = 'chat' | 'tasks' | 'timers' | 'widgets' | 'memory' | 'connections' | 'settings';
+  type ViewMode = 'main' | 'compact' | 'widget' | 'blackout';
 
-  const params = new URLSearchParams(typeof window !== 'undefined' ? window.location.search : '');
-  const viewMode = params.get('view') ?? 'main';
-  const widgetIdParam = params.get('id');
+  function detectInitialView(): { mode: ViewMode; widgetId: string | null } {
+    if (typeof window === 'undefined') {
+      return { mode: 'main', widgetId: null };
+    }
+    if (window.__SAGE_VIEW__) {
+      return { mode: window.__SAGE_VIEW__, widgetId: window.__SAGE_WIDGET_ID__ ?? null };
+    }
+    const searchParams = new URLSearchParams(window.location.search);
+    const viewQ = searchParams.get('view');
+    if (viewQ === 'compact' || viewQ === 'widget' || viewQ === 'blackout') {
+      return { mode: viewQ, widgetId: searchParams.get('id') };
+    }
+    const hash = window.location.hash;
+    const hashIdx = hash.indexOf('?');
+    if (hashIdx >= 0) {
+      const hashParams = new URLSearchParams(hash.slice(hashIdx + 1));
+      const hv = hashParams.get('view');
+      if (hv === 'compact' || hv === 'widget' || hv === 'blackout') {
+        return { mode: hv, widgetId: hashParams.get('id') };
+      }
+    }
+    return { mode: 'main', widgetId: null };
+  }
 
-  if (viewMode === 'compact' || viewMode === 'widget') {
+  const initial = detectInitialView();
+  let viewMode: ViewMode = $state(initial.mode);
+  let widgetIdParam: string | null = $state(initial.widgetId);
+  let currentWindowLabel = $state(initial.mode === 'compact' ? 'compact' : initial.mode === 'widget' && initial.widgetId ? `widget-${initial.widgetId}` : 'main');
+
+  if (initial.mode === 'compact' || initial.mode === 'widget') {
     document.documentElement.classList.add('transparent-window');
   }
 
@@ -50,11 +85,24 @@
   let privateMode = $state(false);
   let excludedMemoryIds: string[] = $state([]);
 
+  // Gemini Live audio & screen-share controllers (owned by main window).
+  const pcmPlayer = new PcmPlayer();
+  let micCtrl: MicCaptureController | null = null;
+  let screenCtrl: ScreenShareController | null = null;
+  let liveActive = $state(false);
+  let liveConnecting = $state(false);
+  let micMuted = $state(false);
+  let micLevel = $state(0);
+  let sharingActive = $state(false);
+  let screenPreviewUrl = $state('');
+  let liveInputDraft = $state('');
+  let liveOutputDraft = $state('');
+
   let settings: AppSettings = $state({
     appearance: { accentColor: '#58B994', themeMode: 'dark', followWindowsAccent: false, reducedMotion: false, recentColors: ['#58B994', '#3B82F6', '#E07A5F', '#A78BFA'] },
     shortcuts: { summon: 'Ctrl+Alt+Space', pushToTalk: 'Ctrl+Alt+V', screenPicker: 'Ctrl+Alt+G', emergencyStop: 'Ctrl+Alt+End', legacyAltJ: false },
     voice: { enabled: true, wakeWordEnabled: false, wakeSensitivity: 0.55, noiseCalibration: 0.4, echoSuppression: true, language: 'en-US', voiceName: 'Puck', speechSpeed: 1, chimeEnabled: true, inputDevice: null, muted: false, recognitionMode: 'local' },
-    providers: { activeRoute: 'local_only', localOnly: false, geminiTextModel: 'gemini-2.5-flash', geminiLiveModel: 'gemini-2.5-flash-native-audio-preview-12-2025', openrouterModel: 'openrouter/auto', ollamaBaseUrl: 'http://127.0.0.1:11434', ollamaModel: 'llama3.2', imageProvider: 'google', hermesBaseUrl: '', hermesProfile: 'default', hermesModel: null },
+    providers: { activeRoute: 'gemini_live', localOnly: false, geminiLiveModel: 'gemini-4-live', geminiLiveApiVersion: 'auto', hermesBaseUrl: '', hermesProfile: 'default', hermesModel: null },
     focus: { strictEyeCareEnabled: false, eyeCareIntervalSecs: 1200, eyeCareBreakSecs: 20, eyeCareWarningSecs: 15, pomodoroFocusMins: 25, pomodoroBreakMins: 5, healthAlertsEnabled: true, batteryLowPct: 20, batteryFullPct: 95, highRamPct: 90, highCpuPct: 92, quietHoursEnabled: false, quietHoursStart: '22:00', quietHoursEnd: '07:00', timerChimeEnabled: true, spokenAlertsEnabled: false },
     launchAtSignIn: false,
     notesDir: 'Documents/Sage/Notes',
@@ -88,6 +136,9 @@
     version: '0.1.0',
     voiceState: 'ready',
     controlMode: 'observe',
+    liveActive: false,
+    liveModel: null,
+    liveApiVersion: null,
     sharingActive: false,
     sharingSource: null,
     sharingRecipient: null,
@@ -125,7 +176,54 @@
     toast = msg;
     setTimeout(() => {
       if (toast === msg) toast = '';
-    }, 3500);
+    }, 4000);
+  }
+
+  function pushLiveChatMessage(role: 'user' | 'assistant' | 'system', content: string) {
+    const text = content.trim();
+    if (!text) return;
+    messages = [
+      ...messages,
+      {
+        id: `live_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        sessionId,
+        role,
+        content: text,
+        route: `Gemini Live (${settings.providers.geminiLiveModel})`,
+        attachments: [],
+        includedContext: [],
+        createdAt: new Date().toISOString()
+      }
+    ];
+  }
+
+  function flushLiveDrafts() {
+    if (liveInputDraft.trim()) {
+      pushLiveChatMessage('user', liveInputDraft);
+      liveInputDraft = '';
+    }
+    if (liveOutputDraft.trim()) {
+      pushLiveChatMessage('assistant', liveOutputDraft);
+      liveOutputDraft = '';
+    }
+  }
+
+  async function refreshFloatingSrcdoc() {
+    if (viewMode !== 'widget' || !widgetIdParam || !isTauri()) return;
+    const target = widgets.find((w) => w.id === widgetIdParam);
+    const htmlBlock = target?.blocks.find((bl) => bl.kind === 'html');
+    if (htmlBlock && htmlBlock.kind === 'html') {
+      try {
+        floatingSrcdoc = await invokeCmd<string>('render_widget_srcdoc', {
+          html: htmlBlock.html,
+          css: htmlBlock.css
+        });
+      } catch {
+        floatingSrcdoc = '';
+      }
+    } else {
+      floatingSrcdoc = '';
+    }
   }
 
   async function hydrate() {
@@ -139,6 +237,33 @@
     runtime = b.runtime;
     focus = b.focus;
     widgets = b.widgets;
+    micMuted = b.audio.muted;
+    liveActive = b.runtime.liveActive;
+    sharingActive = b.runtime.sharingActive;
+    applyPaletteToDom(palette, settings.appearance.reducedMotion);
+
+    // Sync local media hardware if Rust stopped Live or screen share externally (e.g. tray/hotkey).
+    if (viewMode === 'main') {
+      if (!b.runtime.liveActive && micCtrl) {
+        micCtrl.stop();
+        micCtrl = null;
+        pcmPlayer.interrupt();
+      }
+      if (!b.runtime.sharingActive && screenCtrl) {
+        screenCtrl.stop();
+        screenCtrl = null;
+        screenPreviewUrl = '';
+      }
+    }
+
+    if (viewMode === 'compact') {
+      return;
+    }
+    if (viewMode === 'widget') {
+      await refreshFloatingSrcdoc();
+      return;
+    }
+
     keyStatuses = b.keyStatuses;
     tasks = b.tasks;
     mcpServers = b.mcpServers;
@@ -148,7 +273,6 @@
     cuaStatus = b.cua;
     toolDescriptors = b.toolDescriptors;
     approvals = b.pendingApprovals;
-    applyPaletteToDom(palette, settings.appearance.reducedMotion);
 
     const [cat, bTools, mems, msgs] = await Promise.all([
       invokeCmd<{ entries: WindowsSettingEntry[]; report: SettingsCoverageReport }>('get_settings_catalog'),
@@ -161,29 +285,283 @@
     builtinTools = bTools;
     memories = mems;
     messages = msgs;
+  }
 
-    if (viewMode === 'widget' && widgetIdParam) {
-      const target = widgets.find((w) => w.id === widgetIdParam);
-      const htmlBlock = target?.blocks.find((bl) => bl.kind === 'html');
-      if (htmlBlock && htmlBlock.kind === 'html') {
-        floatingSrcdoc = await invokeCmd<string>('render_widget_srcdoc', { html: htmlBlock.html, css: htmlBlock.css });
+  async function detectTauriWindowLabel() {
+    if (!isTauri()) return;
+    try {
+      const { getCurrentWebviewWindow } = await import('@tauri-apps/api/webviewWindow');
+      const win = getCurrentWebviewWindow();
+      currentWindowLabel = win.label;
+      if (win.label === 'compact') {
+        viewMode = 'compact';
+        document.documentElement.classList.add('transparent-window');
+      } else if (win.label.startsWith('widget-')) {
+        viewMode = 'widget';
+        widgetIdParam = win.label.slice('widget-'.length);
+        document.documentElement.classList.add('transparent-window');
       }
+    } catch {
+      // Keep URL/init-script detection.
+    }
+  }
+
+  async function startLive(): Promise<boolean> {
+    if (!isTauri()) {
+      flash('Gemini Live runs inside the Windows desktop app.');
+      return false;
+    }
+    if (settings.providers.localOnly) {
+      flash('Offline mode is enabled. Turn it off in Connections to start Gemini Live.');
+      return false;
+    }
+    if (liveActive || liveConnecting) return liveActive;
+
+    liveConnecting = true;
+    try {
+      const info = await invokeCmd<{ model: string; apiVersion: string; setupMode: string }>('live_start', {
+        workspace: settings.activeWorkspace,
+        privateMode,
+        excludedMemoryIds
+      });
+      liveActive = true;
+      liveInputDraft = '';
+      liveOutputDraft = '';
+
+      try {
+        micCtrl = await startMicCapture(
+          settings.voice.echoSuppression,
+          (base64, rate) => {
+            invokeCmd('live_send_audio', { data: base64, sampleRate: rate }).catch(() => {});
+          },
+          (rms) => {
+            micLevel = rms;
+          },
+          () => micMuted
+        );
+      } catch (micErr) {
+        flash(`Connected to ${info.model}, but microphone failed: ${String(micErr)}. Check Windows microphone permissions.`);
+      }
+
+      flash(
+        info.setupMode === 'full'
+          ? `Live connected: ${info.model} (${info.apiVersion})`
+          : `Live connected: ${info.model} (${info.apiVersion}, minimal setup)`
+      );
+      await hydrate();
+      return true;
+    } catch (e) {
+      liveActive = false;
+      flash(String(e));
+      return false;
+    } finally {
+      liveConnecting = false;
+    }
+  }
+
+  async function stopLive() {
+    flushLiveDrafts();
+    micCtrl?.stop();
+    micCtrl = null;
+    micLevel = 0;
+    if (screenCtrl) {
+      screenCtrl.stop();
+      screenCtrl = null;
+    }
+    screenPreviewUrl = '';
+    sharingActive = false;
+    pcmPlayer.interrupt();
+    liveActive = false;
+    if (isTauri()) {
+      await invokeCmd('live_stop').catch(() => {});
+    }
+  }
+
+  async function toggleMute() {
+    const next = !micMuted;
+    micMuted = next;
+    if (isTauri()) {
+      await invokeCmd('set_audio_muted', { muted: next }).catch(() => {});
+    }
+  }
+
+  async function stopScreenSharingOnly() {
+    if (screenCtrl) {
+      const ctrl = screenCtrl;
+      screenCtrl = null;
+      ctrl.stop();
+    }
+    screenPreviewUrl = '';
+    sharingActive = false;
+    if (isTauri()) {
+      await invokeCmd('stop_sharing').catch(() => {});
+    }
+  }
+
+  async function toggleScreenShare() {
+    if (sharingActive || screenCtrl) {
+      await stopScreenSharingOnly();
+      flash('Screen sharing stopped.');
+      return;
+    }
+    if (!isTauri()) {
+      flash('Screen sharing runs inside the Windows desktop app.');
+      return;
+    }
+    if (settings.providers.localOnly) {
+      flash('Offline mode is enabled. Turn it off in Connections to share your screen.');
+      return;
+    }
+    if (!liveActive) {
+      const ok = await startLive();
+      if (!ok) return;
+    }
+    try {
+      const ctrl = await startScreenShare(
+        (base64, previewUrl) => {
+          screenPreviewUrl = previewUrl;
+          invokeCmd('live_send_video', { data: base64, mimeType: 'image/jpeg' }).catch(() => {});
+        },
+        () => {
+          screenCtrl = null;
+          screenPreviewUrl = '';
+          sharingActive = false;
+          invokeCmd('stop_sharing').catch(() => {});
+        },
+        1
+      );
+      screenCtrl = ctrl;
+      sharingActive = true;
+      await invokeCmd('start_sharing_metadata', {
+        source: {
+          id: 'display-media',
+          kind: 'display',
+          title: ctrl.label,
+          x: 0,
+          y: 0,
+          width: ctrl.width,
+          height: ctrl.height,
+          dpiScale: window.devicePixelRatio || 1
+        },
+        recipientModel: settings.providers.geminiLiveModel
+      }).catch(() => {});
+      flash(`Sharing screen with ${settings.providers.geminiLiveModel} (1 FPS JPEG).`);
+    } catch (e) {
+      sharingActive = false;
+      screenPreviewUrl = '';
+      flash(`Screen share cancelled or blocked: ${String(e)}`);
+    }
+  }
+
+  function handleLiveEvent(ev: LiveEventPayload) {
+    if (viewMode !== 'main') return;
+    switch (ev.kind) {
+      case 'ready':
+        liveActive = true;
+        break;
+      case 'audio':
+        if (settings.voice.enabled) {
+          pcmPlayer.enqueue(ev.data, ev.sampleRate);
+        }
+        break;
+      case 'input_transcript':
+        liveInputDraft = liveInputDraft ? `${liveInputDraft}${ev.text}` : ev.text;
+        break;
+      case 'output_transcript':
+      case 'model_text':
+        liveOutputDraft = liveOutputDraft ? `${liveOutputDraft}${ev.text}` : ev.text;
+        break;
+      case 'interrupted':
+        pcmPlayer.interrupt();
+        flushLiveDrafts();
+        break;
+      case 'turn_complete':
+        flushLiveDrafts();
+        break;
+      case 'tool_call':
+        pushLiveChatMessage('system', `Tool ${ev.name}: ${ev.summary}`);
+        hydrate().catch(() => {});
+        break;
+      case 'go_away':
+        flash(ev.message);
+        break;
+      case 'error':
+        flash(ev.message);
+        break;
+      case 'closed':
+        flushLiveDrafts();
+        micCtrl?.stop();
+        micCtrl = null;
+        micLevel = 0;
+        if (screenCtrl) {
+          const ctrl = screenCtrl;
+          screenCtrl = null;
+          ctrl.stop();
+        }
+        screenPreviewUrl = '';
+        sharingActive = false;
+        pcmPlayer.interrupt();
+        liveActive = false;
+        if (ev.reason && ev.reason !== 'Stopped by user.') {
+          flash(ev.reason);
+        }
+        break;
     }
   }
 
   onMount(() => {
-    hydrate().catch((e) => flash(String(e)));
     let cleanups: (() => void)[] = [];
     (async () => {
-      cleanups.push(await listenEvent<ThemePalette>('sage:theme', (p) => { palette = p; applyPaletteToDom(p, settings.appearance.reducedMotion); }));
-      cleanups.push(await listenEvent<FocusSnapshot>('sage:focus-tick', (f) => { focus = f; }));
-      cleanups.push(await listenEvent<string>('sage:navigate', (t) => { tab = t as Tab; }));
-      cleanups.push(await listenEvent<void>('sage:state-changed', () => { hydrate().catch(() => {}); }));
-      cleanups.push(await listenEvent<{ message: string }[]>('sage:timer-events', (evs) => {
-        if (evs.length > 0) flash(evs.map((e) => e.message).join(' · '));
-      }));
+      await detectTauriWindowLabel();
+      await hydrate().catch((e) => flash(String(e)));
+
+      cleanups.push(
+        await listenEvent<ThemePalette>('sage:theme', (p) => {
+          palette = p;
+          applyPaletteToDom(p, settings.appearance.reducedMotion);
+          refreshFloatingSrcdoc();
+        })
+      );
+      cleanups.push(
+        await listenEvent<FocusSnapshot>('sage:focus-tick', (f) => {
+          focus = f;
+        })
+      );
+      cleanups.push(
+        await listenEvent<void>('sage:widgets-changed', async () => {
+          if (!isTauri()) return;
+          widgets = await invokeCmd<WidgetRecord[]>('list_widgets').catch(() => widgets);
+          await refreshFloatingSrcdoc();
+        })
+      );
+      cleanups.push(
+        await listenEvent<string>('sage:navigate', (t) => {
+          if (viewMode === 'main') tab = t as Tab;
+        })
+      );
+      cleanups.push(
+        await listenEvent<void>('sage:state-changed', () => {
+          hydrate().catch(() => {});
+        })
+      );
+      cleanups.push(
+        await listenEvent<{ message: string }[]>('sage:timer-events', (evs) => {
+          if (viewMode === 'main' && evs.length > 0) {
+            flash(evs.map((e) => e.message).join(' · '));
+          }
+        })
+      );
+      if (viewMode === 'main') {
+        cleanups.push(await listenEvent<LiveEventPayload>('sage:live-event', handleLiveEvent));
+      }
     })();
-    return () => cleanups.forEach((fn) => fn());
+
+    return () => {
+      cleanups.forEach((fn) => fn());
+      micCtrl?.stop();
+      screenCtrl?.stop();
+      pcmPlayer.dispose();
+    };
   });
 
   async function sendChat(text: string) {
@@ -255,24 +633,43 @@
     }
   }
 
+  async function closeSelf() {
+    if (!isTauri()) return;
+    await invokeCmd('close_window', { label: currentWindowLabel }).catch(() => {});
+  }
+
   let activeTimersCount = $derived(focus.timers.filter((t) => t.state === 'running').length);
-  let routeLabel = $derived(
-    settings.providers.activeRoute === 'local_only' ? 'Local only' :
-    settings.providers.activeRoute === 'gemini_live' ? 'Gemini Live' :
-    settings.providers.activeRoute === 'gemini_text' ? 'Gemini text' :
-    settings.providers.activeRoute === 'open_router' ? 'OpenRouter' : 'Ollama'
-  );
+  let activeWidget = $derived(widgets.find((w) => w.id === widgetIdParam) ?? null);
 </script>
 
 {#if viewMode === 'compact'}
   <CompactBar
     {runtime}
+    {focus}
+    muted={micMuted}
+    onToggleMute={toggleMute}
+    onStopLive={() => invokeCmd('live_stop').catch(() => {})}
+    onStopSharing={() => invokeCmd('stop_sharing').catch(() => {})}
     onStop={() => invokeCmd('emergency_stop').catch(() => {})}
     onOpenMain={() => invokeCmd('show_window', { label: 'main' }).catch(() => {})}
-    onStopSharing={() => invokeCmd('stop_sharing').catch(() => {})}
+    onClose={closeSelf}
   />
 {:else if viewMode === 'widget'}
-  <FloatingWidget widget={widgets.find((w) => w.id === widgetIdParam) ?? null} {focus} srcdoc={floatingSrcdoc} />
+  <FloatingWidget
+    widget={activeWidget}
+    {focus}
+    srcdoc={floatingSrcdoc}
+    onToggleTask={async (widgetId, blockId, idx, rev) => {
+      await invokeCmd('toggle_widget_task', { widgetId, blockId, itemIndex: idx, expectedRevision: rev }).catch(() => {});
+    }}
+    onSaveText={async (widgetId, blockId, value, rev) => {
+      await invokeCmd('update_widget_text', { widgetId, blockId, newValue: value, expectedRevision: rev }).catch(() => {});
+    }}
+    onToggleLock={async (w) => {
+      await invokeCmd('save_widget', { widget: { ...w, window: { ...w.window, locked: !w.window.locked } } }).catch(() => {});
+    }}
+    onClose={closeSelf}
+  />
 {:else if viewMode === 'blackout'}
   <div style="position:fixed; inset:0; background:#000000; cursor:none;"></div>
 {:else}
@@ -297,8 +694,8 @@
       </nav>
 
       <div class="nav-foot">
-        <div class="subtle nav-label">v{runtime.version} · {settings.providers.localOnly ? 'Offline' : runtime.voiceState}</div>
-        <button class="btn btn-sm" style="width:100%;" onclick={() => invokeCmd('show_window', { label: 'compact' }).catch(() => flash('Desktop window available in Sage.exe'))}>
+        <div class="subtle nav-label">v{runtime.version} · {settings.providers.localOnly ? 'Offline' : liveActive ? 'Live' : runtime.voiceState}</div>
+        <button class="btn btn-sm" style="width:100%;" onclick={() => invokeCmd('show_window', { label: 'compact' }).catch((e) => flash(String(e)))}>
           <Icon name="mic" size={14} /> <span class="nav-label">Compact bar</span>
         </button>
       </div>
@@ -307,7 +704,7 @@
     <main class="main">
       {#if previewBanner}
         <div class="card" style="margin-bottom:12px; border-color:var(--sage-accent-border); padding:8px 12px; font-size:12.5px;">
-          UI preview mode. All native Win32, SQLite, Credential Manager, shortcut, and blackout features run inside the Windows executable built by GitHub Actions.
+          UI preview mode. All native Win32, SQLite, Credential Manager, shortcut, Gemini Live, and blackout features run inside the Windows executable built by GitHub Actions.
         </div>
       {/if}
       {#if toast}
@@ -320,7 +717,15 @@
           workspace={settings.activeWorkspace}
           {privateMode}
           controlMode={runtime.controlMode}
-          {routeLabel}
+          liveModel={settings.providers.geminiLiveModel}
+          {liveActive}
+          {liveConnecting}
+          {micMuted}
+          {micLevel}
+          {sharingActive}
+          {screenPreviewUrl}
+          {liveInputDraft}
+          {liveOutputDraft}
           localOnly={settings.providers.localOnly}
           {memories}
           {excludedMemoryIds}
@@ -328,12 +733,14 @@
           tools={toolDescriptors}
           {sending}
           onSend={sendChat}
-          onClear={async () => { messages = []; if (isTauri()) await invokeCmd('clear_session', { sessionId, privateMode }); }}
+          onClear={async () => { messages = []; liveInputDraft = ''; liveOutputDraft = ''; if (isTauri()) await invokeCmd('clear_session', { sessionId, privateMode }); }}
           onTogglePrivate={() => { privateMode = !privateMode; messages = []; }}
           onToggleMemory={(id) => { excludedMemoryIds = excludedMemoryIds.includes(id) ? excludedMemoryIds.filter((x) => x !== id) : [...excludedMemoryIds, id]; }}
           onDecideApproval={decideApproval}
           onSetControlMode={async (mode: ControlMode) => { if (isTauri()) runtime = await invokeCmd<RuntimeSnapshot>('set_control_mode', { mode }); else runtime = { ...runtime, controlMode: mode }; }}
-          onOpenScreenPicker={() => flash('Screen source picker opens Windows Graphics Capture when Gemini Live is connected.')}
+          onToggleLive={() => (liveActive ? stopLive() : startLive())}
+          onToggleMute={toggleMute}
+          onToggleScreenShare={toggleScreenShare}
         />
       {:else if tab === 'tasks'}
         <TasksView
@@ -341,7 +748,7 @@
           {hermesRuns}
           {approvals}
           emergencyStopped={runtime.emergencyStopped}
-          onEmergencyStop={async () => { const m = await invokeCmd<string>('emergency_stop'); flash(m); hydrate(); }}
+          onEmergencyStop={async () => { const m = await invokeCmd<string>('emergency_stop'); await stopLive(); flash(m); hydrate(); }}
           onResumeStop={async () => { await invokeCmd('resume_from_stop'); hydrate(); }}
           onDecideApproval={decideApproval}
           onPollHermes={async (id) => { await invokeCmd('poll_hermes_run', { localRequestId: id }); hydrate(); }}
@@ -361,17 +768,42 @@
         <WidgetsView
           {widgets}
           {focus}
-          onSaveWidget={async (w) => { await invokeCmd('save_widget', { widget: w }); flash('Widget saved.'); hydrate(); }}
+          onSaveWidget={async (w) => {
+            try {
+              await invokeCmd('save_widget', { widget: w });
+              flash('Widget saved.');
+              await hydrate();
+            } catch (e) {
+              flash(String(e));
+            }
+          }}
           onUpdateTask={async (widgetId, blockId, idx, text, rev) => {
             const out = await invokeCmd<{ applied: boolean; conflict: string | null }>('update_widget_task', { widgetId, blockId, itemIndex: idx, newText: text, expectedRevision: rev });
             flash(out.applied ? 'Task updated without resetting timer.' : out.conflict ?? 'Conflict.');
-            hydrate();
+            await hydrate();
           }}
-          onUndo={async (id) => { await invokeCmd('undo_widget', { id }); hydrate(); }}
-          onRedo={async (id) => { await invokeCmd('redo_widget', { id }); hydrate(); }}
-          onDelete={async (id) => { await invokeCmd('delete_widget', { id }); hydrate(); }}
-          onDetach={async (w) => { await invokeCmd('open_widget_window', { widget: w }); flash(`Detached ${w.title}.`); }}
-          onUnlockAll={async () => { const n = await invokeCmd<number>('unlock_all_panels'); flash(`Unlocked ${n} panel(s).`); hydrate(); }}
+          onToggleTask={async (widgetId, blockId, idx, rev) => {
+            const out = await invokeCmd<{ applied: boolean; conflict: string | null }>('toggle_widget_task', { widgetId, blockId, itemIndex: idx, expectedRevision: rev });
+            if (!out.applied && out.conflict) flash(out.conflict);
+            await hydrate();
+          }}
+          onUpdateText={async (widgetId, blockId, newValue, rev) => {
+            const out = await invokeCmd<{ applied: boolean; conflict: string | null }>('update_widget_text', { widgetId, blockId, newValue, expectedRevision: rev });
+            flash(out.applied ? 'Note saved.' : out.conflict ?? 'Conflict.');
+            await hydrate();
+          }}
+          onUndo={async (id) => { await invokeCmd('undo_widget', { id }); await hydrate(); }}
+          onRedo={async (id) => { await invokeCmd('redo_widget', { id }); await hydrate(); }}
+          onDelete={async (id) => { await invokeCmd('delete_widget', { id }); await hydrate(); }}
+          onDetach={async (w) => {
+            try {
+              await invokeCmd('open_widget_window', { widget: w });
+              flash(`Floating ${w.title}.`);
+            } catch (e) {
+              flash(String(e));
+            }
+          }}
+          onUnlockAll={async () => { const n = await invokeCmd<number>('unlock_all_panels'); flash(`Unlocked ${n} panel(s).`); await hydrate(); }}
           onRenderPreview={(html, css) => invokeCmd<string>('render_widget_srcdoc', { html, css })}
           onSaveLayout={async (name) => { await invokeCmd('save_layout', { name }); flash(`Saved layout "${name}".`); }}
         />
@@ -397,7 +829,20 @@
           onSaveSettings={saveSettings}
           onSaveSecret={async (name, val) => { keyStatuses = await invokeCmd<KeyStatus[]>('save_secret', { keyName: name, value: val }); flash(`Saved ${name} to Credential Manager.`); }}
           onDeleteSecret={async (name) => { keyStatuses = await invokeCmd<KeyStatus[]>('delete_secret', { keyName: name }); flash(`Removed ${name}.`); }}
-          onTestProvider={async (p) => { try { const r = await invokeCmd<{ message: string }>('test_provider', { provider: p }); return r.message; } catch (e) { return String(e); } }}
+          onTestGeminiLive={async () => {
+            try {
+              const r = await invokeCmd<{ message: string }>('test_provider', { provider: 'gemini_live' });
+              return r.message;
+            } catch (e) {
+              return String(e);
+            }
+          }}
+          onListPresetModels={() => isTauri() ? invokeCmd<LiveModelInfo[]>('list_preset_live_models') : Promise.resolve([
+            { id: 'gemini-4-live', displayName: 'Gemini 4 Live', description: 'Latest Live audio/video model', source: 'preset', bidiConfirmed: false },
+            { id: 'gemini-3.8-live', displayName: 'Gemini 3.8 Live', description: 'Low-latency Live voice/video model', source: 'preset', bidiConfirmed: false },
+            { id: 'gemini-live-1', displayName: 'Gemini Live 1', description: 'GA conversational voice model', source: 'preset', bidiConfirmed: false }
+          ])}
+          onRefreshLiveModels={() => invokeCmd<LiveModelInfo[]>('list_gemini_live_models')}
           onCuaSelfTest={async () => { cuaStatus = await invokeCmd('cua_self_test'); flash('CUA driver self-test passed.'); }}
           onSaveMcp={async (srv) => { mcpServers = await invokeCmd('save_mcp_server', { server: srv }); flash('MCP server saved.'); }}
           onDeleteMcp={async (id) => { mcpServers = await invokeCmd('delete_mcp_server', { id }); }}
@@ -520,9 +965,8 @@
     border-radius: var(--radius-sm);
     padding: 9px 14px;
     box-shadow: var(--shadow);
-    max-width: 420px;
+    max-width: 460px;
   }
-  /* At narrow viewports or 200% Windows scaling, collapse nav labels before hiding controls */
   @media (max-width: 760px) {
     .nav { width: 64px; align-items: center; padding: 12px 6px; }
     .nav-label, .brand-title { display: none; }

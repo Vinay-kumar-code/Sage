@@ -1,20 +1,21 @@
+use crate::live::{start_live_session, stop_live_session, LiveOutgoing};
 use crate::state::AppState;
 use chrono::{Duration, Utc};
 use sage_core::{
     derive_palette, parse_local_intent, AppSettings, ApprovalDecision, ApprovalRequest, AuditEntry,
-    ChatMessage, ChatSession, ControlMode, KeyStatus, LocalIntent, MemoryEntry, ProviderRoute,
-    RuntimeSnapshot, SageRequest, StepStatus, TaskRun, TaskStep, ThemePalette, VoiceState,
+    ChatMessage, ChatSession, ControlMode, KeyStatus, LocalIntent, MemoryEntry, RuntimeSnapshot,
+    SageRequest, StepStatus, TaskRun, TaskStep, ThemePalette, VoiceState,
 };
 use sage_focus::{FocusSnapshot, TimerEntry, TimerKind};
 use sage_hermes::{HermesCapabilities, HermesClient};
 use sage_mcp::{McpServerStatus, McpToolInfo};
-use sage_models::ConnectionTestResult;
+use sage_models::{ConnectionTestResult, LiveModelInfo};
 use sage_overlay::{Annotation, AnnotationOp};
-use sage_policy::PolicyOutcome;
 use sage_store::{HermesRunRecord, McpServerConfig};
 use sage_vision::CaptureSource;
 use sage_widgets::{
-    build_isolated_srcdoc, update_checklist_item, NamedLayout, UpdateOutcome, WidgetRecord,
+    build_isolated_srcdoc, toggle_checklist_item, update_checklist_item, update_text_block,
+    NamedLayout, UpdateOutcome, WidgetRecord,
 };
 use sage_windows::{
     build_settings_catalog, coverage_report, discover_apps, execute_power_action,
@@ -166,6 +167,9 @@ pub fn save_settings(
         let mut policy = state.policy.lock().expect("policy lock");
         policy.local_only = new_settings.providers.local_only;
         policy.permissions = new_settings.tool_permissions.clone();
+    }
+    if new_settings.providers.local_only {
+        stop_live_session(&app, &state);
     }
     {
         let mut focus = state.focus.lock().expect("focus lock");
@@ -643,69 +647,17 @@ pub async fn send_chat_message(
             format!("Opened **Widgets** so you can preview and pin: *{description}*.")
         }
         LocalIntent::ModelQuery { prompt } => {
-            let sys_prompt = if included_labels.is_empty() {
-                settings.assistant_instructions.clone()
+            if settings.providers.local_only {
+                "Offline mode is enabled. Local commands (`/timer`, `/calc`, `/status`, `/time`, `/note`, `/stopwatch`, `/pomodoro`, `/help`) work right now. Turn off Offline mode in **Connections** to use Gemini Live.".to_string()
+            } else if let Some(handle) = state.live.lock().expect("live lock").clone() {
+                route_label = format!("Gemini Live ({})", handle.model);
+                match handle.tx.send(LiveOutgoing::Text { text: prompt }).await {
+                    Ok(()) => "Sent to your active Gemini Live session. Listen for the spoken reply or live transcript.".to_string(),
+                    Err(_) => "Gemini Live session ended before your message could be sent. Click **Start Live** to reconnect.".to_string(),
+                }
             } else {
-                format!(
-                    "{}\n\nWorkspace context ({}):\n- {}",
-                    settings.assistant_instructions,
-                    payload.workspace,
-                    included_labels.join("\n- ")
-                )
-            };
-
-            *state.voice_state.lock().expect("voice lock") = VoiceState::Thinking;
-            let result = match settings.providers.active_route {
-                ProviderRoute::LocalOnly => Err("No cloud model is selected. Local commands (`/timer`, `/calc`, `/status`, `/time`, `/note`, `/help`) work right now. To chat with AI, configure Gemini, OpenRouter, or Ollama in **Settings → Connections**.".to_string()),
-                ProviderRoute::Ollama => {
-                    route_label = format!("Ollama ({})", settings.providers.ollama_model);
-                    sage_models::query_ollama(
-                        &settings.providers.ollama_base_url,
-                        &settings.providers.ollama_model,
-                        &sys_prompt,
-                        &prompt,
-                        settings.providers.local_only,
-                    )
-                    .await
-                    .map(|r| r.text)
-                    .map_err(|e| e.to_string())
-                }
-                ProviderRoute::GeminiText | ProviderRoute::GeminiLive => {
-                    route_label = format!("Gemini ({})", settings.providers.gemini_text_model);
-                    let key = state.store.get_secret("GEMINI_API_KEY").unwrap_or_default();
-                    sage_models::query_gemini_text(
-                        &key,
-                        &settings.providers.gemini_text_model,
-                        &sys_prompt,
-                        &prompt,
-                        settings.providers.local_only,
-                    )
-                    .await
-                    .map(|r| r.text)
-                    .map_err(|e| e.to_string())
-                }
-                ProviderRoute::OpenRouter => {
-                    route_label = format!("OpenRouter ({})", settings.providers.openrouter_model);
-                    let key = state.store.get_secret("OPENROUTER_API_KEY").unwrap_or_default();
-                    sage_models::query_openrouter(
-                        &key,
-                        &settings.providers.openrouter_model,
-                        &sys_prompt,
-                        &prompt,
-                        settings.providers.local_only,
-                    )
-                    .await
-                    .map(|r| r.text)
-                    .map_err(|e| e.to_string())
-                }
-            };
-            *state.voice_state.lock().expect("voice lock") = VoiceState::Ready;
-            match result {
-                Ok(t) => t,
-                Err(e) => {
-                    *state.last_error.lock().expect("err lock") = Some(e.clone());
-                    e
-                }
+                route_label = "Local".into();
+                "Text-only models are disabled in Sage. Click **Start Live** to talk with Gemini Live (voice + screen share), or use offline commands like `/timer`, `/calc`, `/status`, `/time`, `/note`, and `/help`.".to_string()
             }
         }
     };
@@ -971,6 +923,11 @@ pub fn save_widget(
     widget.revision += 1;
     widget.updated_at = Utc::now();
     state.store.save_widget(&widget).map_err(|e| e.to_string())?;
+    if let Some(win) = app.get_webview_window(&format!("widget-{}", widget.id)) {
+        let _ = win.set_always_on_top(widget.window.always_on_top);
+        let _ = win.set_ignore_cursor_events(widget.window.click_through);
+    }
+    let _ = app.emit("sage:widgets-changed", ());
     let _ = app.emit("sage:state-changed", ());
     Ok(widget)
 }
@@ -1001,6 +958,69 @@ pub fn update_widget_task(
             .store
             .save_widget(&outcome.widget)
             .map_err(|e| e.to_string())?;
+        let _ = app.emit("sage:widgets-changed", ());
+        let _ = app.emit("sage:state-changed", ());
+    }
+    Ok(outcome)
+}
+
+#[tauri::command]
+pub fn toggle_widget_task(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    widget_id: String,
+    block_id: String,
+    item_index: usize,
+    expected_revision: Option<u32>,
+) -> Result<UpdateOutcome, String> {
+    let widgets = state.store.list_widgets().map_err(|e| e.to_string())?;
+    let current = widgets
+        .into_iter()
+        .find(|w| w.id == widget_id)
+        .ok_or_else(|| "Widget not found.".to_string())?;
+    let outcome = toggle_checklist_item(&current, &block_id, item_index, expected_revision);
+    if outcome.applied {
+        state
+            .widget_history
+            .lock()
+            .expect("hist lock")
+            .record_before_edit(&current);
+        state
+            .store
+            .save_widget(&outcome.widget)
+            .map_err(|e| e.to_string())?;
+        let _ = app.emit("sage:widgets-changed", ());
+        let _ = app.emit("sage:state-changed", ());
+    }
+    Ok(outcome)
+}
+
+#[tauri::command]
+pub fn update_widget_text(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    widget_id: String,
+    block_id: String,
+    new_value: String,
+    expected_revision: Option<u32>,
+) -> Result<UpdateOutcome, String> {
+    let widgets = state.store.list_widgets().map_err(|e| e.to_string())?;
+    let current = widgets
+        .into_iter()
+        .find(|w| w.id == widget_id)
+        .ok_or_else(|| "Widget not found.".to_string())?;
+    let outcome = update_text_block(&current, &block_id, new_value, expected_revision);
+    if outcome.applied {
+        state
+            .widget_history
+            .lock()
+            .expect("hist lock")
+            .record_before_edit(&current);
+        state
+            .store
+            .save_widget(&outcome.widget)
+            .map_err(|e| e.to_string())?;
+        let _ = app.emit("sage:widgets-changed", ());
         let _ = app.emit("sage:state-changed", ());
     }
     Ok(outcome)
@@ -1016,6 +1036,7 @@ pub fn delete_widget(
     if let Some(w) = app.get_webview_window(&format!("widget-{id}")) {
         let _ = w.close();
     }
+    let _ = app.emit("sage:widgets-changed", ());
     let _ = app.emit("sage:state-changed", ());
     Ok(())
 }
@@ -1036,6 +1057,7 @@ pub fn undo_widget(
     let prev = state.widget_history.lock().expect("hist lock").undo(&cur);
     if let Some(ref w) = prev {
         state.store.save_widget(w).map_err(|e| e.to_string())?;
+        let _ = app.emit("sage:widgets-changed", ());
         let _ = app.emit("sage:state-changed", ());
     }
     Ok(prev)
@@ -1057,6 +1079,7 @@ pub fn redo_widget(
     let next = state.widget_history.lock().expect("hist lock").redo(&cur);
     if let Some(ref w) = next {
         state.store.save_widget(w).map_err(|e| e.to_string())?;
+        let _ = app.emit("sage:widgets-changed", ());
         let _ = app.emit("sage:state-changed", ());
     }
     Ok(next)
@@ -1106,21 +1129,36 @@ pub fn unlock_all_panels(app: AppHandle, state: State<'_, Arc<AppState>>) -> Res
 }
 
 #[tauri::command]
-pub fn open_widget_window(app: AppHandle, widget: WidgetRecord) -> Result<(), String> {
+pub async fn open_widget_window(app: AppHandle, widget: WidgetRecord) -> Result<(), String> {
     let label = format!("widget-{}", widget.id);
     if let Some(win) = app.get_webview_window(&label) {
+        let _ = win.set_always_on_top(widget.window.always_on_top);
+        let _ = win.set_ignore_cursor_events(widget.window.click_through);
         let _ = win.show();
+        let _ = win.unminimize();
         let _ = win.set_focus();
         return Ok(());
     }
-    let url = WebviewUrl::App(format!("index.html?view=widget&id={}", widget.id).into());
+    let widget_id_json = serde_json::to_string(&widget.id).unwrap_or_else(|_| "\"\"".into());
+    let init_script = format!(
+        "window.__SAGE_VIEW__ = 'widget'; window.__SAGE_WIDGET_ID__ = {widget_id_json};"
+    );
+    // Keep WebviewUrl::App clean ("index.html") so embedded asset lookup never breaks on Windows WebView2.
+    let url = WebviewUrl::App("index.html".into());
+    let w = widget.window.bounds_dip[2].clamp(240, 1200) as f64;
+    let h = widget.window.bounds_dip[3].clamp(150, 900) as f64;
     let win = WebviewWindowBuilder::new(&app, &label, url)
         .title(&widget.title)
-        .inner_size(widget.window.bounds_dip[2].max(220) as f64, widget.window.bounds_dip[3].max(140) as f64)
+        .initialization_script(&init_script)
+        .inner_size(w, h)
+        .min_inner_size(220.0, 130.0)
         .always_on_top(widget.window.always_on_top)
         .decorations(false)
         .transparent(true)
+        .shadow(false)
         .resizable(true)
+        .skip_taskbar(true)
+        .center()
         .build()
         .map_err(|e| e.to_string())?;
     let _ = win.set_ignore_cursor_events(widget.window.click_through);
@@ -1128,24 +1166,29 @@ pub fn open_widget_window(app: AppHandle, widget: WidgetRecord) -> Result<(), St
 }
 
 #[tauri::command]
-pub fn show_window(app: AppHandle, label: String) -> Result<(), String> {
+pub async fn show_window(app: AppHandle, label: String) -> Result<(), String> {
+    if label == "compact" {
+        return crate::open_compact_window(&app);
+    }
     if let Some(win) = app.get_webview_window(&label) {
         let _ = win.show();
         let _ = win.unminimize();
         let _ = win.set_focus();
         return Ok(());
     }
-    if label == "compact" {
-        let url = WebviewUrl::App("index.html?view=compact".into());
-        WebviewWindowBuilder::new(&app, "compact", url)
-            .title("Sage Control")
-            .inner_size(520.0, 96.0)
-            .always_on_top(true)
-            .decorations(false)
-            .transparent(true)
-            .resizable(false)
-            .build()
-            .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn close_window(app: AppHandle, label: String) -> Result<(), String> {
+    if label == "main" {
+        if let Some(win) = app.get_webview_window("main") {
+            let _ = win.hide();
+        }
+        return Ok(());
+    }
+    if let Some(win) = app.get_webview_window(&label) {
+        let _ = win.close();
     }
     Ok(())
 }
@@ -1326,11 +1369,108 @@ pub fn set_audio_muted(
         audio.set_muted(muted);
         audio.clone()
     };
+    let live_handle = state.live.lock().expect("live lock").clone();
+    if let Some(handle) = live_handle {
+        if muted {
+            let _ = handle.tx.try_send(LiveOutgoing::AudioStreamEnd);
+            *state.voice_state.lock().expect("voice lock") = VoiceState::Ready;
+        } else {
+            *state.voice_state.lock().expect("voice lock") = VoiceState::Listening;
+        }
+    }
     let mut settings = state.settings.lock().expect("settings lock");
     settings.voice.muted = muted;
     let _ = state.store.save_settings(&settings);
+    drop(settings);
     let _ = app.emit("sage:state-changed", ());
     status
+}
+
+#[tauri::command]
+pub async fn live_start(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    workspace: String,
+    private_mode: bool,
+    excluded_memory_ids: Vec<String>,
+) -> Result<serde_json::Value, String> {
+    let (model, api_version, setup_mode) =
+        start_live_session(app, state.inner().clone(), workspace, private_mode, excluded_memory_ids)
+            .await?;
+    Ok(serde_json::json!({
+        "model": model,
+        "apiVersion": api_version,
+        "setupMode": setup_mode,
+    }))
+}
+
+#[tauri::command]
+pub fn live_stop(app: AppHandle, state: State<'_, Arc<AppState>>) {
+    stop_live_session(&app, &state);
+}
+
+#[tauri::command]
+pub async fn live_send_audio(
+    state: State<'_, Arc<AppState>>,
+    data: String,
+    sample_rate: u32,
+) -> Result<(), String> {
+    if state.audio.lock().expect("audio lock").muted {
+        return Ok(());
+    }
+    let maybe_tx = state.live.lock().expect("live lock").as_ref().map(|h| h.tx.clone());
+    let Some(tx) = maybe_tx else {
+        return Ok(());
+    };
+    tx.try_send(LiveOutgoing::Audio {
+        data,
+        sample_rate: if sample_rate == 0 { 16_000 } else { sample_rate },
+    })
+    .map_err(|_| "Audio queue full or Gemini Live session closed.".to_string())
+}
+
+#[tauri::command]
+pub async fn live_send_video(
+    state: State<'_, Arc<AppState>>,
+    data: String,
+    mime_type: Option<String>,
+) -> Result<(), String> {
+    let maybe_tx = state.live.lock().expect("live lock").as_ref().map(|h| h.tx.clone());
+    let Some(tx) = maybe_tx else {
+        return Err("Start Gemini Live before sharing your screen.".to_string());
+    };
+    tx.try_send(LiveOutgoing::Video {
+        data,
+        mime_type: mime_type.unwrap_or_else(|| "image/jpeg".to_string()),
+    })
+    .map_err(|_| "Video frame dropped or Gemini Live session closed.".to_string())
+}
+
+#[tauri::command]
+pub async fn live_send_text(state: State<'_, Arc<AppState>>, text: String) -> Result<(), String> {
+    let maybe_tx = state.live.lock().expect("live lock").as_ref().map(|h| h.tx.clone());
+    let Some(tx) = maybe_tx else {
+        return Err("Start Gemini Live first.".to_string());
+    };
+    tx.send(LiveOutgoing::Text { text })
+        .await
+        .map_err(|_| "Gemini Live session closed.".to_string())
+}
+
+#[tauri::command]
+pub async fn list_gemini_live_models(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<LiveModelInfo>, String> {
+    let local_only = state.settings.lock().expect("settings lock").providers.local_only;
+    let key = state.store.get_secret("GEMINI_API_KEY").unwrap_or_default();
+    sage_models::list_gemini_live_models(&key, local_only)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn list_preset_live_models() -> Vec<LiveModelInfo> {
+    sage_models::preset_live_models()
 }
 
 #[tauri::command]
@@ -1393,55 +1533,17 @@ pub async fn test_provider(
     match provider.as_str() {
         "gemini_live" => {
             let key = state.store.get_secret("GEMINI_API_KEY").unwrap_or_default();
-            sage_models::test_gemini_live(&key, &settings.providers.gemini_live_model, settings.providers.local_only)
-                .await
-                .map_err(|e| e.to_string())
+            sage_models::test_gemini_live(
+                &key,
+                &settings.providers.gemini_live_model,
+                &settings.providers.gemini_live_api_version,
+                &settings.voice.voice_name,
+                settings.providers.local_only,
+            )
+            .await
+            .map_err(|e| e.to_string())
         }
-        "gemini_text" => {
-            let key = state.store.get_secret("GEMINI_API_KEY").unwrap_or_default();
-            sage_models::query_gemini_text(&key, &settings.providers.gemini_text_model, "Reply with OK.", "ping", settings.providers.local_only)
-                .await
-                .map(|r| ConnectionTestResult {
-                    provider: "gemini_text".into(),
-                    ok: true,
-                    message: format!("Connected ({})", r.model),
-                    models: vec![r.model],
-                    supports_tools: true,
-                    supports_live_audio: false,
-                    supports_live_video: false,
-                })
-                .map_err(|e| e.to_string())
-        }
-        "openrouter" => {
-            let key = state.store.get_secret("OPENROUTER_API_KEY").unwrap_or_default();
-            let models = sage_models::list_openrouter_models(&key, settings.providers.local_only)
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok(ConnectionTestResult {
-                provider: "openrouter".into(),
-                ok: true,
-                message: format!("Loaded {} models from OpenRouter.", models.len()),
-                models,
-                supports_tools: true,
-                supports_live_audio: false,
-                supports_live_video: false,
-            })
-        }
-        "ollama" => {
-            let models = sage_models::list_ollama_models(&settings.providers.ollama_base_url, settings.providers.local_only)
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok(ConnectionTestResult {
-                provider: "ollama".into(),
-                ok: true,
-                message: format!("Ollama reachable ({} installed models).", models.len()),
-                models,
-                supports_tools: true,
-                supports_live_audio: false,
-                supports_live_video: false,
-            })
-        }
-        other => Err(format!("Unknown provider: {other}")),
+        other => Err(format!("Unsupported provider: {other} (only Gemini Live is enabled).")),
     }
 }
 

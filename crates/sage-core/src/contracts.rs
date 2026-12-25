@@ -41,16 +41,12 @@ impl Default for ControlMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderRoute {
-    LocalOnly,
     GeminiLive,
-    GeminiText,
-    OpenRouter,
-    Ollama,
 }
 
 impl Default for ProviderRoute {
     fn default() -> Self {
-        Self::LocalOnly
+        Self::GeminiLive
     }
 }
 
@@ -186,16 +182,12 @@ impl Default for VoiceSettings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct ProviderSettings {
     pub active_route: ProviderRoute,
     pub local_only: bool,
-    pub gemini_text_model: String,
     pub gemini_live_model: String,
-    pub openrouter_model: String,
-    pub ollama_base_url: String,
-    pub ollama_model: String,
-    pub image_provider: String, // "google" | "huggingface"
+    pub gemini_live_api_version: String, // "auto" | "v1beta" | "v1alpha"
     pub hermes_base_url: String,
     pub hermes_profile: String,
     pub hermes_model: Option<String>,
@@ -204,14 +196,10 @@ pub struct ProviderSettings {
 impl Default for ProviderSettings {
     fn default() -> Self {
         Self {
-            active_route: ProviderRoute::LocalOnly,
+            active_route: ProviderRoute::GeminiLive,
             local_only: false,
-            gemini_text_model: "gemini-2.5-flash".to_string(),
-            gemini_live_model: "gemini-2.5-flash-native-audio-preview-12-2025".to_string(),
-            openrouter_model: "openrouter/auto".to_string(),
-            ollama_base_url: "http://127.0.0.1:11434".to_string(),
-            ollama_model: "llama3.2".to_string(),
-            image_provider: "google".to_string(),
+            gemini_live_model: "gemini-4-live".to_string(),
+            gemini_live_api_version: "auto".to_string(),
             hermes_base_url: String::new(),
             hermes_profile: "default".to_string(),
             hermes_model: None,
@@ -467,6 +455,9 @@ pub struct RuntimeSnapshot {
     pub version: String,
     pub voice_state: VoiceState,
     pub control_mode: ControlMode,
+    pub live_active: bool,
+    pub live_model: Option<String>,
+    pub live_api_version: Option<String>,
     pub sharing_active: bool,
     pub sharing_source: Option<String>,
     pub sharing_recipient: Option<String>,

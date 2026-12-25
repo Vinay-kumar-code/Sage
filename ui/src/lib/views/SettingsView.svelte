@@ -81,6 +81,7 @@
     draftAccent = settings.appearance.accentColor;
     draftMode = settings.appearance.themeMode;
     draftReduced = settings.appearance.reducedMotion;
+    draftFollowWin = settings.appearance.followWindowsAccent;
     onPreviewAccent(settings.appearance.accentColor, settings.appearance.themeMode);
   }
 
