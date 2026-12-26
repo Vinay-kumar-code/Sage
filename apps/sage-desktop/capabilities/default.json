@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "sage-main-capability",
   "description": "Trusted capability for Sage workspace, compact bar, widget host shells, and overlay windows. Generated HTML widgets run inside sandboxed iframes with no IPC access.",
-  "windows": ["main", "compact", "widget-*", "overlay-*", "blackout-*"],
+  "windows": ["main", "compact", "timer-*", "widget-*", "overlay-*", "blackout-*"],
   "permissions": [
     "core:default",
     "core:window:allow-close",

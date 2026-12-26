@@ -27,6 +27,7 @@ impl Default for VoiceState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ControlMode {
+    Default,
     Observe,
     Guide,
     Execute,
@@ -34,7 +35,7 @@ pub enum ControlMode {
 
 impl Default for ControlMode {
     fn default() -> Self {
-        Self::Observe
+        Self::Default
     }
 }
 
@@ -95,10 +96,15 @@ pub enum ApprovalDecision {
     Edit,
 }
 
+fn default_voice_toggle() -> String {
+    "Alt+J".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct ShortcutBindings {
     pub summon: String,
+    pub voice_toggle: String,
     pub push_to_talk: String,
     pub screen_picker: String,
     pub emergency_stop: String,
@@ -109,6 +115,7 @@ impl Default for ShortcutBindings {
     fn default() -> Self {
         Self {
             summon: "Ctrl+Alt+Space".to_string(),
+            voice_toggle: default_voice_toggle(),
             push_to_talk: "Ctrl+Alt+V".to_string(),
             screen_picker: "Ctrl+Alt+G".to_string(),
             emergency_stop: "Ctrl+Alt+End".to_string(),
@@ -208,7 +215,7 @@ impl Default for ProviderSettings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct FocusSettings {
     pub strict_eye_care_enabled: bool,
     pub eye_care_interval_secs: u64,
@@ -216,6 +223,7 @@ pub struct FocusSettings {
     pub eye_care_warning_secs: u64,
     pub pomodoro_focus_mins: u32,
     pub pomodoro_break_mins: u32,
+    pub timer_pills_hidden: bool,
     pub health_alerts_enabled: bool,
     pub battery_low_pct: u8,
     pub battery_full_pct: u8,
@@ -237,6 +245,7 @@ impl Default for FocusSettings {
             eye_care_warning_secs: 15,
             pomodoro_focus_mins: 25,
             pomodoro_break_mins: 5,
+            timer_pills_hidden: false,
             health_alerts_enabled: true,
             battery_low_pct: 20,
             battery_full_pct: 95,

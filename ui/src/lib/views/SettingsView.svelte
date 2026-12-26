@@ -162,20 +162,20 @@
   <div class="grid-2">
     <section class="card stack-sm">
       <h3 style="margin:0;">Keyboard Shortcuts</h3>
+      <div class="subtle">Default voice session shortcut: <code class="mono">Alt+J</code> (opens compact glass pill and toggles Gemini Live).</div>
       {#each Object.entries(shortcutsStatus) as [k, v]}
         <div class="row" style="justify-content:space-between;">
           <span class="mono" style="font-size:12.5px;">{k}</span>
-          <span class="badge" class:badge-warn={v.includes('Conflict')}>{v}</span>
+          <span class="badge" class:badge-warn={v.includes('Conflict') || v.includes('Invalid')}>{v}</span>
         </div>
       {/each}
-      <label class="row subtle">
-        <input
-          type="checkbox"
-          checked={settings.shortcuts.legacyAltJ}
-          onchange={(e) => onSaveSettings({ ...settings, shortcuts: { ...settings.shortcuts, legacyAltJ: (e.currentTarget as HTMLInputElement).checked } })}
-        />
-        Enable legacy Alt+J shortcut (requires restart)
-      </label>
+      <div class="field">
+        <label for="voice-sc">Voice toggle shortcut (restart to apply)</label>
+        <div class="row">
+          <input id="voice-sc" class="input mono" bind:value={settings.shortcuts.voiceToggle} placeholder="Alt+J" />
+          <button class="btn btn-sm btn-pill btn-primary" onclick={() => onSaveSettings(settings)}>Save</button>
+        </div>
+      </div>
     </section>
 
     <section class="card stack-sm">

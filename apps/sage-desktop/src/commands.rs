@@ -1,5 +1,7 @@
 use crate::live::{start_live_session, stop_live_session, LiveOutgoing};
+use crate::pills::{open_compact_window, sync_timer_pills_async};
 use crate::state::AppState;
+use crate::tray::refresh_tray_menu;
 use chrono::{Duration, Utc};
 use sage_core::{
     derive_palette, parse_local_intent, AppSettings, ApprovalDecision, ApprovalRequest, AuditEntry,
@@ -103,7 +105,11 @@ pub fn get_bootstrap(state: State<'_, Arc<AppState>>) -> Result<BootstrapPayload
     let mcp_servers = state.store.list_mcp_servers().map_err(|e| e.to_string())?;
     let hermes_runs = state.store.list_hermes_runs(None).map_err(|e| e.to_string())?;
     let audio = state.audio.lock().expect("audio lock").clone();
-    let cua = state.cua.lock().expect("cua lock").status.clone();
+    let cua = {
+        let mut c = state.cua.lock().expect("cua lock");
+        c.refresh_foreground_status();
+        c.status.clone()
+    };
     let shortcuts = state.shortcut_status.lock().expect("sc lock").clone();
     let pending_approvals = state
         .pending_approvals
@@ -176,6 +182,7 @@ pub fn save_settings(
         focus.eye_care.interval_secs = new_settings.focus.eye_care_interval_secs.max(60);
         focus.eye_care.break_secs = new_settings.focus.eye_care_break_secs.max(5);
         focus.eye_care.warning_secs = new_settings.focus.eye_care_warning_secs;
+        focus.pills_hidden = new_settings.focus.timer_pills_hidden;
         focus.set_eye_care_enabled(new_settings.focus.strict_eye_care_enabled)?;
     }
     {
@@ -191,6 +198,8 @@ pub fn save_settings(
         derive_palette(&new_settings.appearance.accent_color, new_settings.appearance.theme_mode, *tv)
     };
     *state.settings.lock().expect("settings lock") = new_settings;
+    sync_timer_pills_async(app.clone(), state.inner().clone());
+    refresh_tray_menu(&app, state.inner());
     let _ = app.emit("sage:theme", &palette);
     let _ = app.emit("sage:state-changed", ());
     Ok(palette)
@@ -385,7 +394,7 @@ pub async fn send_chat_message(
 
     let assistant_text = match intent {
         LocalIntent::Help => {
-            "Local commands work offline without API keys:\n- `Start a 25-minute timer` (or `and save my plan: ...`)\n- `sqrt(144) + 25 * 4` or `/calc ...`\n- `/time` or `/status`\n- `/stopwatch`, `/pomodoro`, `stop all timers`\n- `/note <text>` to preview appending to Focus.md\n- `/search`, `/weather`, `/wiki` (blocked in Local only mode)\n- `/open <app or https://url>`\n- `/widget <description>` to open the widget builder\n- `/stop` for emergency stop".to_string()
+            "Local commands work offline without API keys:\n- `Start a 25-minute timer` (or `and save my plan: ...`)\n- `/stopwatch`, `/pomodoro 25/5`, `/202020` (start 20-20-20 eye care)\n- `/hide-timers`, `/show-timers`, `pause all timers`, `resume all timers`, `stop all timers`\n- `sqrt(144) + 25 * 4` or `/calc ...`\n- `/time` or `/status`\n- `/note <text>` to preview appending to Focus.md\n- `/search`, `/weather`, `/wiki` (blocked in Offline mode)\n- `/open <app or https://url>`\n- `/widget <description>` to open the widget builder\n- `/stop` for emergency stop · `Alt+J` starts/stops Gemini Live voice".to_string()
         }
         LocalIntent::StopAllControl => state.emergency_stop_all(),
         LocalIntent::DateTime => {
@@ -417,22 +426,72 @@ pub async fn send_chat_message(
         LocalIntent::StartStopwatch { label } => {
             let req_id = sage_core::new_id("req");
             let sw = state.focus.lock().expect("focus lock").start_stopwatch(&req_id, &label);
-            format!("Stopwatch **{}** running (`{}`).", sw.label, sw.id)
+            sync_timer_pills_async(app.clone(), state.inner().clone());
+            refresh_tray_menu(&app, state.inner());
+            format!("Stopwatch **{}** running with a floating pill (`{}`).", sw.label, sw.id)
         }
         LocalIntent::StartPomodoro { focus_mins, break_mins } => {
             let req_id = sage_core::new_id("req");
             match state.focus.lock().expect("focus lock").start_pomodoro(&req_id, focus_mins, break_mins, 4) {
-                Ok(p) => format!("Started **{}** (4 cycles, phase: Focus).", p.label),
+                Ok(p) => {
+                    sync_timer_pills_async(app.clone(), state.inner().clone());
+                    refresh_tray_menu(&app, state.inner());
+                    format!("Started **{}** (4 cycles, phase: Focus) with a floating pill.", p.label)
+                }
                 Err(e) => e,
+            }
+        }
+        LocalIntent::StartEyeCareTimer { enabled } => {
+            let res = state.focus.lock().expect("focus lock").set_eye_care_enabled(enabled);
+            match res {
+                Ok(()) => {
+                    let mut s = state.settings.lock().expect("settings lock");
+                    s.focus.strict_eye_care_enabled = enabled;
+                    let _ = state.store.save_settings(&s);
+                    drop(s);
+                    sync_timer_pills_async(app.clone(), state.inner().clone());
+                    refresh_tray_menu(&app, state.inner());
+                    if enabled {
+                        "Started **20-20-20 Eye Care** timer with a floating pill. Every 20 active minutes, all monitors cover in pure `#000000` for 20 uninterrupted seconds.".to_string()
+                    } else {
+                        "Future 20-20-20 eye breaks disabled.".to_string()
+                    }
+                }
+                Err(e) => e,
+            }
+        }
+        LocalIntent::SetTimerPillsHidden { hidden } => {
+            state.focus.lock().expect("focus lock").set_pills_hidden(hidden);
+            let mut s = state.settings.lock().expect("settings lock");
+            s.focus.timer_pills_hidden = hidden;
+            let _ = state.store.save_settings(&s);
+            drop(s);
+            sync_timer_pills_async(app.clone(), state.inner().clone());
+            refresh_tray_menu(&app, state.inner());
+            if hidden {
+                "Hid all floating timer pills. Running timers keep ticking in the background and tray menu.".to_string()
+            } else {
+                "Showing floating pills for active timers.".to_string()
+            }
+        }
+        LocalIntent::ManageTimersBulk { action } => {
+            let n = if action == "pause_all" {
+                state.focus.lock().expect("focus lock").pause_all_timers()
+            } else {
+                state.focus.lock().expect("focus lock").resume_all_timers()
+            };
+            refresh_tray_menu(&app, state.inner());
+            if action == "pause_all" {
+                format!("Paused {n} running timer(s).")
+            } else {
+                format!("Resumed {n} paused timer(s).")
             }
         }
         LocalIntent::StopAllTimers => {
             let n = state.focus.lock().expect("focus lock").stop_all_timers();
+            sync_timer_pills_async(app.clone(), state.inner().clone());
+            refresh_tray_menu(&app, state.inner());
             format!("Stopped {n} timer(s). Strict 20-20-20 eye breaks are excluded from Stop all timers.")
-        }
-        LocalIntent::OpenStrictEyeCareSettings => {
-            navigate_to = Some("timers".to_string());
-            "Strict 20-20-20 interrupts all monitors with pure `#000000` for 20 continuous seconds and cannot be skipped during a break. I opened **Timers** so you can review and enable it explicitly.".to_string()
         }
         LocalIntent::StartTimer { label, duration_secs, note_text } => {
             let run_id = sage_core::new_id("run");
@@ -442,6 +501,8 @@ pub async fn send_chat_message(
                 .lock()
                 .expect("focus lock")
                 .start_countdown(&req_id, &label, duration_secs, TimerKind::Countdown)?;
+            sync_timer_pills_async(app.clone(), state.inner().clone());
+            refresh_tray_menu(&app, state.inner());
             let mut steps = vec![TaskStep {
                 id: sage_core::new_id("stp"),
                 run_id: run_id.clone(),
@@ -793,6 +854,7 @@ pub fn list_audit(state: State<'_, Arc<AppState>>) -> Result<Vec<AuditEntry>, St
 #[tauri::command]
 pub fn emergency_stop(app: AppHandle, state: State<'_, Arc<AppState>>) -> String {
     let msg = state.emergency_stop_all();
+    refresh_tray_menu(&app, state.inner());
     let _ = app.emit("sage:state-changed", ());
     msg
 }
@@ -823,6 +885,8 @@ pub fn start_timer(
         .lock()
         .expect("focus lock")
         .start_countdown(&rid, &label, duration_secs, kind)?;
+    sync_timer_pills_async(app.clone(), state.inner().clone());
+    refresh_tray_menu(&app, state.inner());
     let _ = app.emit("sage:state-changed", ());
     Ok(entry)
 }
@@ -839,6 +903,8 @@ pub fn start_stopwatch(
         .lock()
         .expect("focus lock")
         .start_stopwatch(&rid, &label);
+    sync_timer_pills_async(app.clone(), state.inner().clone());
+    refresh_tray_menu(&app, state.inner());
     let _ = app.emit("sage:state-changed", ());
     sw
 }
@@ -857,6 +923,8 @@ pub fn start_pomodoro(
         .lock()
         .expect("focus lock")
         .start_pomodoro(&rid, focus_mins, break_mins, cycles)?;
+    sync_timer_pills_async(app.clone(), state.inner().clone());
+    refresh_tray_menu(&app, state.inner());
     let _ = app.emit("sage:state-changed", ());
     Ok(p)
 }
@@ -869,13 +937,91 @@ pub fn manage_timer(
     action: String,
 ) -> Result<TimerEntry, String> {
     let res = state.focus.lock().expect("focus lock").manage_timer(&id, &action)?;
+    sync_timer_pills_async(app.clone(), state.inner().clone());
+    refresh_tray_menu(&app, state.inner());
     let _ = app.emit("sage:state-changed", ());
     Ok(res)
 }
 
 #[tauri::command]
+pub fn dismiss_timer(app: AppHandle, state: State<'_, Arc<AppState>>, id: String) {
+    state.focus.lock().expect("focus lock").remove_timer(&id);
+    sync_timer_pills_async(app.clone(), state.inner().clone());
+    refresh_tray_menu(&app, state.inner());
+    let _ = app.emit("sage:state-changed", ());
+}
+
+#[tauri::command]
+pub fn pause_all_timers(app: AppHandle, state: State<'_, Arc<AppState>>) -> usize {
+    let n = state.focus.lock().expect("focus lock").pause_all_timers();
+    refresh_tray_menu(&app, state.inner());
+    let _ = app.emit("sage:state-changed", ());
+    n
+}
+
+#[tauri::command]
+pub fn resume_all_timers(app: AppHandle, state: State<'_, Arc<AppState>>) -> usize {
+    let n = state.focus.lock().expect("focus lock").resume_all_timers();
+    refresh_tray_menu(&app, state.inner());
+    let _ = app.emit("sage:state-changed", ());
+    n
+}
+
+#[tauri::command]
+pub fn set_timer_pills_hidden(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    hidden: bool,
+) -> FocusSnapshot {
+    let snap = {
+        let mut focus = state.focus.lock().expect("focus lock");
+        focus.set_pills_hidden(hidden);
+        focus.snapshot()
+    };
+    let mut settings = state.settings.lock().expect("settings lock");
+    settings.focus.timer_pills_hidden = hidden;
+    let _ = state.store.save_settings(&settings);
+    drop(settings);
+    sync_timer_pills_async(app.clone(), state.inner().clone());
+    refresh_tray_menu(&app, state.inner());
+    let _ = app.emit("sage:state-changed", ());
+    snap
+}
+
+#[tauri::command]
+pub fn set_eye_care_pill_hidden(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    hidden: bool,
+) -> FocusSnapshot {
+    let snap = {
+        let mut focus = state.focus.lock().expect("focus lock");
+        focus.set_eye_care_pill_hidden(hidden);
+        focus.snapshot()
+    };
+    sync_timer_pills_async(app.clone(), state.inner().clone());
+    refresh_tray_menu(&app, state.inner());
+    let _ = app.emit("sage:state-changed", ());
+    snap
+}
+
+#[tauri::command]
+pub fn reset_eye_care(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<FocusSnapshot, String> {
+    let snap = {
+        let mut focus = state.focus.lock().expect("focus lock");
+        focus.reset_eye_care()?;
+        focus.snapshot()
+    };
+    refresh_tray_menu(&app, state.inner());
+    let _ = app.emit("sage:state-changed", ());
+    Ok(snap)
+}
+
+#[tauri::command]
 pub fn stop_all_timers(app: AppHandle, state: State<'_, Arc<AppState>>) -> usize {
     let n = state.focus.lock().expect("focus lock").stop_all_timers();
+    sync_timer_pills_async(app.clone(), state.inner().clone());
+    refresh_tray_menu(&app, state.inner());
     let _ = app.emit("sage:state-changed", ());
     n
 }
@@ -894,6 +1040,9 @@ pub fn set_strict_eye_care(
     let mut settings = state.settings.lock().expect("settings lock");
     settings.focus.strict_eye_care_enabled = enabled;
     let _ = state.store.save_settings(&settings);
+    drop(settings);
+    sync_timer_pills_async(app.clone(), state.inner().clone());
+    refresh_tray_menu(&app, state.inner());
     let _ = app.emit("sage:state-changed", ());
     Ok(snap)
 }
@@ -1172,7 +1321,7 @@ pub async fn open_widget_window(app: AppHandle, widget: WidgetRecord) -> Result<
 #[tauri::command]
 pub async fn show_window(app: AppHandle, label: String) -> Result<(), String> {
     if label == "compact" {
-        return crate::open_compact_window(&app);
+        return open_compact_window(&app, true);
     }
     if let Some(win) = app.get_webview_window(&label) {
         let _ = win.show();
@@ -1329,6 +1478,130 @@ pub fn cua_self_test(state: State<'_, Arc<AppState>>) -> sage_cua::CuaDriverStat
 }
 
 #[tauri::command]
+pub fn cua_list_windows() -> Vec<sage_windows::WindowInfo> {
+    sage_windows::list_open_windows()
+}
+
+#[tauri::command]
+pub fn cua_screen_info() -> sage_windows::ScreenMetrics {
+    sage_windows::get_screen_metrics()
+}
+
+#[tauri::command]
+pub fn cua_focus_window(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    query: String,
+    hwnd: Option<isize>,
+) -> sage_cua::CuaExecutionResult {
+    let res = state
+        .cua
+        .lock()
+        .expect("cua lock")
+        .execute_action(&sage_cua::CuaAction::FocusWindow { query, hwnd }, 0, false);
+    let _ = app.emit("sage:state-changed", ());
+    res
+}
+
+#[tauri::command]
+pub fn cua_execute(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    action: sage_cua::CuaAction,
+) -> sage_cua::CuaExecutionResult {
+    let res = state
+        .cua
+        .lock()
+        .expect("cua lock")
+        .execute_action(&action, 0, false);
+    if let sage_cua::CuaAction::Highlight { ref label, .. } = action {
+        if res.ok {
+            let m = sage_windows::get_screen_metrics();
+            let ann = Annotation {
+                id: sage_core::new_id("ann"),
+                kind: sage_overlay::AnnotationKind::Rect,
+                monitor_id: "primary".to_string(),
+                x: (m.primary_width as f32) * 0.3,
+                y: (m.primary_height as f32) * 0.3,
+                width: (m.primary_width as f32) * 0.25,
+                height: 70.0,
+                stroke_width: 3.0,
+                corner_radius: 10.0,
+                color: state
+                    .settings
+                    .lock()
+                    .expect("settings lock")
+                    .appearance
+                    .accent_color
+                    .clone(),
+                fill_color: None,
+                opacity: 0.95,
+                text: Some(label.clone()),
+                emoji: None,
+                font_size: 14.0,
+                pulse: true,
+                anchor_id: None,
+                accessible_label: label.clone(),
+                created_at: Utc::now(),
+                lifetime_secs: Some(6),
+            };
+            let list = {
+                let mut ov = state.overlay.lock().expect("ov lock");
+                ov.apply(AnnotationOp::Create { annotation: ann });
+                ov.list()
+            };
+            let _ = app.emit("sage:annotations", &list);
+        }
+    }
+    let _ = state.store.append_audit(&AuditEntry {
+        id: sage_core::new_id("aud"),
+        timestamp: Utc::now(),
+        source: "cua".into(),
+        action: format!("{action:?}").chars().take(40).collect(),
+        decision: "default_mode".into(),
+        duration_ms: 0,
+        status: if res.ok { "ok".into() } else { res.outcome.clone() },
+        summary: res.summary.clone(),
+    });
+    let _ = app.emit("sage:state-changed", ());
+    res
+}
+
+#[tauri::command]
+pub fn cua_grant_app(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    process_name: String,
+    window_title: String,
+) -> sage_cua::CuaGrant {
+    let s = state.settings.lock().expect("settings lock").clone();
+    let g = state.cua.lock().expect("cua lock").grant_execute(
+        process_name,
+        window_title,
+        s.cua_max_actions,
+        s.cua_max_duration_secs,
+    );
+    let _ = app.emit("sage:state-changed", ());
+    g
+}
+
+#[tauri::command]
+pub fn cua_clear_grant(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> RuntimeSnapshot {
+    state.cua.lock().expect("cua lock").clear_grant();
+    let snap = state.runtime_snapshot();
+    let _ = app.emit("sage:state-changed", ());
+    snap
+}
+
+#[tauri::command]
+pub fn trigger_voice_toggle(app: AppHandle, state: State<'_, Arc<AppState>>) {
+    crate::tray::trigger_voice_toggle(&app, state.inner());
+}
+
+#[tauri::command]
 pub fn start_sharing_metadata(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
@@ -1345,6 +1618,7 @@ pub fn start_sharing_metadata(
     share.recipient_model = Some(recipient_model);
     share.started_at = Some(Utc::now());
     drop(share);
+    refresh_tray_menu(&app, state.inner());
     let snap = state.runtime_snapshot();
     let _ = app.emit("sage:state-changed", ());
     Ok(snap)
@@ -1357,6 +1631,7 @@ pub fn stop_sharing(app: AppHandle, state: State<'_, Arc<AppState>>) -> RuntimeS
         let mut q = state.frame_queue.lock().expect("q lock");
         share.stop("user_stopped", &mut q);
     }
+    refresh_tray_menu(&app, state.inner());
     let snap = state.runtime_snapshot();
     let _ = app.emit("sage:state-changed", ());
     snap
@@ -1386,6 +1661,7 @@ pub fn set_audio_muted(
     settings.voice.muted = muted;
     let _ = state.store.save_settings(&settings);
     drop(settings);
+    refresh_tray_menu(&app, state.inner());
     let _ = app.emit("sage:state-changed", ());
     status
 }

@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { FocusSnapshot } from '../types';
   import { formatDuration } from '../api';
+  import Icon from '../components/Icon.svelte';
 
   interface Props {
     focus: FocusSnapshot;
@@ -8,8 +9,14 @@
     onStartStopwatch: () => void;
     onStartPomodoro: (focusMins: number, breakMins: number) => void;
     onManageTimer: (id: string, action: string) => void;
+    onDismissTimer: (id: string) => void;
+    onPauseAll: () => void;
+    onResumeAll: () => void;
+    onToggleAllPills: (hidden: boolean) => void;
     onStopAll: () => void;
     onSetStrictEyeCare: (enabled: boolean) => void;
+    onResetEyeCare: () => void;
+    onToggleEyeCarePill: (hidden: boolean) => void;
   }
 
   let {
@@ -18,140 +25,187 @@
     onStartStopwatch,
     onStartPomodoro,
     onManageTimer,
+    onDismissTimer,
+    onPauseAll,
+    onResumeAll,
+    onToggleAllPills,
     onStopAll,
-    onSetStrictEyeCare
+    onSetStrictEyeCare,
+    onResetEyeCare,
+    onToggleEyeCarePill
   }: Props = $props();
 
   let customLabel = $state('Focus timer');
   let customMins = $state(15);
   let pomFocus = $state(25);
   let pomBreak = $state(5);
-  let confirmEyeModal = $state(false);
   let isReminder = $state(false);
+
+  let eyeRemaining = $derived(
+    Math.max(0, focus.eyeCare.intervalSecs - focus.eyeCare.activeElapsedSecs)
+  );
+  let eyePct = $derived(
+    focus.eyeCare.intervalSecs > 0
+      ? Math.min(100, (focus.eyeCare.activeElapsedSecs / focus.eyeCare.intervalSecs) * 100)
+      : 0
+  );
+  let activeTimers = $derived(
+    focus.timers.filter((t) => t.state !== 'stopped')
+  );
 </script>
 
 <div class="stack">
-  <div class="row" style="justify-content:space-between; flex-wrap:wrap;">
+  <div class="row-wrap" style="justify-content:space-between;">
     <div>
-      <h2 style="margin:0;">Focus, Timers & Eye Breaks</h2>
-      <p class="subtle" style="margin:2px 0 0;">Runs inside the Rust scheduler so closing chat keeps every timer alive.</p>
+      <h2 style="margin:0;">Focus, Timers & Floating Pills</h2>
+      <p class="subtle" style="margin:2px 0 0;">Every timer runs in Rust, spawns a compact floating pill, and is controllable from the system tray.</p>
     </div>
-    <button class="btn btn-danger btn-sm" onclick={onStopAll}>Stop all timers</button>
+    <div class="row-wrap">
+      <button
+        class="btn btn-sm btn-pill"
+        class:btn-primary={!focus.pillsHidden}
+        onclick={() => onToggleAllPills(!focus.pillsHidden)}
+      >
+        <Icon name={focus.pillsHidden ? 'eye' : 'eye-off'} size={13} />
+        {focus.pillsHidden ? 'Show pills' : 'Hide pills'}
+      </button>
+      <button class="btn btn-sm btn-pill" onclick={onPauseAll}>Pause all</button>
+      <button class="btn btn-sm btn-pill" onclick={onResumeAll}>Resume all</button>
+      <button class="btn btn-danger btn-sm btn-pill" onclick={onStopAll}>Stop all</button>
+    </div>
   </div>
 
-  <div class="grid-2">
-    <section class="card">
-      <h3 style="margin:0 0 10px;">Quick start</h3>
-      <div class="row-wrap" style="margin-bottom:12px;">
-        <button class="btn btn-sm" onclick={() => onStartTimer('5-minute break', 300, false)}>5 min</button>
-        <button class="btn btn-sm" onclick={() => onStartTimer('10-minute focus', 600, false)}>10 min</button>
-        <button class="btn btn-sm btn-primary" onclick={() => onStartTimer('Focus session', 1500, false)}>25 min</button>
-        <button class="btn btn-sm" onclick={onStartStopwatch}>Stopwatch</button>
+  <div class="grid-4">
+    <section class="card launch-card">
+      <div class="row" style="justify-content:space-between;">
+        <span class="badge badge-accent"><Icon name="timer" size={12} /> Timer</span>
       </div>
-      <div class="row" style="gap:8px; margin-bottom:10px;">
+      <div class="row-wrap">
+        <button class="btn btn-sm btn-pill" onclick={() => onStartTimer('5-min break', 300, false)}>5m</button>
+        <button class="btn btn-sm btn-pill" onclick={() => onStartTimer('10-min focus', 600, false)}>10m</button>
+        <button class="btn btn-sm btn-pill btn-primary" onclick={() => onStartTimer('Focus session', 1500, false)}>25m</button>
+      </div>
+      <div class="row" style="gap:6px;">
         <input class="input" bind:value={customLabel} placeholder="Label" aria-label="Timer label" />
-        <input class="input" type="number" min="1" max="480" bind:value={customMins} style="width:90px;" aria-label="Minutes" />
-        <label class="row subtle" style="white-space:nowrap;">
+        <input class="input" type="number" min="1" max="480" bind:value={customMins} style="width:68px;" aria-label="Minutes" />
+      </div>
+      <div class="row" style="justify-content:space-between;">
+        <label class="row subtle" style="gap:5px; font-size:11.5px;">
           <input type="checkbox" bind:checked={isReminder} /> Reminder
         </label>
-        <button class="btn btn-primary btn-sm" onclick={() => onStartTimer(customLabel, Math.max(1, customMins) * 60, isReminder)}>Start</button>
-      </div>
-      <div class="row" style="gap:8px;">
-        <span class="subtle">Pomodoro:</span>
-        <input class="input" type="number" min="1" max="120" bind:value={pomFocus} style="width:70px;" aria-label="Focus minutes" />
-        <span class="subtle">/</span>
-        <input class="input" type="number" min="1" max="60" bind:value={pomBreak} style="width:70px;" aria-label="Break minutes" />
-        <button class="btn btn-sm" onclick={() => onStartPomodoro(pomFocus, pomBreak)}>Start 4 cycles</button>
+        <button class="btn btn-primary btn-sm btn-pill" onclick={() => onStartTimer(customLabel, Math.max(1, customMins) * 60, isReminder)}>
+          Start
+        </button>
       </div>
     </section>
 
-    <section class="card" style="border-color: {focus.eyeCare.enabled ? 'var(--sage-accent-border)' : 'var(--border)'};">
-      <div class="row" style="justify-content:space-between; margin-bottom:8px;">
-        <h3 style="margin:0;">Strict 20-20-20 Eye Care</h3>
-        <span class="badge" class:badge-accent={focus.eyeCare.enabled}>
-          {focus.eyeCare.phase}
-        </span>
+    <section class="card launch-card">
+      <span class="badge badge-accent"><Icon name="flag" size={12} /> Stopwatch</span>
+      <p class="subtle" style="margin:0;">Count up continuously with lap splits and floating pill controls.</p>
+      <button class="btn btn-primary btn-sm btn-pill" onclick={onStartStopwatch} style="margin-top:auto;">
+        <Icon name="play" size={12} /> Start stopwatch
+      </button>
+    </section>
+
+    <section class="card launch-card">
+      <span class="badge badge-accent"><Icon name="flame" size={12} /> Pomodoro</span>
+      <div class="row" style="gap:6px;">
+        <input class="input" type="number" min="1" max="120" bind:value={pomFocus} aria-label="Focus minutes" />
+        <span class="subtle">/</span>
+        <input class="input" type="number" min="1" max="60" bind:value={pomBreak} aria-label="Break minutes" />
       </div>
-      <p class="muted" style="margin:0 0 10px; font-size:13px;">
-        Every 20 minutes of active desktop use, covers all monitors with pure <code class="mono">#000000</code> for 20 continuous seconds. Cannot be skipped with Escape, clicks, voice, or Stop all timers.
-      </p>
-      <div class="row" style="justify-content:space-between; flex-wrap:wrap;">
-        <div class="subtle">
-          Elapsed: {formatDuration(focus.eyeCare.activeElapsedSecs)} / {formatDuration(focus.eyeCare.intervalSecs)}
-          · Completed: {focus.eyeCare.completedBreaks}
-        </div>
+      <button class="btn btn-primary btn-sm btn-pill" onclick={() => onStartPomodoro(pomFocus, pomBreak)} style="margin-top:auto;">
+        Start {pomFocus}/{pomBreak} (4 cycles)
+      </button>
+    </section>
+
+    <section class="card launch-card" style={focus.eyeCare.enabled ? 'border-color: var(--sage-accent-border);' : ''}>
+      <div class="row" style="justify-content:space-between;">
+        <span class="badge" class:badge-accent={focus.eyeCare.enabled} class:badge-warn={focus.eyeCare.phase === 'preparing'}>
+          20-20-20
+        </span>
+        <span class="mono tabular subtle">{formatDuration(eyeRemaining)}</span>
+      </div>
+      <div class="progress-track">
+        <div class="progress-fill" class:warn={focus.eyeCare.phase === 'preparing'} style={`width:${eyePct}%;`}></div>
+      </div>
+      <div class="subtle" style="font-size:11.3px;">
+        Strict #000000 break (20s every 20m). Completed: {focus.eyeCare.completedBreaks}.
+      </div>
+      <div class="row-wrap" style="margin-top:auto;">
         {#if focus.eyeCare.enabled}
-          <button
-            class="btn btn-sm btn-danger"
-            disabled={focus.eyeCare.phase === 'blackout'}
-            onclick={() => onSetStrictEyeCare(false)}
-          >
-            Disable future breaks
+          <button class="btn btn-sm btn-pill" onclick={onResetEyeCare} disabled={focus.eyeCare.phase === 'blackout'} title="Restart">
+            <Icon name="reset" size={12} />
+          </button>
+          <button class="btn btn-sm btn-pill" onclick={() => onToggleEyeCarePill(!focus.eyeCare.pillHidden)} title={focus.eyeCare.pillHidden ? 'Show pill' : 'Hide pill'}>
+            <Icon name={focus.eyeCare.pillHidden ? 'eye' : 'eye-off'} size={12} />
+          </button>
+          <button class="btn btn-sm btn-pill btn-danger" onclick={() => onSetStrictEyeCare(false)} disabled={focus.eyeCare.phase === 'blackout'}>
+            Off
           </button>
         {:else}
-          <button class="btn btn-sm btn-primary" onclick={() => (confirmEyeModal = true)}>Enable strict mode…</button>
+          <button class="btn btn-sm btn-pill btn-primary" onclick={() => onSetStrictEyeCare(true)} style="width:100%;">
+            Start 20-20-20
+          </button>
         {/if}
       </div>
     </section>
   </div>
 
-  {#if confirmEyeModal}
-    <div class="card" style="border-color:var(--warn);">
-      <h3 style="margin:0 0 6px;">Confirm Strict 20-20-20 blackout</h3>
-      <p class="muted" style="margin:0 0 12px;">
-        When active, Sage will pause computer control, stop screen sharing, hide the cursor, and fill every normal display with solid black for 20 uninterrupted seconds every 20 minutes. Quiet hours do not suppress this feature.
-      </p>
-      <div class="row" style="justify-content:flex-end;">
-        <button class="btn btn-sm" onclick={() => (confirmEyeModal = false)}>Cancel</button>
-        <button
-          class="btn btn-sm btn-primary"
-          onclick={() => {
-            confirmEyeModal = false;
-            onSetStrictEyeCare(true);
-          }}
-        >
-          I understand, enable
-        </button>
-      </div>
-    </div>
-  {/if}
-
   <section class="card">
-    <h3 style="margin:0 0 10px;">Active & recent timers</h3>
-    {#if focus.timers.length === 0}
-      <p class="muted" style="margin:0;">No timers running.</p>
+    <div class="row" style="justify-content:space-between; margin-bottom:10px;">
+      <h3 style="margin:0;">Active timers ({activeTimers.length})</h3>
+      <span class="subtle">{focus.pillsHidden ? 'All pills hidden' : 'Floating pills synced'}</span>
+    </div>
+    {#if activeTimers.length === 0}
+      <p class="muted" style="margin:0;">No active timers. Start one above, via chat (`/timer`, `/stopwatch`, `/pomodoro`, `/202020`), voice, or the tray icon.</p>
     {:else}
       <div class="stack-sm">
-        {#each focus.timers as t}
+        {#each activeTimers as t (t.id)}
+          {@const pct = t.kind === 'stopwatch' ? (t.elapsedSecs % 60) * (100 / 60) : t.totalSecs > 0 ? Math.min(100, ((t.totalSecs - t.remainingSecs) / t.totalSecs) * 100) : 0}
           <div class="timer-row">
-            <div>
+            <div class="progress-under" style={`width:${pct}%;`}></div>
+            <div class="row-wrap" style="z-index:1;">
               <strong>{t.label}</strong>
+              <span class="badge">{t.kind}</span>
               {#if t.phaseLabel}
-                <span class="badge" style="margin-left:6px;">{t.phaseLabel}{t.maxCycles > 0 ? ` ${t.cycle}/${t.maxCycles}` : ''}</span>
+                <span class="badge badge-accent">{t.phaseLabel}{t.maxCycles > 0 ? ` ${t.cycle}/${t.maxCycles}` : ''}</span>
               {/if}
-              <span class="badge" style="margin-left:6px;">{t.state}</span>
+              {#if t.hidden}
+                <span class="badge">Pill hidden</span>
+              {/if}
             </div>
-            <div class="mono" style="font-size:20px; font-weight:700; color:var(--sage-accent);">
-              {formatDuration(t.kind === 'stopwatch' ? t.elapsedSecs : t.remainingSecs)}
+            <div class="mono tabular readout" style="z-index:1;">
+              {t.state === 'completed' ? 'Done!' : formatDuration(t.kind === 'stopwatch' ? t.elapsedSecs : t.remainingSecs)}
             </div>
-            <div class="row-wrap">
+            <div class="row-wrap" style="z-index:1;">
               {#if t.state === 'running'}
-                <button class="btn btn-sm" onclick={() => onManageTimer(t.id, 'pause')}>Pause</button>
+                <button class="btn btn-sm btn-pill" onclick={() => onManageTimer(t.id, 'pause')}><Icon name="pause" size={12} /> Pause</button>
               {:else if t.state === 'paused'}
-                <button class="btn btn-sm btn-primary" onclick={() => onManageTimer(t.id, 'resume')}>Resume</button>
+                <button class="btn btn-sm btn-pill btn-primary" onclick={() => onManageTimer(t.id, 'resume')}><Icon name="play" size={12} /> Resume</button>
               {/if}
               {#if t.kind === 'stopwatch'}
-                <button class="btn btn-sm" onclick={() => onManageTimer(t.id, 'lap')}>Lap</button>
+                <button class="btn btn-sm btn-pill" onclick={() => onManageTimer(t.id, 'lap')}><Icon name="flag" size={12} /> Lap</button>
+              {:else if t.kind === 'pomodoro'}
+                <button class="btn btn-sm btn-pill" onclick={() => onManageTimer(t.id, 'skip_phase')}><Icon name="skip" size={12} /> Skip</button>
+              {:else}
+                <button class="btn btn-sm btn-pill" onclick={() => onManageTimer(t.id, 'add_minute')}>+1m</button>
               {/if}
-              {#if t.kind === 'pomodoro'}
-                <button class="btn btn-sm" onclick={() => onManageTimer(t.id, 'skip_phase')}>Skip phase</button>
+              <button class="btn btn-sm btn-pill" onclick={() => onManageTimer(t.id, t.hidden ? 'show' : 'hide')} title={t.hidden ? 'Show floating pill' : 'Hide floating pill'}>
+                <Icon name={t.hidden ? 'eye' : 'eye-off'} size={12} />
+              </button>
+              <button class="btn btn-sm btn-pill" onclick={() => onManageTimer(t.id, 'reset')} title="Reset">
+                <Icon name="reset" size={12} />
+              </button>
+              {#if t.state === 'completed'}
+                <button class="btn btn-sm btn-pill btn-danger" onclick={() => onDismissTimer(t.id)}>Dismiss</button>
+              {:else}
+                <button class="btn btn-sm btn-pill btn-danger" onclick={() => onManageTimer(t.id, 'stop')}>Stop</button>
               {/if}
-              <button class="btn btn-sm" onclick={() => onManageTimer(t.id, 'reset')}>Reset</button>
-              <button class="btn btn-sm btn-danger" onclick={() => onManageTimer(t.id, 'stop')}>Stop</button>
             </div>
           </div>
           {#if t.lapsSecs.length > 0}
-            <div class="subtle mono" style="padding-left:8px;">
+            <div class="subtle mono tabular" style="padding-left:10px;">
               Laps: {t.lapsSecs.map(formatDuration).join(' · ')}
             </div>
           {/if}
@@ -163,6 +217,37 @@
 
 <style>
   .stack { display: flex; flex-direction: column; gap: 14px; }
-  .stack-sm { display: flex; flex-direction: column; gap: 10px; }
-  .timer-row { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; padding: 10px; background: var(--bg-panel); border: 1px solid var(--border); border-radius: var(--radius-sm); }
+  .stack-sm { display: flex; flex-direction: column; gap: 9px; }
+  .launch-card { display: flex; flex-direction: column; gap: 10px; padding: 14px; }
+  .progress-track { height: 5px; border-radius: 999px; background: var(--bg-panel); overflow: hidden; }
+  .progress-fill { height: 100%; background: var(--sage-accent); transition: width 0.5s linear; }
+  .progress-fill.warn { background: var(--warn); }
+  .timer-row {
+    position: relative;
+    overflow: hidden;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    padding: 12px 14px;
+    background: var(--bg-panel);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+  }
+  .progress-under {
+    position: absolute;
+    left: 0;
+    bottom: 0;
+    height: 3px;
+    background: linear-gradient(90deg, var(--sage-accent), var(--sage-accent-hover));
+    opacity: 0.78;
+    pointer-events: none;
+    transition: width 0.5s linear;
+  }
+  .readout {
+    font-size: 22px;
+    font-weight: 700;
+    color: var(--sage-accent);
+  }
 </style>

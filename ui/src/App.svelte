@@ -14,6 +14,7 @@
     BootstrapPayload,
     ChatMessage,
     ControlMode,
+    CuaExecutionResult,
     FocusSnapshot,
     HermesRunRecord,
     KeyStatus,
@@ -28,6 +29,7 @@
     ThemeMode,
     ThemePalette,
     WidgetRecord,
+    WindowInfo,
     WindowsSettingEntry
   } from './lib/types';
   import Icon from './lib/components/Icon.svelte';
@@ -39,41 +41,42 @@
   import ConnectionsView from './lib/views/ConnectionsView.svelte';
   import SettingsView from './lib/views/SettingsView.svelte';
   import CompactBar from './lib/views/CompactBar.svelte';
+  import TimerPill from './lib/views/TimerPill.svelte';
   import FloatingWidget from './lib/views/FloatingWidget.svelte';
 
   type Tab = 'chat' | 'tasks' | 'timers' | 'widgets' | 'memory' | 'connections' | 'settings';
-  type ViewMode = 'main' | 'compact' | 'widget' | 'blackout';
+  type ViewMode = 'main' | 'compact' | 'widget' | 'timer_pill' | 'blackout';
 
-  function detectInitialView(): { mode: ViewMode; widgetId: string | null } {
+  function detectInitialView(): { mode: ViewMode; targetId: string | null } {
     if (typeof window === 'undefined') {
-      return { mode: 'main', widgetId: null };
+      return { mode: 'main', targetId: null };
     }
     if (window.__SAGE_VIEW__) {
-      return { mode: window.__SAGE_VIEW__, widgetId: window.__SAGE_WIDGET_ID__ ?? null };
+      const id = window.__SAGE_VIEW__ === 'timer_pill' ? window.__SAGE_TIMER_ID__ ?? null : window.__SAGE_WIDGET_ID__ ?? null;
+      return { mode: window.__SAGE_VIEW__, targetId: id };
     }
     const searchParams = new URLSearchParams(window.location.search);
     const viewQ = searchParams.get('view');
-    if (viewQ === 'compact' || viewQ === 'widget' || viewQ === 'blackout') {
-      return { mode: viewQ, widgetId: searchParams.get('id') };
+    if (viewQ === 'compact' || viewQ === 'widget' || viewQ === 'timer_pill' || viewQ === 'blackout') {
+      return { mode: viewQ, targetId: searchParams.get('id') };
     }
-    const hash = window.location.hash;
-    const hashIdx = hash.indexOf('?');
-    if (hashIdx >= 0) {
-      const hashParams = new URLSearchParams(hash.slice(hashIdx + 1));
-      const hv = hashParams.get('view');
-      if (hv === 'compact' || hv === 'widget' || hv === 'blackout') {
-        return { mode: hv, widgetId: hashParams.get('id') };
-      }
-    }
-    return { mode: 'main', widgetId: null };
+    return { mode: 'main', targetId: null };
   }
 
   const initial = detectInitialView();
   let viewMode: ViewMode = $state(initial.mode);
-  let widgetIdParam: string | null = $state(initial.widgetId);
-  let currentWindowLabel = $state(initial.mode === 'compact' ? 'compact' : initial.mode === 'widget' && initial.widgetId ? `widget-${initial.widgetId}` : 'main');
+  let targetIdParam: string | null = $state(initial.targetId);
+  let currentWindowLabel = $state(
+    initial.mode === 'compact'
+      ? 'compact'
+      : initial.mode === 'widget' && initial.targetId
+        ? `widget-${initial.targetId}`
+        : initial.mode === 'timer_pill' && initial.targetId
+          ? `timer-${initial.targetId}`
+          : 'main'
+  );
 
-  if (initial.mode === 'compact' || initial.mode === 'widget') {
+  if (initial.mode === 'compact' || initial.mode === 'widget' || initial.mode === 'timer_pill') {
     document.documentElement.classList.add('transparent-window');
   }
 
@@ -100,10 +103,10 @@
 
   let settings: AppSettings = $state({
     appearance: { accentColor: '#58B994', themeMode: 'dark', followWindowsAccent: false, reducedMotion: false, recentColors: ['#58B994', '#3B82F6', '#E07A5F', '#A78BFA'] },
-    shortcuts: { summon: 'Ctrl+Alt+Space', pushToTalk: 'Ctrl+Alt+V', screenPicker: 'Ctrl+Alt+G', emergencyStop: 'Ctrl+Alt+End', legacyAltJ: false },
+    shortcuts: { summon: 'Ctrl+Alt+Space', voiceToggle: 'Alt+J', pushToTalk: 'Ctrl+Alt+V', screenPicker: 'Ctrl+Alt+G', emergencyStop: 'Ctrl+Alt+End', legacyAltJ: false },
     voice: { enabled: true, wakeWordEnabled: false, wakeSensitivity: 0.55, noiseCalibration: 0.4, echoSuppression: true, language: 'en-US', voiceName: 'Puck', speechSpeed: 1, chimeEnabled: true, inputDevice: null, muted: false, recognitionMode: 'local' },
     providers: { activeRoute: 'gemini_live', localOnly: false, geminiLiveModel: 'gemini-4-live', geminiLiveApiVersion: 'auto', hermesBaseUrl: '', hermesProfile: 'default', hermesModel: null },
-    focus: { strictEyeCareEnabled: false, eyeCareIntervalSecs: 1200, eyeCareBreakSecs: 20, eyeCareWarningSecs: 15, pomodoroFocusMins: 25, pomodoroBreakMins: 5, healthAlertsEnabled: true, batteryLowPct: 20, batteryFullPct: 95, highRamPct: 90, highCpuPct: 92, quietHoursEnabled: false, quietHoursStart: '22:00', quietHoursEnd: '07:00', timerChimeEnabled: true, spokenAlertsEnabled: false },
+    focus: { strictEyeCareEnabled: false, eyeCareIntervalSecs: 1200, eyeCareBreakSecs: 20, eyeCareWarningSecs: 15, pomodoroFocusMins: 25, pomodoroBreakMins: 5, timerPillsHidden: false, healthAlertsEnabled: true, batteryLowPct: 20, batteryFullPct: 95, highRamPct: 90, highCpuPct: 92, quietHoursEnabled: false, quietHoursStart: '22:00', quietHoursEnd: '07:00', timerChimeEnabled: true, spokenAlertsEnabled: false },
     launchAtSignIn: false,
     notesDir: 'Documents/Sage/Notes',
     outputDir: 'Outputs',
@@ -122,20 +125,20 @@
     version: 1,
     mode: 'dark',
     accent: '#58B994',
-    accentHover: '#6FC4A4',
-    accentActive: '#479879',
+    accentHover: '#71C8A6',
+    accentActive: '#479C7C',
     accentSoft: 'rgba(88,185,148,0.16)',
     accentBorder: 'rgba(88,185,148,0.42)',
     accentFocus: 'rgba(88,185,148,0.55)',
-    onAccent: '#0A100E',
+    onAccent: '#07100D',
     contrastRatioOnAccent: 8.6,
-    cssVars: { '--sage-accent': '#58B994', '--sage-on-accent': '#0A100E' }
+    cssVars: { '--sage-accent': '#58B994', '--sage-on-accent': '#07100D' }
   });
 
   let runtime: RuntimeSnapshot = $state({
-    version: '0.1.0',
+    version: '0.1.2',
     voiceState: 'ready',
-    controlMode: 'observe',
+    controlMode: 'default',
     liveActive: false,
     liveModel: null,
     liveApiVersion: null,
@@ -152,7 +155,8 @@
 
   let focus: FocusSnapshot = $state({
     timers: [],
-    eyeCare: { enabled: false, phase: 'disabled', intervalSecs: 1200, breakSecs: 20, warningSecs: 15, activeElapsedSecs: 0, blackoutCoveredSecs: 0, coverageVerified: false, lockedOrAsleep: false, completedBreaks: 0, interruptedBreaks: 0 }
+    eyeCare: { enabled: false, phase: 'disabled', intervalSecs: 1200, breakSecs: 20, warningSecs: 15, activeElapsedSecs: 0, blackoutCoveredSecs: 0, coverageVerified: false, lockedOrAsleep: false, pillHidden: false, completedBreaks: 0, interruptedBreaks: 0 },
+    pillsHidden: false
   });
 
   let messages: ChatMessage[] = $state([]);
@@ -166,7 +170,19 @@
   let hermesRuns: HermesRunRecord[] = $state([]);
   let shortcutsStatus: Record<string, string> = $state({});
   let audioAssets: BootstrapPayload['audio']['assets'] = $state([]);
-  let cuaStatus: BootstrapPayload['cua'] = $state({ driverKind: 'builtin_rust', connected: true, version: '0.1.0', supportedActions: [], targetApp: null, lastSelfTest: null, lastSelfTestOk: true });
+  let cuaStatus: BootstrapPayload['cua'] = $state({
+    driverKind: 'win32_sendinput',
+    connected: true,
+    version: '0.1.2',
+    mode: 'default',
+    supportedActions: [],
+    targetApp: null,
+    activeWindowTitle: null,
+    activeProcessName: null,
+    lastSelfTest: null,
+    lastSelfTestOk: true,
+    lastSelfTestMessage: 'Default unified mode active.'
+  });
   let toolDescriptors: BootstrapPayload['toolDescriptors'] = $state([]);
   let settingsCatalog: WindowsSettingEntry[] = $state([]);
   let coverage: SettingsCoverageReport | null = $state(null);
@@ -209,8 +225,8 @@
   }
 
   async function refreshFloatingSrcdoc() {
-    if (viewMode !== 'widget' || !widgetIdParam || !isTauri()) return;
-    const target = widgets.find((w) => w.id === widgetIdParam);
+    if (viewMode !== 'widget' || !targetIdParam || !isTauri()) return;
+    const target = widgets.find((w) => w.id === targetIdParam);
     const htmlBlock = target?.blocks.find((bl) => bl.kind === 'html');
     if (htmlBlock && htmlBlock.kind === 'html') {
       try {
@@ -242,7 +258,6 @@
     sharingActive = b.runtime.sharingActive;
     applyPaletteToDom(palette, settings.appearance.reducedMotion);
 
-    // Sync local media hardware if Rust stopped Live or screen share externally (e.g. tray/hotkey).
     if (viewMode === 'main') {
       if (!b.runtime.liveActive && micCtrl) {
         micCtrl.stop();
@@ -256,7 +271,7 @@
       }
     }
 
-    if (viewMode === 'compact') {
+    if (viewMode === 'compact' || viewMode === 'timer_pill') {
       return;
     }
     if (viewMode === 'widget') {
@@ -298,11 +313,15 @@
         document.documentElement.classList.add('transparent-window');
       } else if (win.label.startsWith('widget-')) {
         viewMode = 'widget';
-        widgetIdParam = win.label.slice('widget-'.length);
+        targetIdParam = win.label.slice('widget-'.length);
+        document.documentElement.classList.add('transparent-window');
+      } else if (win.label.startsWith('timer-')) {
+        viewMode = 'timer_pill';
+        targetIdParam = win.label.slice('timer-'.length);
         document.documentElement.classList.add('transparent-window');
       }
     } catch {
-      // Keep URL/init-script detection.
+      // Keep init-script detection.
     }
   }
 
@@ -511,6 +530,18 @@
 
   onMount(() => {
     let cleanups: (() => void)[] = [];
+    const onLocalKeydown = (e: KeyboardEvent) => {
+      if (viewMode !== 'main') return;
+      const vtStatus = shortcutsStatus['voice_toggle'] ?? '';
+      const globalRegistered = vtStatus.startsWith('Registered');
+      if (!globalRegistered && e.altKey && !e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === 'j') {
+        e.preventDefault();
+        if (liveActive) stopLive();
+        else startLive();
+      }
+    };
+    window.addEventListener('keydown', onLocalKeydown);
+
     (async () => {
       await detectTauriWindowLabel();
       await hydrate().catch((e) => flash(String(e)));
@@ -553,10 +584,23 @@
       );
       if (viewMode === 'main') {
         cleanups.push(await listenEvent<LiveEventPayload>('sage:live-event', handleLiveEvent));
+        cleanups.push(
+          await listenEvent<string>('sage:toggle-live', (action) => {
+            if (action === 'start') {
+              startLive();
+            } else if (action === 'stop') {
+              stopLive();
+            } else {
+              if (liveActive) stopLive();
+              else startLive();
+            }
+          })
+        );
       }
     })();
 
     return () => {
+      window.removeEventListener('keydown', onLocalKeydown);
       cleanups.forEach((fn) => fn());
       micCtrl?.stop();
       screenCtrl?.stop();
@@ -638,8 +682,10 @@
     await invokeCmd('close_window', { label: currentWindowLabel }).catch(() => {});
   }
 
-  let activeTimersCount = $derived(focus.timers.filter((t) => t.state === 'running').length);
-  let activeWidget = $derived(widgets.find((w) => w.id === widgetIdParam) ?? null);
+  let activeTimersCount = $derived(
+    focus.timers.filter((t) => t.state === 'running').length + (focus.eyeCare.enabled ? 1 : 0)
+  );
+  let activeWidget = $derived(widgets.find((w) => w.id === targetIdParam) ?? null);
 </script>
 
 {#if viewMode === 'compact'}
@@ -647,12 +693,22 @@
     {runtime}
     {focus}
     muted={micMuted}
+    onToggleLive={() => invokeCmd('trigger_voice_toggle').catch(() => {})}
     onToggleMute={toggleMute}
-    onStopLive={() => invokeCmd('live_stop').catch(() => {})}
     onStopSharing={() => invokeCmd('stop_sharing').catch(() => {})}
-    onStop={() => invokeCmd('emergency_stop').catch(() => {})}
+    onTogglePills={() => invokeCmd('set_timer_pills_hidden', { hidden: !focus.pillsHidden }).catch(() => {})}
     onOpenMain={() => invokeCmd('show_window', { label: 'main' }).catch(() => {})}
     onClose={closeSelf}
+  />
+{:else if viewMode === 'timer_pill'}
+  <TimerPill
+    timerId={targetIdParam ?? ''}
+    {focus}
+    onManageTimer={(id, action) => invokeCmd('manage_timer', { id, action }).catch(() => {})}
+    onDismissTimer={(id) => invokeCmd('dismiss_timer', { id }).catch(() => {})}
+    onResetEyeCare={() => invokeCmd('reset_eye_care').catch(() => {})}
+    onHideEyeCarePill={() => invokeCmd('set_eye_care_pill_hidden', { hidden: true }).catch(() => {})}
+    onDisableEyeCare={() => invokeCmd('set_strict_eye_care', { enabled: false }).catch(() => {})}
   />
 {:else if viewMode === 'widget'}
   <FloatingWidget
@@ -676,10 +732,14 @@
   <div class="shell">
     <aside class="nav" aria-label="Sage navigation">
       <div class="brand">
-        <span class="brand-dot"></span>
-        <span class="brand-title">SAGE</span>
+        <span class="brand-dot" class:live={liveActive}></span>
+        <div>
+          <div class="brand-title">SAGE</div>
+          <div class="subtle nav-label" style="font-size:10.5px;">v{runtime.version} · {settings.providers.localOnly ? 'Offline' : liveActive ? 'Live' : 'Default'}</div>
+        </div>
       </div>
-      <button class="btn btn-sm" style="width:100%;" onclick={() => { sessionId = `sess_${Date.now()}`; messages = []; tab = 'chat'; }}>
+
+      <button class="btn btn-sm btn-pill" style="width:100%;" onclick={() => { sessionId = `sess_${Date.now()}`; messages = []; tab = 'chat'; }}>
         <Icon name="plus" size={14} /> <span class="nav-label">New chat</span>
       </button>
 
@@ -694,17 +754,28 @@
       </nav>
 
       <div class="nav-foot">
-        <div class="subtle nav-label">v{runtime.version} · {settings.providers.localOnly ? 'Offline' : liveActive ? 'Live' : runtime.voiceState}</div>
-        <button class="btn btn-sm" style="width:100%;" onclick={() => invokeCmd('show_window', { label: 'compact' }).catch((e) => flash(String(e)))}>
-          <Icon name="mic" size={14} /> <span class="nav-label">Compact bar</span>
+        <button
+          class="btn btn-sm btn-pill"
+          class:btn-primary={!liveActive}
+          class:btn-danger={liveActive}
+          style="width:100%;"
+          onclick={() => (liveActive ? stopLive() : startLive())}
+          disabled={settings.providers.localOnly || liveConnecting}
+          title="Shortcut: Alt+J"
+        >
+          <Icon name={liveActive ? 'stop' : 'mic'} size={13} />
+          <span class="nav-label">{liveActive ? 'End Live' : 'Voice (Alt+J)'}</span>
+        </button>
+        <button class="btn btn-sm btn-pill" style="width:100%;" onclick={() => invokeCmd('show_window', { label: 'compact' }).catch((e) => flash(String(e)))}>
+          <Icon name="sparkles" size={13} /> <span class="nav-label">Compact bar</span>
         </button>
       </div>
     </aside>
 
     <main class="main">
       {#if previewBanner}
-        <div class="card" style="margin-bottom:12px; border-color:var(--sage-accent-border); padding:8px 12px; font-size:12.5px;">
-          UI preview mode. All native Win32, SQLite, Credential Manager, shortcut, Gemini Live, and blackout features run inside the Windows executable built by GitHub Actions.
+        <div class="card preview-banner">
+          UI preview mode. All native Win32 CUA control, SQLite, Credential Manager, Alt+J global shortcut, floating timer pills, tray controls, Gemini Live, and blackout features run inside the Windows executable built by GitHub Actions.
         </div>
       {/if}
       {#if toast}
@@ -761,8 +832,14 @@
           onStartStopwatch={async () => { await invokeCmd('start_stopwatch', { label: 'Stopwatch' }); hydrate(); }}
           onStartPomodoro={async (fm, bm) => { await invokeCmd('start_pomodoro', { focusMins: fm, breakMins: bm, cycles: 4 }); hydrate(); }}
           onManageTimer={async (id, action) => { await invokeCmd('manage_timer', { id, action }); hydrate(); }}
+          onDismissTimer={async (id) => { await invokeCmd('dismiss_timer', { id }); hydrate(); }}
+          onPauseAll={async () => { await invokeCmd('pause_all_timers'); hydrate(); }}
+          onResumeAll={async () => { await invokeCmd('resume_all_timers'); hydrate(); }}
+          onToggleAllPills={async (hidden) => { focus = await invokeCmd<FocusSnapshot>('set_timer_pills_hidden', { hidden }); flash(hidden ? 'Timer pills hidden from screen.' : 'Floating timer pills shown.'); }}
           onStopAll={async () => { const n = await invokeCmd<number>('stop_all_timers'); flash(`Stopped ${n} timer(s). Strict eye breaks excluded.`); hydrate(); }}
-          onSetStrictEyeCare={async (enabled) => { focus = await invokeCmd<FocusSnapshot>('set_strict_eye_care', { enabled }); flash(enabled ? 'Strict 20-20-20 enabled.' : 'Future eye breaks disabled.'); }}
+          onSetStrictEyeCare={async (enabled) => { focus = await invokeCmd<FocusSnapshot>('set_strict_eye_care', { enabled }); flash(enabled ? '20-20-20 Eye Care started with floating pill.' : 'Future eye breaks disabled.'); }}
+          onResetEyeCare={async () => { focus = await invokeCmd<FocusSnapshot>('reset_eye_care'); flash('20-20-20 countdown restarted.'); }}
+          onToggleEyeCarePill={async (hidden) => { focus = await invokeCmd<FocusSnapshot>('set_eye_care_pill_hidden', { hidden }); }}
         />
       {:else if tab === 'widgets'}
         <WidgetsView
@@ -843,7 +920,14 @@
             { id: 'gemini-live-1', displayName: 'Gemini Live 1', description: 'GA conversational voice model', source: 'preset', bidiConfirmed: false }
           ])}
           onRefreshLiveModels={() => invokeCmd<LiveModelInfo[]>('list_gemini_live_models')}
-          onCuaSelfTest={async () => { cuaStatus = await invokeCmd('cua_self_test'); flash('CUA driver self-test passed.'); }}
+          onCuaSelfTest={async () => {
+            cuaStatus = await invokeCmd('cua_self_test');
+            flash(cuaStatus.lastSelfTestMessage || 'CUA self-test finished.');
+          }}
+          onCuaListWindows={() => isTauri() ? invokeCmd<WindowInfo[]>('cua_list_windows') : Promise.resolve([])}
+          onCuaFocusWindow={(query, hwnd) => invokeCmd<CuaExecutionResult>('cua_focus_window', { query, hwnd: hwnd ?? null })}
+          onCuaExecute={(action) => invokeCmd<CuaExecutionResult>('cua_execute', { action })}
+          onCuaClearGrant={async () => { runtime = await invokeCmd<RuntimeSnapshot>('cua_clear_grant'); cuaStatus = await invokeCmd('cua_self_test'); flash('Cleared app lock; back in Default unified mode.'); }}
           onSaveMcp={async (srv) => { mcpServers = await invokeCmd('save_mcp_server', { server: srv }); flash('MCP server saved.'); }}
           onDeleteMcp={async (id) => { mcpServers = await invokeCmd('delete_mcp_server', { id }); }}
           onProbeMcp={async (srv) => { const r = await invokeCmd<{ connected: boolean; tools: McpToolInfo[]; lastError: string | null }>('probe_mcp', { server: srv }); return r.connected ? `Connected (${r.tools.length} tools)` : `Failed: ${r.lastError}`; }}
@@ -877,62 +961,86 @@
     display: flex;
     height: 100vh;
     overflow: hidden;
+    padding: 10px;
+    gap: 10px;
   }
+
   .nav {
-    width: 220px;
+    width: 224px;
     flex-shrink: 0;
     background: var(--bg-elevated);
-    border-right: 1px solid var(--border);
+    border: 1px solid var(--border);
+    border-radius: 20px;
     padding: 14px 12px;
     display: flex;
     flex-direction: column;
     gap: 12px;
+    backdrop-filter: var(--glass-blur);
+    -webkit-backdrop-filter: var(--glass-blur);
+    box-shadow: var(--shadow);
   }
+
   .brand {
     display: flex;
     align-items: center;
-    gap: 9px;
-    padding: 2px 4px;
+    gap: 10px;
+    padding: 2px 6px 4px;
   }
+
   .brand-dot {
-    width: 11px;
-    height: 11px;
+    width: 13px;
+    height: 13px;
     border-radius: 50%;
-    background: var(--sage-accent);
-    box-shadow: 0 0 12px var(--sage-accent-focus);
+    flex-shrink: 0;
+    background: linear-gradient(135deg, var(--sage-accent), var(--sage-accent-hover));
+    box-shadow: 0 0 14px var(--sage-accent-focus);
   }
+
+  .brand-dot.live {
+    animation: brandPulse 1.4s ease-in-out infinite;
+  }
+
   .brand-title {
+    font-family: "Segoe UI Variable Display", "Segoe UI Variable", sans-serif;
     font-weight: 700;
-    letter-spacing: 0.14em;
+    letter-spacing: 0.16em;
     font-size: 14px;
+    line-height: 1.1;
   }
+
   .nav-links {
     display: flex;
     flex-direction: column;
-    gap: 3px;
+    gap: 4px;
     flex: 1;
   }
+
   .nav-item {
     display: flex;
     align-items: center;
-    gap: 9px;
-    padding: 8px 10px;
-    border-radius: var(--radius-sm);
+    gap: 10px;
+    padding: 9px 12px;
+    border-radius: 12px;
     border: 1px solid transparent;
     background: transparent;
     color: var(--text-muted);
     text-align: left;
+    transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
   }
+
   .nav-item:hover {
     background: var(--bg-hover);
     color: var(--text);
   }
+
   .nav-item.active {
     background: var(--sage-accent-soft);
     border-color: var(--sage-accent-border);
     color: var(--sage-accent);
-    font-weight: 600;
+    font-weight: 620;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 4px 14px rgba(var(--sage-accent-rgb), 0.12);
   }
+
   .pill {
     margin-left: auto;
     padding: 1px 7px;
@@ -942,33 +1050,53 @@
     color: var(--sage-on-accent);
     font-weight: 700;
   }
+
   .nav-foot {
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    padding-top: 8px;
+    gap: 7px;
+    padding-top: 10px;
     border-top: 1px solid var(--border);
   }
+
   .main {
     flex: 1;
     overflow-y: auto;
-    padding: 18px 22px;
+    padding: 8px 12px 14px;
     position: relative;
   }
+
+  .preview-banner {
+    margin-bottom: 12px;
+    border-color: var(--sage-accent-border);
+    padding: 9px 14px;
+    font-size: 12.2px;
+  }
+
   .toast {
     position: fixed;
-    bottom: 18px;
+    bottom: 20px;
     right: 22px;
-    z-index: 40;
-    background: var(--bg-elevated);
+    z-index: 60;
+    background: var(--bg-panel-strong);
+    backdrop-filter: var(--glass-blur);
+    -webkit-backdrop-filter: var(--glass-blur);
     border: 1px solid var(--sage-accent-border);
-    border-radius: var(--radius-sm);
-    padding: 9px 14px;
-    box-shadow: var(--shadow);
-    max-width: 460px;
+    border-radius: 14px;
+    padding: 10px 16px;
+    box-shadow: var(--shadow), var(--shadow-glow);
+    max-width: 440px;
+    font-size: 12.8px;
   }
+
+  @keyframes brandPulse {
+    0%, 100% { transform: scale(1); }
+    50% { transform: scale(1.25); }
+  }
+
   @media (max-width: 760px) {
-    .nav { width: 64px; align-items: center; padding: 12px 6px; }
+    .shell { padding: 6px; gap: 6px; }
+    .nav { width: 64px; align-items: center; padding: 12px 6px; border-radius: 16px; }
     .nav-label, .brand-title { display: none; }
     .nav-item { justify-content: center; padding: 9px; }
   }

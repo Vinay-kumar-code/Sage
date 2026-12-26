@@ -53,7 +53,7 @@ pub enum EyeCarePhase {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct EyeCareState {
     pub enabled: bool,
     pub phase: EyeCarePhase,
@@ -64,6 +64,7 @@ pub struct EyeCareState {
     pub blackout_covered_secs: u64,
     pub coverage_verified: bool,
     pub locked_or_asleep: bool,
+    pub pill_hidden: bool,
     pub completed_breaks: u64,
     pub interrupted_breaks: u64,
 }
@@ -80,6 +81,7 @@ impl Default for EyeCareState {
             blackout_covered_secs: 0,
             coverage_verified: false,
             locked_or_asleep: false,
+            pill_hidden: false,
             completed_breaks: 0,
             interrupted_breaks: 0,
         }
@@ -99,6 +101,8 @@ pub struct TimerTickEvent {
 pub struct FocusSnapshot {
     pub timers: Vec<TimerEntry>,
     pub eye_care: EyeCareState,
+    #[serde(default)]
+    pub pills_hidden: bool,
 }
 
 #[derive(Debug, Default)]
@@ -106,6 +110,7 @@ pub struct FocusScheduler {
     timers: BTreeMap<String, TimerEntry>,
     request_index: HashMap<String, (String, u64)>, // request_id -> (timer_id, duration_secs)
     pub eye_care: EyeCareState,
+    pub pills_hidden: bool,
 }
 
 impl FocusScheduler {
@@ -117,7 +122,28 @@ impl FocusScheduler {
         FocusSnapshot {
             timers: self.timers.values().cloned().collect(),
             eye_care: self.eye_care.clone(),
+            pills_hidden: self.pills_hidden,
         }
+    }
+
+    pub fn set_pills_hidden(&mut self, hidden: bool) {
+        self.pills_hidden = hidden;
+    }
+
+    pub fn set_eye_care_pill_hidden(&mut self, hidden: bool) {
+        self.eye_care.pill_hidden = hidden;
+    }
+
+    pub fn reset_eye_care(&mut self) -> Result<(), String> {
+        if self.eye_care.phase == EyeCarePhase::Blackout {
+            return Err("Strict 20-20-20 blackout is active and cannot be reset until it completes.".to_string());
+        }
+        self.eye_care.active_elapsed_secs = 0;
+        self.eye_care.blackout_covered_secs = 0;
+        if self.eye_care.enabled {
+            self.eye_care.phase = EyeCarePhase::Counting;
+        }
+        Ok(())
     }
 
     pub fn start_countdown(
@@ -287,6 +313,15 @@ impl FocusScheduler {
                     advance_pomodoro_phase(entry);
                 }
             }
+            "add_minute" => {
+                if entry.kind != TimerKind::Stopwatch {
+                    entry.total_secs = entry.total_secs.saturating_add(60);
+                    entry.remaining_secs = entry.remaining_secs.saturating_add(60);
+                    if entry.state == TimerState::Completed {
+                        entry.state = TimerState::Running;
+                    }
+                }
+            }
             "stop" => {
                 entry.state = TimerState::Stopped;
             }
@@ -294,6 +329,45 @@ impl FocusScheduler {
         }
         entry.updated_at = Utc::now();
         Ok(entry.clone())
+    }
+
+    pub fn pause_all_timers(&mut self) -> usize {
+        let mut count = 0;
+        let now = Utc::now();
+        for entry in self.timers.values_mut() {
+            if entry.state == TimerState::Running {
+                entry.state = TimerState::Paused;
+                entry.updated_at = now;
+                count += 1;
+            }
+        }
+        count
+    }
+
+    pub fn resume_all_timers(&mut self) -> usize {
+        let mut count = 0;
+        let now = Utc::now();
+        for entry in self.timers.values_mut() {
+            if entry.state == TimerState::Paused {
+                entry.state = TimerState::Running;
+                entry.updated_at = now;
+                count += 1;
+            }
+        }
+        count
+    }
+
+    pub fn remove_timer(&mut self, id: &str) -> bool {
+        self.timers.remove(id).is_some()
+    }
+
+    pub fn find_latest_active_id(&self, kind: Option<TimerKind>) -> Option<String> {
+        self.timers
+            .values()
+            .filter(|t| matches!(t.state, TimerState::Running | TimerState::Paused))
+            .filter(|t| kind.map(|k| t.kind == k).unwrap_or(true))
+            .max_by_key(|t| t.updated_at)
+            .map(|t| t.id.clone())
     }
 
     /// Stops all ordinary timers. Strict 20-20-20 eye care is explicitly excluded.

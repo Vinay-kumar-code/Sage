@@ -87,6 +87,32 @@ pub struct MonitorInfo {
     pub primary: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowInfo {
+    pub hwnd: isize,
+    pub title: String,
+    pub process_name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub is_foreground: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenMetrics {
+    pub virtual_x: i32,
+    pub virtual_y: i32,
+    pub virtual_width: i32,
+    pub virtual_height: i32,
+    pub primary_width: i32,
+    pub primary_height: i32,
+    pub cursor_x: i32,
+    pub cursor_y: i32,
+}
+
 pub fn build_settings_catalog() -> Vec<WindowsSettingEntry> {
     let e = |id: &str, cat: &str, label: &str, desc: &str, support: SettingSupport, uri: &str, cur: Option<&str>| {
         WindowsSettingEntry {
@@ -540,6 +566,38 @@ fn read_battery() -> (Option<u8>, Option<bool>, String) {
     (None, None, "Battery sensor unavailable on this platform.".into())
 }
 
+#[cfg(windows)]
+unsafe fn process_name_for_hwnd(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<String> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+
+    let mut pid: u32 = 0;
+    GetWindowThreadProcessId(hwnd, &mut pid);
+    if pid == 0 {
+        return None;
+    }
+    let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+    if handle.is_null() {
+        return None;
+    }
+    let mut buf = [0u16; 1024];
+    let mut size = buf.len() as u32;
+    let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut size);
+    CloseHandle(handle);
+    if ok == 0 || size == 0 {
+        return None;
+    }
+    let full = String::from_utf16_lossy(&buf[..size as usize]);
+    let file = Path::new(&full)
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or(full);
+    Some(file)
+}
+
 pub fn get_active_window_summary() -> (Option<String>, Option<String>) {
     #[cfg(windows)]
     unsafe {
@@ -555,11 +613,163 @@ pub fn get_active_window_summary() -> (Option<String>, Option<String>) {
         } else {
             None
         };
-        (title, None)
+        let proc_name = process_name_for_hwnd(hwnd);
+        (title, proc_name)
     }
     #[cfg(not(windows))]
     {
         (None, None)
+    }
+}
+
+pub fn get_screen_metrics() -> ScreenMetrics {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::Foundation::POINT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetCursorPos, GetSystemMetrics, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
+            SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        };
+        let mut pt = POINT { x: 0, y: 0 };
+        let _ = GetCursorPos(&mut pt);
+        let primary_w = GetSystemMetrics(SM_CXSCREEN).max(1);
+        let primary_h = GetSystemMetrics(SM_CYSCREEN).max(1);
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(primary_w);
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(primary_h);
+        ScreenMetrics {
+            virtual_x: vx,
+            virtual_y: vy,
+            virtual_width: vw,
+            virtual_height: vh,
+            primary_width: primary_w,
+            primary_height: primary_h,
+            cursor_x: pt.x,
+            cursor_y: pt.y,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        ScreenMetrics {
+            virtual_x: 0,
+            virtual_y: 0,
+            virtual_width: 1920,
+            virtual_height: 1080,
+            primary_width: 1920,
+            primary_height: 1080,
+            cursor_x: 0,
+            cursor_y: 0,
+        }
+    }
+}
+
+pub fn list_open_windows() -> Vec<WindowInfo> {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, RECT};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowTextW, IsWindowVisible,
+        };
+
+        struct Ctx {
+            fg: HWND,
+            out: Vec<WindowInfo>,
+        }
+
+        unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let ctx = &mut *(lparam as *mut Ctx);
+            if IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
+            let mut buf = [0u16; 512];
+            let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+            if len <= 0 {
+                return 1;
+            }
+            let title = String::from_utf16_lossy(&buf[..len as usize]);
+            if title.trim().is_empty() {
+                return 1;
+            }
+            let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            if GetWindowRect(hwnd, &mut rect) == 0 {
+                return 1;
+            }
+            let w = rect.right - rect.left;
+            let h = rect.bottom - rect.top;
+            if w < 60 || h < 30 {
+                return 1;
+            }
+            let proc_name = process_name_for_hwnd(hwnd).unwrap_or_default();
+            ctx.out.push(WindowInfo {
+                hwnd: hwnd as isize,
+                title,
+                process_name: proc_name,
+                x: rect.left,
+                y: rect.top,
+                width: w,
+                height: h,
+                is_foreground: hwnd == ctx.fg,
+            });
+            1
+        }
+
+        let mut ctx = Ctx {
+            fg: GetForegroundWindow(),
+            out: Vec::new(),
+        };
+        EnumWindows(Some(cb), (&mut ctx as *mut Ctx) as LPARAM);
+        ctx.out.truncate(80);
+        ctx.out
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+pub fn focus_window_by_query(query: &str, hwnd_opt: Option<isize>) -> Result<WindowInfo, String> {
+    let q = query.trim().to_lowercase();
+    let windows = list_open_windows();
+    let target = if let Some(h) = hwnd_opt {
+        windows.into_iter().find(|w| w.hwnd == h)
+    } else if !q.is_empty() {
+        windows.into_iter().find(|w| {
+            w.title.to_lowercase().contains(&q) || w.process_name.to_lowercase().contains(&q)
+        })
+    } else {
+        None
+    };
+
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE,
+        };
+        let Some(win) = target else {
+            return Err(format!("No visible window matched '{query}'."));
+        };
+        unsafe {
+            let hwnd = win.hwnd as HWND;
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+            let ok = SetForegroundWindow(hwnd);
+            if ok == 0 {
+                return Err(format!(
+                    "Windows refused focus switch to '{}' ({}). Click the window once or check permissions.",
+                    win.title, win.process_name
+                ));
+            }
+        }
+        Ok(win)
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = target;
+        Err("Window focusing is only supported on Windows.".to_string())
     }
 }
 

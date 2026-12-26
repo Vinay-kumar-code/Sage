@@ -109,63 +109,68 @@
   }
 
   const quickPrompts = [
-    'Start a 25-minute timer and save my plan: Plan morning sprint and review open issues.',
+    'Start a 25-minute timer',
+    '/stopwatch Deep work',
+    '/pomodoro 25/5',
+    '/202020',
     'sqrt(144) + 25 * 4',
-    '/status',
-    '/time'
+    '/status'
   ];
 </script>
 
 <div class="chat-shell">
-  <header class="chat-head">
+  <header class="chat-head card">
     <div class="row-wrap">
-      <h2 style="margin:0; font-size:17px;">{privateMode ? 'Private chat' : `Workspace: ${workspace}`}</h2>
+      <h2 style="margin:0; font-size:17px;">{privateMode ? 'Private chat' : workspace}</h2>
       <span class="badge" class:badge-accent={liveActive}>
-        {localOnly ? 'Offline mode' : liveActive ? `Live · ${liveModel}` : `Gemini Live (${liveModel})`}
+        {localOnly ? 'Offline' : liveActive ? `Live · ${liveModel}` : liveModel}
       </span>
-      <span class="badge">{controlMode === 'execute' ? 'Execute' : controlMode === 'guide' ? 'Guide only' : 'Observe'}</span>
+      <button
+        type="button"
+        class="badge"
+        class:badge-accent={controlMode === 'default'}
+        onclick={() => onSetControlMode('default')}
+        title="Default mode keeps Observe, Guide, and Execute tools active together"
+      >
+        {controlMode === 'default' ? 'Unified · Observe / Guide / Execute' : `Mode: ${controlMode} (click for Default)`}
+      </button>
     </div>
 
     <div class="row-wrap">
-      <div class="seg" role="group" aria-label="Control mode">
-        <button class="btn btn-sm" class:btn-primary={controlMode === 'observe'} onclick={() => onSetControlMode('observe')}>Observe</button>
-        <button class="btn btn-sm" class:btn-primary={controlMode === 'guide'} onclick={() => onSetControlMode('guide')}>Guide</button>
-        <button class="btn btn-sm" class:btn-primary={controlMode === 'execute'} onclick={() => onSetControlMode('execute')}>Execute</button>
-      </div>
-
       <button
-        class="btn btn-sm"
+        class="btn btn-sm btn-pill"
         class:btn-danger={liveActive}
         class:btn-primary={!liveActive}
         onclick={onToggleLive}
         disabled={localOnly || liveConnecting}
-        title={localOnly ? 'Turn off Offline mode in Connections first' : 'Start or stop bidirectional Gemini Live voice'}
+        title="Global shortcut: Alt+J"
       >
-        <Icon name="mic" size={14} />
-        {liveConnecting ? 'Connecting…' : liveActive ? 'End Live' : 'Start Live'}
+        <Icon name={liveActive ? 'stop' : 'mic'} size={13} />
+        {liveConnecting ? 'Connecting…' : liveActive ? 'End Live (Alt+J)' : 'Start Live (Alt+J)'}
       </button>
 
       {#if liveActive}
-        <button class="btn btn-sm" class:btn-danger={micMuted} onclick={onToggleMute}>
+        <button class="btn btn-sm btn-pill" class:btn-danger={micMuted} onclick={onToggleMute}>
+          <Icon name={micMuted ? 'mic-off' : 'mic'} size={13} />
           {micMuted ? 'Unmute' : 'Mute'}
         </button>
       {/if}
 
       <button
-        class="btn btn-sm"
+        class="btn btn-sm btn-pill"
         class:btn-danger={sharingActive}
         onclick={onToggleScreenShare}
         disabled={localOnly}
-        title={localOnly ? 'Disabled in Offline mode' : 'Stream screen frames (1 FPS JPEG) to Gemini Live'}
+        title="Stream screen frames (1 FPS JPEG) to Gemini Live"
       >
-        <Icon name="screen" size={14} />
-        {sharingActive ? 'Stop screen' : 'Share screen'}
+        <Icon name="screen" size={13} />
+        {sharingActive ? 'Stop share' : 'Share'}
       </button>
 
-      <button class="btn btn-sm" class:btn-primary={privateMode} onclick={onTogglePrivate}>
-        <Icon name="shield" size={14} /> {privateMode ? 'Private ON' : 'Private'}
+      <button class="btn btn-sm btn-pill" class:btn-primary={privateMode} onclick={onTogglePrivate}>
+        <Icon name="shield" size={13} /> {privateMode ? 'Private ON' : 'Private'}
       </button>
-      <button class="btn btn-sm" onclick={onClear}>Clear</button>
+      <button class="btn btn-sm btn-pill" onclick={onClear}>Clear</button>
     </div>
   </header>
 
@@ -177,7 +182,7 @@
           <div>
             <strong>{liveActive ? 'Gemini Live connected' : 'Preparing screen share'}</strong>
             <div class="subtle">
-              {micMuted ? 'Microphone muted' : 'Streaming 16 kHz PCM audio'} · {sharingActive ? 'Sharing screen (1 FPS JPEG)' : 'Screen share off'}
+              {micMuted ? 'Mic muted' : 'Streaming 16 kHz PCM'} · {sharingActive ? 'Screen share active (1 FPS JPEG)' : 'Screen share off'} · Alt+J to toggle
             </div>
           </div>
         </div>
@@ -189,16 +194,16 @@
       {#if sharingActive && screenPreviewUrl}
         <div class="share-preview">
           <img src={screenPreviewUrl} alt="Live screen share preview" />
-          <div class="subtle">Sending 1 FPS JPEG to {liveModel}</div>
+          <div class="subtle">Streaming live frames to {liveModel}</div>
         </div>
       {/if}
     </div>
   {/if}
 
   {#if !privateMode && memories.length > 0}
-    <div class="context-bar">
+    <div class="context-bar card-subtle">
       <button class="ctx-toggle" onclick={() => (showContext = !showContext)}>
-        Included in this session: {memories.filter((m) => !excludedMemoryIds.includes(m.id)).length} of {memories.length} workspace memories {showContext ? '▾' : '▸'}
+        Workspace memories: {memories.filter((m) => !excludedMemoryIds.includes(m.id)).length} of {memories.length} active {showContext ? '▾' : '▸'}
       </button>
       {#if showContext}
         <div class="ctx-list">
@@ -221,22 +226,25 @@
   <div class="messages" aria-live="polite">
     {#if messages.length === 0 && !liveInputDraft && !liveOutputDraft}
       <div class="empty card">
-        <div style="font-weight:600; margin-bottom:6px;">Start Gemini Live voice or run a local offline command</div>
-        <p class="muted" style="margin:0 0 12px;">
-          Text-only models are removed. Click <strong>Start Live</strong> for real-time voice and screen sharing with Gemini Live, or use offline commands right here.
+        <div class="row" style="gap:8px; margin-bottom:6px;">
+          <span class="hero-orb"></span>
+          <strong style="font-size:16px;">Ready in unified Default mode</strong>
+        </div>
+        <p class="muted" style="margin:0 0 14px;">
+          Press <kbd class="kbd">Alt+J</kbd> anywhere to start Gemini Live voice with screen sharing, observe, highlight, and computer control active together. Or launch any timer below.
         </p>
         <div class="row-wrap">
           {#each quickPrompts as p}
-            <button class="btn btn-sm" onclick={() => onSend(p)}>{p}</button>
+            <button class="btn btn-sm btn-pill" onclick={() => onSend(p)}>{p}</button>
           {/each}
         </div>
       </div>
     {/if}
 
     {#each messages as msg}
-      <article class="msg" class:user={msg.role === 'user'}>
+      <article class="msg" class:user={msg.role === 'user'} class:sys={msg.role === 'system'}>
         <div class="msg-meta">
-          <strong>{msg.role === 'user' ? 'You' : 'Sage'}</strong>
+          <strong>{msg.role === 'user' ? 'You' : msg.role === 'system' ? 'Action' : 'Sage'}</strong>
           {#if msg.route}
             <span class="subtle">{msg.route}</span>
           {/if}
@@ -296,7 +304,7 @@
 
   {#if showTools || draft.startsWith('/')}
     <div class="card tool-menu">
-      <div class="subtle" style="margin-bottom:6px;">Available local & connected tools</div>
+      <div class="subtle" style="margin-bottom:6px;">Local & connected commands</div>
       <div class="tool-grid">
         {#each tools.filter((t) => !draft.startsWith('/') || t.name.includes(draft.slice(1).toLowerCase())) as t}
           <button
@@ -314,49 +322,69 @@
     </div>
   {/if}
 
-  <form class="composer" onsubmit={(e) => { e.preventDefault(); submit(); }}>
-    <button type="button" class="btn btn-sm" onclick={() => (showTools = !showTools)} title="Browse tools">/</button>
+  <form class="composer card" onsubmit={(e) => { e.preventDefault(); submit(); }}>
+    <button type="button" class="btn btn-sm btn-pill" onclick={() => (showTools = !showTools)} title="Browse commands">/</button>
     <input
-      class="input"
-      placeholder={liveActive ? 'Type to send into active Gemini Live session, or / for tools' : 'Type a local command (/timer, /calc, /status) or click Start Live'}
+      class="composer-input"
+      placeholder={liveActive ? 'Type into live session, or press Alt+J to end voice' : 'Command Sage (/timer, /stopwatch, /pomodoro, /202020) or Alt+J for voice'}
       bind:value={draft}
       onkeydown={onKeydown}
       disabled={sending}
       aria-label="Message Sage"
     />
-    <button type="submit" class="btn btn-primary" disabled={sending || !draft.trim()}>
-      {sending ? 'Working…' : 'Send'}
+    <button
+      type="button"
+      class="btn btn-sm btn-pill"
+      class:btn-danger={liveActive}
+      onclick={onToggleLive}
+      disabled={localOnly || liveConnecting}
+      title="Toggle Gemini Live voice (Alt+J)"
+    >
+      <Icon name={liveActive ? 'stop' : 'mic'} size={14} />
+    </button>
+    <button type="submit" class="btn btn-primary btn-sm btn-pill" disabled={sending || !draft.trim()}>
+      {sending ? '…' : 'Send'}
     </button>
   </form>
 </div>
 
 <style>
-  .chat-shell { display: flex; flex-direction: column; height: 100%; gap: 12px; }
-  .chat-head { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; }
-  .seg { display: inline-flex; gap: 4px; }
-  .live-strip { display: flex; flex-direction: column; gap: 10px; padding: 10px 14px; border-color: var(--sage-accent-border); }
-  .live-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--sage-accent); box-shadow: 0 0 10px var(--sage-accent); }
-  .meter-wrap { width: 120px; height: 8px; border-radius: 999px; background: var(--bg-panel); border: 1px solid var(--border); overflow: hidden; }
-  .meter-fill { height: 100%; background: var(--sage-accent); transition: width 70ms linear; }
+  .chat-shell { display: flex; flex-direction: column; height: 100%; gap: 10px; }
+  .chat-head { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; padding: 11px 14px; }
+  .live-strip { display: flex; flex-direction: column; gap: 10px; padding: 10px 14px; border-color: var(--sage-accent-border); box-shadow: var(--shadow-sm), var(--shadow-glow); }
+  .live-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--sage-accent); box-shadow: 0 0 12px var(--sage-accent); }
+  .hero-orb { width: 12px; height: 12px; border-radius: 50%; background: var(--sage-accent); box-shadow: 0 0 16px var(--sage-accent); }
+  .kbd { padding: 1px 6px; border-radius: 6px; border: 1px solid var(--border-strong); background: var(--bg-panel); font-family: "Cascadia Code", monospace; font-size: 11.5px; }
+  .meter-wrap { width: 124px; height: 7px; border-radius: 999px; background: var(--bg-panel); border: 1px solid var(--border); overflow: hidden; }
+  .meter-fill { height: 100%; background: linear-gradient(90deg, var(--sage-accent), var(--sage-accent-hover)); transition: width 70ms linear; }
   .share-preview { display: flex; align-items: center; gap: 10px; }
-  .share-preview img { width: 140px; max-height: 82px; object-fit: cover; border-radius: 8px; border: 1px solid var(--border-strong); }
-  .context-bar { background: var(--bg-elevated); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 8px 12px; }
-  .ctx-toggle { background: none; border: none; color: var(--text-muted); font-size: 12.5px; padding: 0; }
+  .share-preview img { width: 140px; max-height: 82px; object-fit: cover; border-radius: 10px; border: 1px solid var(--border-strong); }
+  .context-bar { padding: 8px 12px; }
+  .ctx-toggle { background: none; border: none; color: var(--text-muted); font-size: 12px; padding: 0; }
   .ctx-list { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
-  .ctx-item { display: flex; align-items: center; gap: 8px; font-size: 12.5px; }
+  .ctx-item { display: flex; align-items: center; gap: 8px; font-size: 12.2px; }
   .messages { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding-right: 4px; }
-  .empty { max-width: 680px; }
-  .msg { padding: 12px 14px; border-radius: var(--radius); border: 1px solid var(--border); background: var(--bg-elevated); }
+  .empty { max-width: 720px; margin: 12px 0; }
+  .msg {
+    padding: 12px 15px;
+    border-radius: 16px;
+    border: 1px solid var(--border);
+    background: var(--bg-elevated);
+    backdrop-filter: var(--glass-blur-sm);
+    box-shadow: var(--shadow-sm);
+  }
   .msg.user { border-color: var(--sage-accent-border); background: var(--sage-accent-soft); }
-  .msg.draft { opacity: 0.88; border-style: dashed; }
-  .msg-meta { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; font-size: 12px; }
+  .msg.sys { padding: 8px 13px; background: var(--bg-panel); font-size: 12.2px; color: var(--text-muted); }
+  .msg.draft { opacity: 0.9; border-style: dashed; }
+  .msg-meta { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; font-size: 11.8px; }
   .copy-btn { margin-left: auto; background: none; border: none; padding: 0 4px; }
   .msg-body { white-space: pre-wrap; word-break: break-word; }
-  .approval-card { display: flex; flex-direction: column; gap: 10px; border-color: rgba(240, 180, 73, 0.5); }
-  .preview-box { margin: 0; padding: 8px 10px; background: var(--bg-panel); border-radius: var(--radius-sm); white-space: pre-wrap; font-size: 12.5px; }
+  .approval-card { display: flex; flex-direction: column; gap: 10px; border-color: rgba(244, 190, 88, 0.5); }
+  .preview-box { margin: 0; padding: 8px 10px; background: var(--bg-panel); border-radius: var(--radius-sm); white-space: pre-wrap; font-size: 12.2px; }
   .tool-menu { max-height: 200px; overflow-y: auto; padding: 10px; }
   .tool-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 6px; }
-  .tool-chip { display: flex; justify-content: space-between; align-items: center; background: var(--bg-panel); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 6px 8px; text-align: left; }
+  .tool-chip { display: flex; justify-content: space-between; align-items: center; background: var(--bg-panel); border: 1px solid var(--border); border-radius: 10px; padding: 6px 9px; text-align: left; }
   .tool-chip:hover { border-color: var(--sage-accent); }
-  .composer { display: flex; gap: 8px; align-items: center; }
+  .composer { display: flex; gap: 8px; align-items: center; padding: 7px 10px; border-radius: 999px; }
+  .composer-input { flex: 1; background: transparent; border: 0; outline: none; color: var(--text); padding: 4px 6px; }
 </style>

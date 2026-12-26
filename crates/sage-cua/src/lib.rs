@@ -8,13 +8,34 @@ pub enum CuaAction {
     FindControl { query: String },
     Highlight { target_id: String, label: String },
     Invoke { target_id: String },
-    Click { x: i32, y: i32, button: String },
-    Scroll { delta_y: i32 },
+    Move { x: i32, y: i32 },
+    Click {
+        x: i32,
+        y: i32,
+        #[serde(default = "default_button")]
+        button: String,
+    },
+    Scroll {
+        delta_y: i32,
+        #[serde(default)]
+        x: Option<i32>,
+        #[serde(default)]
+        y: Option<i32>,
+    },
     Drag { from_x: i32, from_y: i32, to_x: i32, to_y: i32 },
     TypeText { text: String },
     PressKeys { keys: Vec<String> },
+    FocusWindow {
+        query: String,
+        #[serde(default)]
+        hwnd: Option<isize>,
+    },
     WaitFor { target_id: String, timeout_ms: u64 },
     ReadValue { target_id: String },
+}
+
+fn default_button() -> String {
+    "left".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -37,10 +58,14 @@ pub struct CuaDriverStatus {
     pub driver_kind: String, // "builtin_rust" | "external_local"
     pub connected: bool,
     pub version: String,
+    pub mode: ControlMode,
     pub supported_actions: Vec<String>,
     pub target_app: Option<String>,
+    pub active_window_title: Option<String>,
+    pub active_process_name: Option<String>,
     pub last_self_test: Option<DateTime<Utc>>,
     pub last_self_test_ok: bool,
+    pub last_self_test_message: String,
     pub external_endpoint: String,
 }
 
@@ -50,6 +75,18 @@ pub struct CuaCheckResult {
     pub allowed: bool,
     pub outcome: String, // "ok" | "blocked" | "changed_target" | "budget_exhausted"
     pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CuaExecutionResult {
+    pub ok: bool,
+    pub outcome: String,
+    pub summary: String,
+    pub foreground_window: Option<String>,
+    pub foreground_process: Option<String>,
+    pub cursor_x: i32,
+    pub cursor_y: i32,
 }
 
 #[derive(Debug)]
@@ -63,30 +100,38 @@ pub struct CuaCoordinator {
 impl Default for CuaCoordinator {
     fn default() -> Self {
         Self {
-            mode: ControlMode::Observe,
+            mode: ControlMode::Default,
             grant: None,
             status: CuaDriverStatus {
-                driver_kind: "builtin_rust".to_string(),
-                connected: true,
+                driver_kind: "win32_sendinput".to_string(),
+                connected: cfg!(windows),
                 version: env!("CARGO_PKG_VERSION").to_string(),
+                mode: ControlMode::Default,
                 supported_actions: vec![
                     "find_control",
                     "highlight",
-                    "invoke",
+                    "move",
                     "click",
                     "scroll",
                     "drag",
                     "type_text",
                     "press_keys",
-                    "wait_for",
+                    "focus_window",
                     "read_value",
                 ]
                 .into_iter()
                 .map(String::from)
                 .collect(),
                 target_app: None,
+                active_window_title: None,
+                active_process_name: None,
                 last_self_test: None,
                 last_self_test_ok: true,
+                last_self_test_message: if cfg!(windows) {
+                    "Ready (Default unified mode: Observe, Guide, and Execute enabled).".to_string()
+                } else {
+                    "Non-Windows host: Win32 input driver is available on Windows 11 builds.".to_string()
+                },
                 external_endpoint: String::new(),
             },
             emergency_stopped: false,
@@ -95,6 +140,15 @@ impl Default for CuaCoordinator {
 }
 
 impl CuaCoordinator {
+    pub fn set_mode(&mut self, mode: ControlMode) {
+        self.mode = mode;
+        self.status.mode = mode;
+        if mode == ControlMode::Observe || mode == ControlMode::Guide {
+            self.grant = None;
+            self.status.target_app = None;
+        }
+    }
+
     pub fn grant_execute(
         &mut self,
         process_name: String,
@@ -104,6 +158,7 @@ impl CuaCoordinator {
     ) -> CuaGrant {
         self.emergency_stopped = false;
         self.mode = ControlMode::Execute;
+        self.status.mode = ControlMode::Execute;
         let now = Utc::now();
         let grant = CuaGrant {
             id: sage_core::new_id("cua"),
@@ -113,12 +168,26 @@ impl CuaCoordinator {
             max_actions: max_actions.max(1),
             actions_used: 0,
             created_at: now,
-            expires_at: now + Duration::seconds(max_duration_secs as i64),
+            expires_at: now + Duration::seconds(max_duration_secs.max(10) as i64),
             active: true,
         };
         self.status.target_app = Some(process_name);
         self.grant = Some(grant.clone());
         grant
+    }
+
+    pub fn clear_grant(&mut self) {
+        self.grant = None;
+        self.status.target_app = None;
+        self.mode = ControlMode::Default;
+        self.status.mode = ControlMode::Default;
+    }
+
+    pub fn refresh_foreground_status(&mut self) {
+        let (title, proc_name) = sage_windows::get_active_window_summary();
+        self.status.active_window_title = title;
+        self.status.active_process_name = proc_name;
+        self.status.mode = self.mode;
     }
 
     pub fn validate_action(
@@ -136,23 +205,25 @@ impl CuaCoordinator {
             };
         }
 
-        // Read/highlight actions are allowed in Guide mode; Observe allows read-only queries.
         let is_mutating = matches!(
             action,
             CuaAction::Invoke { .. }
+                | CuaAction::Move { .. }
                 | CuaAction::Click { .. }
                 | CuaAction::Scroll { .. }
                 | CuaAction::Drag { .. }
                 | CuaAction::TypeText { .. }
                 | CuaAction::PressKeys { .. }
+                | CuaAction::FocusWindow { .. }
         );
 
+        // Observe, Guide, and Read actions ALWAYS work in Default mode.
         if !is_mutating {
             if matches!(action, CuaAction::Highlight { .. }) && self.mode == ControlMode::Observe {
                 return CuaCheckResult {
                     allowed: false,
                     outcome: "blocked".to_string(),
-                    reason: "Switch to Guide or Execute mode to draw interactive guidance.".to_string(),
+                    reason: "Restricted Observe mode blocks overlays. Switch to Default mode.".to_string(),
                 };
             }
             return CuaCheckResult {
@@ -162,19 +233,28 @@ impl CuaCoordinator {
             };
         }
 
-        if self.mode != ControlMode::Execute {
-            return CuaCheckResult {
-                allowed: false,
-                outcome: "blocked".to_string(),
-                reason: "Input control requires Execute mode and an active grant. Sharing a screen never grants control.".to_string(),
-            };
-        }
-
         if is_sensitive_field {
             return CuaCheckResult {
                 allowed: false,
                 outcome: "blocked".to_string(),
                 reason: "Target appears to be a password, PIN, or security field. Leaving it to the user.".to_string(),
+            };
+        }
+
+        // In unified Default mode without an explicit app lock, all observe/guide/execute tools work out of the box.
+        if self.mode == ControlMode::Default && self.grant.is_none() {
+            return CuaCheckResult {
+                allowed: true,
+                outcome: "ok".to_string(),
+                reason: "Permitted in Default unified mode.".to_string(),
+            };
+        }
+
+        if self.mode == ControlMode::Observe || self.mode == ControlMode::Guide {
+            return CuaCheckResult {
+                allowed: false,
+                outcome: "blocked".to_string(),
+                reason: "Switch to Default mode to run input control actions.".to_string(),
             };
         }
 
@@ -190,7 +270,7 @@ impl CuaCoordinator {
             return CuaCheckResult {
                 allowed: false,
                 outcome: "blocked".to_string(),
-                reason: "No active CUA grant.".to_string(),
+                reason: "No active app-scoped CUA grant.".to_string(),
             };
         };
 
@@ -199,7 +279,7 @@ impl CuaCoordinator {
             return CuaCheckResult {
                 allowed: false,
                 outcome: "budget_exhausted".to_string(),
-                reason: "CUA grant expired. Explicit continuation required.".to_string(),
+                reason: "CUA grant expired. Clear lock or grant again.".to_string(),
             };
         }
 
@@ -208,13 +288,15 @@ impl CuaCoordinator {
             return CuaCheckResult {
                 allowed: false,
                 outcome: "budget_exhausted".to_string(),
-                reason: format!("Action budget exhausted ({} / {}). Explicit continuation required.", grant.actions_used, grant.max_actions),
+                reason: format!(
+                    "Action budget exhausted ({} / {}). Clear lock or grant again.",
+                    grant.actions_used, grant.max_actions
+                ),
             };
         }
 
-        if !grant
-            .allowed_process
-            .eq_ignore_ascii_case(foreground_process)
+        if !grant.allowed_process.is_empty()
+            && !grant.allowed_process.eq_ignore_ascii_case(foreground_process)
         {
             grant.active = false;
             return CuaCheckResult {
@@ -231,17 +313,125 @@ impl CuaCoordinator {
         CuaCheckResult {
             allowed: true,
             outcome: "ok".to_string(),
-            reason: format!("Action {}/{} permitted for {}.", grant.actions_used, grant.max_actions, grant.allowed_process),
+            reason: format!(
+                "Action {}/{} permitted for {}.",
+                grant.actions_used, grant.max_actions, grant.allowed_process
+            ),
+        }
+    }
+
+    pub fn execute_action(
+        &mut self,
+        action: &CuaAction,
+        frame_age_ms: u64,
+        is_sensitive_field: bool,
+    ) -> CuaExecutionResult {
+        let (fg_title, fg_proc) = sage_windows::get_active_window_summary();
+        let fg_proc_str = fg_proc.clone().unwrap_or_default();
+        self.status.active_window_title = fg_title.clone();
+        self.status.active_process_name = fg_proc.clone();
+
+        let check = self.validate_action(action, &fg_proc_str, frame_age_ms, is_sensitive_field);
+        if !check.allowed {
+            let metrics = sage_windows::get_screen_metrics();
+            return CuaExecutionResult {
+                ok: false,
+                outcome: check.outcome,
+                summary: check.reason,
+                foreground_window: fg_title,
+                foreground_process: fg_proc,
+                cursor_x: metrics.cursor_x,
+                cursor_y: metrics.cursor_y,
+            };
+        }
+
+        let exec = match action {
+            CuaAction::FindControl { query } => {
+                let matches: Vec<String> = sage_windows::list_open_windows()
+                    .into_iter()
+                    .filter(|w| {
+                        let q = query.to_lowercase();
+                        q.is_empty()
+                            || w.title.to_lowercase().contains(&q)
+                            || w.process_name.to_lowercase().contains(&q)
+                    })
+                    .take(10)
+                    .map(|w| format!("{} ({}) at ({},{}) {}x{}", w.title, w.process_name, w.x, w.y, w.width, w.height))
+                    .collect();
+                if matches.is_empty() {
+                    Ok(format!("No open window matched '{query}'."))
+                } else {
+                    Ok(format!("Matched windows: {}", matches.join(" | ")))
+                }
+            }
+            CuaAction::ReadValue { target_id } => Ok(format!(
+                "Active window for '{target_id}': {} ({})",
+                fg_title.as_deref().unwrap_or("none"),
+                fg_proc.as_deref().unwrap_or("unknown")
+            )),
+            CuaAction::Highlight { label, .. } => Ok(format!("Highlight queued: {label}")),
+            CuaAction::WaitFor { timeout_ms, target_id } => {
+                let sleep_ms = (*timeout_ms).min(2000);
+                std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
+                Ok(format!("Waited {sleep_ms}ms for '{target_id}'."))
+            }
+            CuaAction::FocusWindow { query, hwnd } => {
+                sage_windows::focus_window_by_query(query, *hwnd)
+                    .map(|w| format!("Focused '{}' ({}).", w.title, w.process_name))
+            }
+            CuaAction::Move { x, y } => win32_move_cursor(*x, *y),
+            CuaAction::Click { x, y, button } => win32_click(*x, *y, button),
+            CuaAction::Scroll { delta_y, x, y } => win32_scroll(*delta_y, *x, *y),
+            CuaAction::Drag { from_x, from_y, to_x, to_y } => {
+                win32_drag(*from_x, *from_y, *to_x, *to_y)
+            }
+            CuaAction::TypeText { text } => win32_type_text(text),
+            CuaAction::PressKeys { keys } => win32_press_keys(keys),
+            CuaAction::Invoke { target_id } => {
+                sage_windows::focus_window_by_query(target_id, None)
+                    .map(|w| format!("Focused '{}' ({}).", w.title, w.process_name))
+            }
+        };
+
+        let metrics = sage_windows::get_screen_metrics();
+        let (after_title, after_proc) = sage_windows::get_active_window_summary();
+        self.status.active_window_title = after_title.clone();
+        self.status.active_process_name = after_proc.clone();
+
+        match exec {
+            Ok(summary) => CuaExecutionResult {
+                ok: true,
+                outcome: "ok".to_string(),
+                summary,
+                foreground_window: after_title,
+                foreground_process: after_proc,
+                cursor_x: metrics.cursor_x,
+                cursor_y: metrics.cursor_y,
+            },
+            Err(err) => CuaExecutionResult {
+                ok: false,
+                outcome: "error".to_string(),
+                summary: err,
+                foreground_window: after_title,
+                foreground_process: after_proc,
+                cursor_x: metrics.cursor_x,
+                cursor_y: metrics.cursor_y,
+            },
         }
     }
 
     pub fn emergency_stop(&mut self) {
         self.emergency_stopped = true;
-        self.mode = ControlMode::Observe;
         if let Some(grant) = self.grant.as_mut() {
             grant.active = false;
         }
         self.status.target_app = None;
+    }
+
+    pub fn resume(&mut self) {
+        self.emergency_stopped = false;
+        self.mode = ControlMode::Default;
+        self.status.mode = ControlMode::Default;
     }
 
     pub fn disconnect(&mut self) {
@@ -250,11 +440,354 @@ impl CuaCoordinator {
     }
 
     pub fn run_self_test(&mut self) -> CuaDriverStatus {
-        self.status.connected = true;
+        let metrics = sage_windows::get_screen_metrics();
+        let (title, proc_name) = sage_windows::get_active_window_summary();
+        self.status.active_window_title = title.clone();
+        self.status.active_process_name = proc_name.clone();
+        self.status.mode = self.mode;
         self.status.last_self_test = Some(Utc::now());
-        self.status.last_self_test_ok = true;
+
+        #[cfg(windows)]
+        {
+            let win_count = sage_windows::list_open_windows().len();
+            let ok = metrics.virtual_width > 0 && metrics.virtual_height > 0;
+            self.status.connected = ok;
+            self.status.last_self_test_ok = ok;
+            self.status.last_self_test_message = if ok {
+                format!(
+                    "Win32 SendInput driver ready · Virtual desktop {}x{} · Cursor ({}, {}) · {} open window(s) · Active: {}",
+                    metrics.virtual_width,
+                    metrics.virtual_height,
+                    metrics.cursor_x,
+                    metrics.cursor_y,
+                    win_count,
+                    title.as_deref().unwrap_or("none")
+                )
+            } else {
+                "Could not read Windows desktop metrics.".to_string()
+            };
+        }
+
+        #[cfg(not(windows))]
+        {
+            let _ = metrics;
+            self.status.connected = false;
+            self.status.last_self_test_ok = false;
+            self.status.last_self_test_message =
+                "Win32 CUA input control runs only on Windows 11 builds.".to_string();
+        }
+
         self.status.clone()
     }
+}
+
+#[cfg(windows)]
+fn normalize_virtual_coords(x: i32, y: i32) -> (i32, i32) {
+    let m = sage_windows::get_screen_metrics();
+    let nx = (((x - m.virtual_x) as f64) * 65535.0 / ((m.virtual_width - 1).max(1) as f64))
+        .round()
+        .clamp(0.0, 65535.0) as i32;
+    let ny = (((y - m.virtual_y) as f64) * 65535.0 / ((m.virtual_height - 1).max(1) as f64))
+        .round()
+        .clamp(0.0, 65535.0) as i32;
+    (nx, ny)
+}
+
+#[cfg(windows)]
+fn send_inputs(inputs: &[windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT]) -> Result<(), String> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT};
+    if inputs.is_empty() {
+        return Ok(());
+    }
+    unsafe {
+        let sent = SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            std::mem::size_of::<INPUT>() as i32,
+        );
+        if sent == 0 {
+            return Err("Windows blocked input (SendInput returned 0). Target window may be running as Administrator or on a secure desktop.".to_string());
+        }
+        if sent != inputs.len() as u32 {
+            return Err(format!("Only {sent}/{} input events were delivered.", inputs.len()));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn mouse_event(dx: i32, dy: i32, mouse_data: u32, flags: u32) -> windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_0, INPUT_MOUSE, MOUSEINPUT};
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx,
+                dy,
+                mouseData: mouse_data,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+#[cfg(windows)]
+fn key_event(vk: u16, scan: u16, flags: u32) -> windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT};
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: scan,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+#[cfg(windows)]
+fn win32_move_cursor(x: i32, y: i32) -> Result<String, String> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos;
+
+    unsafe {
+        let _ = SetCursorPos(x, y);
+    }
+    let (nx, ny) = normalize_virtual_coords(x, y);
+    send_inputs(&[mouse_event(
+        nx,
+        ny,
+        0,
+        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+    )])?;
+    Ok(format!("Moved cursor to ({x}, {y})."))
+}
+
+#[cfg(not(windows))]
+fn win32_move_cursor(x: i32, y: i32) -> Result<String, String> {
+    Ok(format!("Dry-run move cursor to ({x}, {y})."))
+}
+
+#[cfg(windows)]
+fn win32_click(x: i32, y: i32, button: &str) -> Result<String, String> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+        MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    };
+    win32_move_cursor(x, y)?;
+    let (down, up, double) = match button.trim().to_ascii_lowercase().as_str() {
+        "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, false),
+        "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, false),
+        "double" | "double_left" => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, true),
+        _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, false),
+    };
+    if double {
+        send_inputs(&[
+            mouse_event(0, 0, 0, down),
+            mouse_event(0, 0, 0, up),
+            mouse_event(0, 0, 0, down),
+            mouse_event(0, 0, 0, up),
+        ])?;
+    } else {
+        send_inputs(&[mouse_event(0, 0, 0, down), mouse_event(0, 0, 0, up)])?;
+    }
+    Ok(format!("Clicked {button} at ({x}, {y})."))
+}
+
+#[cfg(not(windows))]
+fn win32_click(x: i32, y: i32, button: &str) -> Result<String, String> {
+    Ok(format!("Dry-run click {button} at ({x}, {y})."))
+}
+
+#[cfg(windows)]
+fn win32_scroll(delta_y: i32, x: Option<i32>, y: Option<i32>) -> Result<String, String> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::MOUSEEVENTF_WHEEL;
+    if let (Some(px), Some(py)) = (x, y) {
+        win32_move_cursor(px, py)?;
+    }
+    // Treat small integers (-20..=20) as mouse wheel notches (120 units per notch).
+    let wheel = if delta_y.abs() <= 20 {
+        delta_y.saturating_mul(120)
+    } else {
+        delta_y
+    };
+    send_inputs(&[mouse_event(0, 0, wheel as u32, MOUSEEVENTF_WHEEL)])?;
+    Ok(format!("Scrolled wheel by {wheel} units."))
+}
+
+#[cfg(not(windows))]
+fn win32_scroll(delta_y: i32, x: Option<i32>, y: Option<i32>) -> Result<String, String> {
+    Ok(format!("Dry-run scroll {delta_y} at ({x:?}, {y:?})."))
+}
+
+#[cfg(windows)]
+fn win32_drag(from_x: i32, from_y: i32, to_x: i32, to_y: i32) -> Result<String, String> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE,
+        MOUSEEVENTF_VIRTUALDESK,
+    };
+    win32_move_cursor(from_x, from_y)?;
+    send_inputs(&[mouse_event(0, 0, 0, MOUSEEVENTF_LEFTDOWN)])?;
+    let steps = 10;
+    for i in 1..=steps {
+        let t = i as f64 / steps as f64;
+        let ix = from_x + ((to_x - from_x) as f64 * t).round() as i32;
+        let iy = from_y + ((to_y - from_y) as f64 * t).round() as i32;
+        let (nx, ny) = normalize_virtual_coords(ix, iy);
+        let _ = send_inputs(&[mouse_event(
+            nx,
+            ny,
+            0,
+            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+        )]);
+        std::thread::sleep(std::time::Duration::from_millis(12));
+    }
+    send_inputs(&[mouse_event(0, 0, 0, MOUSEEVENTF_LEFTUP)])?;
+    Ok(format!("Dragged from ({from_x}, {from_y}) to ({to_x}, {to_y})."))
+}
+
+#[cfg(not(windows))]
+fn win32_drag(from_x: i32, from_y: i32, to_x: i32, to_y: i32) -> Result<String, String> {
+    Ok(format!("Dry-run drag from ({from_x}, {from_y}) to ({to_x}, {to_y})."))
+}
+
+#[cfg(windows)]
+fn win32_type_text(text: &str) -> Result<String, String> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{KEYEVENTF_KEYUP, KEYEVENTF_UNICODE};
+    if text.is_empty() {
+        return Ok("Typed empty text (no-op).".to_string());
+    }
+    if text.len() > 4000 {
+        return Err("Text exceeds 4000-byte safety limit per call.".to_string());
+    }
+    let mut events = Vec::with_capacity(text.len() * 2);
+    for ch in text.chars() {
+        match ch {
+            '\n' => {
+                events.push(key_event(0x0D, 0, 0));
+                events.push(key_event(0x0D, 0, KEYEVENTF_KEYUP));
+            }
+            '\r' => {}
+            '\t' => {
+                events.push(key_event(0x09, 0, 0));
+                events.push(key_event(0x09, 0, KEYEVENTF_KEYUP));
+            }
+            other => {
+                let mut utf16 = [0u16; 2];
+                for unit in other.encode_utf16(&mut utf16) {
+                    events.push(key_event(0, *unit, KEYEVENTF_UNICODE));
+                    events.push(key_event(0, *unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+                }
+            }
+        }
+    }
+    send_inputs(&events)?;
+    Ok(format!("Typed {} character(s).", text.chars().count()))
+}
+
+#[cfg(not(windows))]
+fn win32_type_text(text: &str) -> Result<String, String> {
+    Ok(format!("Dry-run type {} character(s).", text.chars().count()))
+}
+
+fn map_virtual_key(name: &str) -> Option<u16> {
+    let k = name.trim().to_ascii_lowercase();
+    match k.as_str() {
+        "ctrl" | "control" => Some(0x11),
+        "alt" | "menu" => Some(0x12),
+        "shift" => Some(0x10),
+        "win" | "meta" | "super" | "windows" => Some(0x5B),
+        "enter" | "return" => Some(0x0D),
+        "tab" => Some(0x09),
+        "esc" | "escape" => Some(0x1B),
+        "space" | "spacebar" => Some(0x20),
+        "backspace" | "bs" => Some(0x08),
+        "delete" | "del" => Some(0x2E),
+        "insert" | "ins" => Some(0x2D),
+        "left" => Some(0x25),
+        "up" => Some(0x26),
+        "right" => Some(0x27),
+        "down" => Some(0x28),
+        "home" => Some(0x24),
+        "end" => Some(0x23),
+        "pageup" | "pgup" => Some(0x21),
+        "pagedown" | "pgdn" => Some(0x22),
+        "capslock" => Some(0x14),
+        "printscreen" | "prtsc" => Some(0x2C),
+        "f1" => Some(0x70),
+        "f2" => Some(0x71),
+        "f3" => Some(0x72),
+        "f4" => Some(0x73),
+        "f5" => Some(0x74),
+        "f6" => Some(0x75),
+        "f7" => Some(0x76),
+        "f8" => Some(0x77),
+        "f9" => Some(0x78),
+        "f10" => Some(0x79),
+        "f11" => Some(0x7A),
+        "f12" => Some(0x7B),
+        ";" => Some(0xBA),
+        "=" | "+" => Some(0xBB),
+        "," => Some(0xBC),
+        "-" => Some(0xBD),
+        "." => Some(0xBE),
+        "/" => Some(0xBF),
+        "`" => Some(0xC0),
+        "[" => Some(0xDB),
+        "\\" => Some(0xDC),
+        "]" => Some(0xDD),
+        "'" => Some(0xDE),
+        s if s.len() == 1 => {
+            let b = s.as_bytes()[0];
+            if b.is_ascii_lowercase() {
+                Some((b - 32) as u16) // VK_A..VK_Z == 0x41..0x5A
+            } else if b.is_ascii_digit() {
+                Some(b as u16) // VK_0..VK_9 == 0x30..0x39
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+fn win32_press_keys(keys: &[String]) -> Result<String, String> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::KEYEVENTF_KEYUP;
+    if keys.is_empty() {
+        return Err("No keys supplied.".to_string());
+    }
+    let mut vks = Vec::with_capacity(keys.len());
+    for k in keys {
+        let vk = map_virtual_key(k).ok_or_else(|| format!("Unrecognized key name: '{k}'"))?;
+        vks.push(vk);
+    }
+    let mut events = Vec::with_capacity(vks.len() * 2);
+    for &vk in &vks {
+        events.push(key_event(vk, 0, 0));
+    }
+    for &vk in vks.iter().rev() {
+        events.push(key_event(vk, 0, KEYEVENTF_KEYUP));
+    }
+    send_inputs(&events)?;
+    Ok(format!("Pressed keys: {}", keys.join("+")))
+}
+
+#[cfg(not(windows))]
+fn win32_press_keys(keys: &[String]) -> Result<String, String> {
+    for k in keys {
+        if map_virtual_key(k).is_none() {
+            return Err(format!("Unrecognized key name: '{k}'"));
+        }
+    }
+    Ok(format!("Dry-run press keys: {}", keys.join("+")))
 }
 
 #[cfg(test)]
@@ -262,7 +795,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rejects_focus_switch_stale_frame_and_budget_exhaustion() {
+    fn default_mode_unifies_observe_guide_and_execute() {
+        let mut cua = CuaCoordinator::default();
+        assert_eq!(cua.mode, ControlMode::Default);
+        let find = CuaAction::FindControl { query: "Notepad".into() };
+        let hl = CuaAction::Highlight { target_id: "btn".into(), label: "Click".into() };
+        let click = CuaAction::Click { x: 10, y: 10, button: "left".into() };
+        assert!(cua.validate_action(&find, "notepad.exe", 0, false).allowed);
+        assert!(cua.validate_action(&hl, "notepad.exe", 0, false).allowed);
+        assert!(cua.validate_action(&click, "notepad.exe", 0, false).allowed);
+        // Sensitive fields and emergency stop remain blocked.
+        assert!(!cua.validate_action(&click, "notepad.exe", 0, true).allowed);
+        cua.emergency_stop();
+        assert!(!cua.validate_action(&click, "notepad.exe", 0, false).allowed);
+    }
+
+    #[test]
+    fn rejects_focus_switch_stale_frame_and_budget_exhaustion_when_locked() {
         let mut cua = CuaCoordinator::default();
         cua.grant_execute("notepad.exe".into(), "Untitled".into(), 2, 120);
         let click = CuaAction::Click { x: 10, y: 10, button: "left".into() };
@@ -270,10 +819,17 @@ mod tests {
         assert!(!cua.validate_action(&click, "notepad.exe", 4000, false).allowed);
         assert!(!cua.validate_action(&click, "notepad.exe", 100, true).allowed);
         assert!(cua.validate_action(&click, "notepad.exe", 100, false).allowed);
-        // 3rd exceeds budget=2
         assert_eq!(cua.validate_action(&click, "notepad.exe", 100, false).outcome, "budget_exhausted");
-        // Focus switch pauses
         cua.grant_execute("notepad.exe".into(), "Untitled".into(), 5, 120);
         assert_eq!(cua.validate_action(&click, "teams.exe", 50, false).outcome, "changed_target");
+    }
+
+    #[test]
+    fn maps_common_keys() {
+        assert_eq!(map_virtual_key("ctrl"), Some(0x11));
+        assert_eq!(map_virtual_key("alt"), Some(0x12));
+        assert_eq!(map_virtual_key("j"), Some(0x4A));
+        assert_eq!(map_virtual_key("enter"), Some(0x0D));
+        assert_eq!(map_virtual_key("unknown_key_xyz"), None);
     }
 }

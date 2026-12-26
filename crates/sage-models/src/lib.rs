@@ -484,7 +484,8 @@ pub fn preset_live_models() -> Vec<LiveModelInfo> {
         .collect()
 }
 
-/// Builds the typed Gemini Live tool declarations matching Sage's local guidance/focus contract.
+/// Builds the typed Gemini Live tool declarations unifying Observe, Guide, Execute,
+/// and all four timer types (countdown, stopwatch, Pomodoro, and 20-20-20 eye care).
 pub fn sage_live_tool_declarations() -> serde_json::Value {
     json!([
         {
@@ -500,23 +501,6 @@ pub fn sage_live_tool_declarations() -> serde_json::Value {
                     "parameters": { "type": "OBJECT", "properties": {} }
                 },
                 {
-                    "name": "start_timer",
-                    "description": "Start a local countdown timer.",
-                    "parameters": {
-                        "type": "OBJECT",
-                        "properties": {
-                            "label": { "type": "STRING" },
-                            "duration_secs": { "type": "INTEGER" }
-                        },
-                        "required": ["label", "duration_secs"]
-                    }
-                },
-                {
-                    "name": "stop_all_timers",
-                    "description": "Stop all ordinary running timers (strict 20-20-20 eye breaks are excluded).",
-                    "parameters": { "type": "OBJECT", "properties": {} }
-                },
-                {
                     "name": "calculate",
                     "description": "Evaluate a safe math expression locally.",
                     "parameters": {
@@ -528,8 +512,91 @@ pub fn sage_live_tool_declarations() -> serde_json::Value {
                     }
                 },
                 {
+                    "name": "start_timer",
+                    "description": "Start a normal countdown timer or reminder with a floating pill.",
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "label": { "type": "STRING" },
+                            "duration_secs": { "type": "INTEGER" },
+                            "is_reminder": { "type": "BOOLEAN" }
+                        },
+                        "required": ["label", "duration_secs"]
+                    }
+                },
+                {
+                    "name": "start_stopwatch",
+                    "description": "Start a stopwatch timer with lap tracking and a floating pill.",
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "label": { "type": "STRING" }
+                        }
+                    }
+                },
+                {
+                    "name": "start_pomodoro",
+                    "description": "Start a Pomodoro focus/break cycle timer with a floating pill.",
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "focus_mins": { "type": "INTEGER" },
+                            "break_mins": { "type": "INTEGER" },
+                            "cycles": { "type": "INTEGER" }
+                        }
+                    }
+                },
+                {
+                    "name": "start_eye_care_timer",
+                    "description": "Start or stop the 20-20-20 eye-care break timer (cannot turn off during an active 20-second blackout).",
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "enabled": { "type": "BOOLEAN" }
+                        }
+                    }
+                },
+                {
+                    "name": "manage_timer",
+                    "description": "Pause, resume, reset, stop, add_minute, lap, skip_phase, hide, or show a timer.",
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "id": { "type": "STRING", "description": "Optional timer ID; omits to target latest active timer." },
+                            "action": { "type": "STRING", "description": "pause, resume, reset, stop, add_minute, lap, skip_phase, hide, or show" }
+                        },
+                        "required": ["action"]
+                    }
+                },
+                {
+                    "name": "set_timer_pills_hidden",
+                    "description": "Hide or show all floating timer pills on screen without stopping running timers.",
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "hidden": { "type": "BOOLEAN" }
+                        },
+                        "required": ["hidden"]
+                    }
+                },
+                {
+                    "name": "stop_all_timers",
+                    "description": "Stop all ordinary running timers (strict 20-20-20 eye breaks are excluded).",
+                    "parameters": { "type": "OBJECT", "properties": {} }
+                },
+                {
+                    "name": "list_open_windows",
+                    "description": "Observe all visible desktop windows, their titles, process names, and screen coordinates.",
+                    "parameters": { "type": "OBJECT", "properties": {} }
+                },
+                {
+                    "name": "get_screen_info",
+                    "description": "Observe virtual screen bounds, primary display size, active window, and cursor position.",
+                    "parameters": { "type": "OBJECT", "properties": {} }
+                },
+                {
                     "name": "highlight",
-                    "description": "Outline a target control on screen with a floating instruction (Guide mode).",
+                    "description": "Guide the user by outlining a target region on screen with a floating annotation.",
                     "parameters": {
                         "type": "OBJECT",
                         "properties": {
@@ -540,6 +607,115 @@ pub fn sage_live_tool_declarations() -> serde_json::Value {
                             "norm_h": { "type": "NUMBER" }
                         },
                         "required": ["label", "norm_x", "norm_y", "norm_w", "norm_h"]
+                    }
+                },
+                {
+                    "name": "focus_window",
+                    "description": "Bring a visible desktop window to the foreground by title or process name.",
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "query": { "type": "STRING" }
+                        },
+                        "required": ["query"]
+                    }
+                },
+                {
+                    "name": "cua_click",
+                    "description": "Execute a mouse click at desktop pixel coordinates (works in Default mode).",
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "x": { "type": "INTEGER" },
+                            "y": { "type": "INTEGER" },
+                            "button": { "type": "STRING", "description": "left, right, middle, or double" }
+                        },
+                        "required": ["x", "y"]
+                    }
+                },
+                {
+                    "name": "cua_drag",
+                    "description": "Drag the mouse smoothly between two desktop coordinates.",
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "from_x": { "type": "INTEGER" },
+                            "from_y": { "type": "INTEGER" },
+                            "to_x": { "type": "INTEGER" },
+                            "to_y": { "type": "INTEGER" }
+                        },
+                        "required": ["from_x", "from_y", "to_x", "to_y"]
+                    }
+                },
+                {
+                    "name": "cua_scroll",
+                    "description": "Scroll the mouse wheel vertically (negative scrolls down, positive scrolls up).",
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "delta_y": { "type": "INTEGER" },
+                            "x": { "type": "INTEGER" },
+                            "y": { "type": "INTEGER" }
+                        },
+                        "required": ["delta_y"]
+                    }
+                },
+                {
+                    "name": "cua_type_text",
+                    "description": "Type Unicode text into the focused window (never type passwords or secrets).",
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "text": { "type": "STRING" }
+                        },
+                        "required": ["text"]
+                    }
+                },
+                {
+                    "name": "cua_press_keys",
+                    "description": "Press a key or keyboard shortcut combination such as [\"ctrl\", \"s\"] or [\"enter\"].",
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "keys": {
+                                "type": "ARRAY",
+                                "items": { "type": "STRING" }
+                            }
+                        },
+                        "required": ["keys"]
+                    }
+                },
+                {
+                    "name": "open_application",
+                    "description": "Launch an installed Windows application by name or alias.",
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "name": { "type": "STRING" }
+                        },
+                        "required": ["name"]
+                    }
+                },
+                {
+                    "name": "open_website",
+                    "description": "Open an HTTPS URL or configured site alias in the default browser.",
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "target": { "type": "STRING" }
+                        },
+                        "required": ["target"]
+                    }
+                },
+                {
+                    "name": "media_control",
+                    "description": "Send media or volume key action: volume_up, volume_down, mute, play_pause, next, previous.",
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "action": { "type": "STRING" }
+                        },
+                        "required": ["action"]
                     }
                 }
             ]

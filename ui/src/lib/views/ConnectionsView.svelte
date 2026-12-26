@@ -2,12 +2,16 @@
   import { onMount } from 'svelte';
   import type {
     AppSettings,
+    ControlMode,
+    CuaExecutionResult,
     HermesRunRecord,
     KeyStatus,
     LiveModelInfo,
     McpServerConfig,
-    McpToolInfo
+    McpToolInfo,
+    WindowInfo
   } from '../types';
+  import Icon from '../components/Icon.svelte';
 
   interface Props {
     settings: AppSettings;
@@ -15,7 +19,19 @@
     mcpServers: McpServerConfig[];
     builtinTools: McpToolInfo[];
     hermesRuns: HermesRunRecord[];
-    cuaStatus: { driverKind: string; connected: boolean; version: string; supportedActions: string[]; targetApp: string | null; lastSelfTest: string | null; lastSelfTestOk: boolean };
+    cuaStatus: {
+      driverKind: string;
+      connected: boolean;
+      version: string;
+      mode: ControlMode;
+      supportedActions: string[];
+      targetApp: string | null;
+      activeWindowTitle: string | null;
+      activeProcessName: string | null;
+      lastSelfTest: string | null;
+      lastSelfTestOk: boolean;
+      lastSelfTestMessage: string;
+    };
     onSaveSettings: (next: AppSettings) => void;
     onSaveSecret: (name: string, val: string) => void;
     onDeleteSecret: (name: string) => void;
@@ -23,6 +39,10 @@
     onListPresetModels: () => Promise<LiveModelInfo[]>;
     onRefreshLiveModels: () => Promise<LiveModelInfo[]>;
     onCuaSelfTest: () => void;
+    onCuaListWindows: () => Promise<WindowInfo[]>;
+    onCuaFocusWindow: (query: string, hwnd?: number) => Promise<CuaExecutionResult>;
+    onCuaExecute: (action: Record<string, unknown>) => Promise<CuaExecutionResult>;
+    onCuaClearGrant: () => void;
     onSaveMcp: (srv: McpServerConfig) => void;
     onDeleteMcp: (id: string) => void;
     onProbeMcp: (srv: McpServerConfig) => Promise<string>;
@@ -45,6 +65,10 @@
     onListPresetModels,
     onRefreshLiveModels,
     onCuaSelfTest,
+    onCuaListWindows,
+    onCuaFocusWindow,
+    onCuaExecute,
+    onCuaClearGrant,
     onSaveMcp,
     onDeleteMcp,
     onProbeMcp,
@@ -65,6 +89,13 @@
   let hermesMsg = $state('');
   let utilOutput = $state('');
 
+  // CUA live controls state
+  let openWindows: WindowInfo[] = $state([]);
+  let cuaMsg = $state('');
+  let testX = $state(500);
+  let testY = $state(400);
+  let testText = $state('');
+
   const voices = ['Puck', 'Charon', 'Kore', 'Fenrir', 'Aoede', 'Zephyr'];
 
   onMount(() => {
@@ -76,10 +107,7 @@
   function toggleOffline(enabled: boolean) {
     onSaveSettings({
       ...settings,
-      providers: {
-        ...settings.providers,
-        localOnly: enabled
-      }
+      providers: { ...settings.providers, localOnly: enabled }
     });
   }
 
@@ -94,9 +122,27 @@
       const list = await onRefreshLiveModels();
       liveModels = list;
       const confirmed = list.filter((m) => m.bidiConfirmed).length;
-      modelsNote = `Loaded ${list.length} option(s) (${confirmed} confirmed bidiGenerateContent by your API key).`;
+      modelsNote = `Loaded ${list.length} option(s) (${confirmed} confirmed bidiGenerateContent).`;
     } catch (e) {
       modelsNote = String(e);
+    }
+  }
+
+  async function loadWindows() {
+    try {
+      openWindows = await onCuaListWindows();
+      cuaMsg = `Found ${openWindows.length} visible window(s).`;
+    } catch (e) {
+      cuaMsg = String(e);
+    }
+  }
+
+  async function runCua(action: Record<string, unknown>) {
+    try {
+      const res = await onCuaExecute(action);
+      cuaMsg = `${res.ok ? 'OK' : res.outcome}: ${res.summary}`;
+    } catch (e) {
+      cuaMsg = String(e);
     }
   }
 
@@ -131,12 +177,12 @@
 </script>
 
 <div class="stack">
-  <div class="row" style="justify-content:space-between; flex-wrap:wrap;">
+  <div class="row-wrap" style="justify-content:space-between;">
     <div>
-      <h2 style="margin:0;">Connections, Gemini Live & Services</h2>
-      <p class="subtle" style="margin:2px 0 0;">Text-only providers (Ollama, OpenRouter, Gemini text, local LLMs, Hugging Face) are removed. API keys live in Windows Credential Manager only.</p>
+      <h2 style="margin:0;">Connections, Live & Computer Control</h2>
+      <p class="subtle" style="margin:2px 0 0;">API keys stay in Windows Credential Manager. Win32 CUA runs directly in unified Default mode.</p>
     </div>
-    <label class="row card" style="padding:8px 12px; cursor:pointer; border-color: {settings.providers.localOnly ? 'var(--sage-accent)' : 'var(--border)'};">
+    <label class="row card" style="padding:8px 14px; border-radius:999px; cursor:pointer; border-color: {settings.providers.localOnly ? 'var(--sage-accent)' : 'var(--border)'};">
       <input
         type="checkbox"
         checked={settings.providers.localOnly}
@@ -147,24 +193,25 @@
   </div>
 
   <section class="card stack-sm">
-    <div class="row" style="justify-content:space-between; flex-wrap:wrap;">
-      <h3 style="margin:0;">Gemini Live (Voice + Screen Share)</h3>
-      <span class="badge badge-accent">WebSocket BidiGenerateContent</span>
+    <div class="row-wrap" style="justify-content:space-between;">
+      <div class="row">
+        <Icon name="mic" size={16} />
+        <h3 style="margin:0;">Gemini Live (Voice + Screen Share)</h3>
+      </div>
+      <span class="badge badge-accent">Alt+J · BidiGenerateContent</span>
     </div>
 
     <div class="row-wrap">
       {#each liveModels as m}
         <button
           type="button"
-          class="btn btn-sm"
+          class="btn btn-sm btn-pill"
           class:btn-primary={settings.providers.geminiLiveModel === m.id}
           onclick={() => (settings = { ...settings, providers: { ...settings.providers, geminiLiveModel: m.id } })}
           title={m.description}
         >
           {m.id}
-          {#if m.bidiConfirmed}
-            <span class="subtle" style="color:inherit; opacity:0.8;">✓</span>
-          {/if}
+          {#if m.bidiConfirmed} ✓{/if}
         </button>
       {/each}
     </div>
@@ -193,22 +240,77 @@
       <div class="field" style="justify-content:flex-end;">
         <label class="row subtle" style="cursor:pointer;">
           <input type="checkbox" bind:checked={settings.voice.echoSuppression} />
-          Enable microphone echo cancellation & noise suppression
+          Echo cancellation & noise suppression
         </label>
       </div>
     </div>
 
     <div class="row-wrap">
-      <button class="btn btn-sm btn-primary" onclick={() => onSaveSettings(settings)}>Save Live settings</button>
-      <button class="btn btn-sm" onclick={refreshModels} disabled={settings.providers.localOnly}>Refresh Live models</button>
-      <button class="btn btn-sm" onclick={runTest} disabled={settings.providers.localOnly}>Test Gemini Live</button>
+      <button class="btn btn-sm btn-pill btn-primary" onclick={() => onSaveSettings(settings)}>Save Live settings</button>
+      <button class="btn btn-sm btn-pill" onclick={refreshModels} disabled={settings.providers.localOnly}>Refresh Live models</button>
+      <button class="btn btn-sm btn-pill" onclick={runTest} disabled={settings.providers.localOnly}>Test Gemini Live</button>
     </div>
     {#if modelsNote}<div class="subtle">{modelsNote}</div>{/if}
     {#if testMessage}<div class="subtle">{testMessage}</div>{/if}
   </section>
 
   <section class="card stack-sm">
-    <h3 style="margin:0;">API Keys Vault (Windows Credential Manager / .env fallback)</h3>
+    <div class="row-wrap" style="justify-content:space-between;">
+      <div class="row">
+        <Icon name="cursor" size={16} />
+        <h3 style="margin:0;">Computer Use Driver (Native Win32 SendInput)</h3>
+      </div>
+      <span class="badge" class:badge-accent={cuaStatus.connected}>
+        {cuaStatus.mode === 'default' ? 'Default unified' : cuaStatus.mode} · {cuaStatus.connected ? 'Ready' : 'Desktop-only'}
+      </span>
+    </div>
+
+    <div class="subtle">{cuaStatus.lastSelfTestMessage}</div>
+    <div class="row-wrap subtle">
+      <span>Driver: <code class="mono">{cuaStatus.driverKind}</code> v{cuaStatus.version}</span>
+      <span>Active: <code class="mono">{cuaStatus.activeProcessName ?? '—'}</code> {cuaStatus.activeWindowTitle ? `(${cuaStatus.activeWindowTitle})` : ''}</span>
+      {#if cuaStatus.targetApp}
+        <span class="badge badge-warn">Locked to: {cuaStatus.targetApp}</span>
+      {/if}
+    </div>
+
+    <div class="row-wrap">
+      <button class="btn btn-sm btn-pill btn-primary" onclick={onCuaSelfTest}>Run self-test</button>
+      <button class="btn btn-sm btn-pill" onclick={loadWindows}><Icon name="refresh" size={12} /> Observe windows</button>
+      <button class="btn btn-sm btn-pill" onclick={() => runCua({ action: 'highlight', target_id: 'screen', label: 'Sage Guide Test' })}>Test highlight</button>
+      {#if cuaStatus.mode !== 'default' || cuaStatus.targetApp}
+        <button class="btn btn-sm btn-pill" onclick={onCuaClearGrant}>Reset to Default mode</button>
+      {/if}
+    </div>
+
+    <div class="row-wrap">
+      <input class="input mono" type="number" bind:value={testX} style="width:90px;" aria-label="X coordinate" placeholder="X" />
+      <input class="input mono" type="number" bind:value={testY} style="width:90px;" aria-label="Y coordinate" placeholder="Y" />
+      <button class="btn btn-sm btn-pill" onclick={() => runCua({ action: 'move', x: testX, y: testY })}>Move cursor</button>
+      <button class="btn btn-sm btn-pill" onclick={() => runCua({ action: 'click', x: testX, y: testY, button: 'left' })}>Click</button>
+      <input class="input" bind:value={testText} style="flex:1; min-width:150px;" placeholder="Type text into focused window…" />
+      <button class="btn btn-sm btn-pill" disabled={!testText} onclick={() => runCua({ action: 'type_text', text: testText })}>Type</button>
+    </div>
+
+    {#if cuaMsg}<div class="badge badge-accent">{cuaMsg}</div>{/if}
+
+    {#if openWindows.length > 0}
+      <div class="win-list">
+        {#each openWindows.slice(0, 14) as w}
+          <div class="key-row">
+            <div style="min-width:0; flex:1;">
+              <strong style="font-size:12.5px;">{w.title}</strong>
+              <div class="subtle mono">{w.processName || 'app'} · {w.width}×{w.height} @ ({w.x},{w.y}) {w.isForeground ? '· ACTIVE' : ''}</div>
+            </div>
+            <button class="btn btn-sm btn-pill" onclick={async () => { const r = await onCuaFocusWindow(w.title, w.hwnd); cuaMsg = r.summary; }}>Focus</button>
+          </div>
+        {/each}
+      </div>
+    {/if}
+  </section>
+
+  <section class="card stack-sm">
+    <h3 style="margin:0;">API Keys Vault (Windows Credential Manager)</h3>
     {#each keyStatuses as ks}
       <div class="key-row">
         <div>
@@ -224,10 +326,10 @@
           placeholder="Enter key (never echoed back)"
           value={secretInputs[ks.name] ?? ''}
           oninput={(e) => (secretInputs[ks.name] = (e.currentTarget as HTMLInputElement).value)}
-          style="max-width:260px;"
+          style="max-width:250px;"
         />
         <button
-          class="btn btn-sm btn-primary"
+          class="btn btn-sm btn-pill btn-primary"
           onclick={() => {
             if (secretInputs[ks.name]?.trim()) {
               onSaveSecret(ks.name, secretInputs[ks.name].trim());
@@ -238,7 +340,7 @@
           Save
         </button>
         {#if ks.source === 'vault'}
-          <button class="btn btn-sm btn-danger" onclick={() => onDeleteSecret(ks.name)}>Remove</button>
+          <button class="btn btn-sm btn-pill btn-danger" onclick={() => onDeleteSecret(ks.name)}>Remove</button>
         {/if}
       </div>
     {/each}
@@ -246,34 +348,19 @@
 
   <div class="grid-2">
     <section class="card stack-sm">
-      <div class="row" style="justify-content:space-between;">
-        <h3 style="margin:0;">Computer Control (CUA Driver)</h3>
-        <span class="badge badge-accent">{cuaStatus.connected ? 'Ready' : 'Disconnected'}</span>
-      </div>
-      <div class="subtle">Driver: <code class="mono">{cuaStatus.driverKind}</code> v{cuaStatus.version}</div>
-      <div class="subtle">Target app: {cuaStatus.targetApp ?? 'None granted'}</div>
-      <div class="row-wrap">
-        {#each cuaStatus.supportedActions as a}
-          <span class="badge mono">{a}</span>
-        {/each}
-      </div>
-      <button class="btn btn-sm" onclick={onCuaSelfTest}>Run self-test</button>
-    </section>
-
-    <section class="card stack-sm">
       <h3 style="margin:0;">Hermes Delegation</h3>
       <div class="row">
         <input class="input mono" placeholder="https://hermes.example.com" bind:value={settings.providers.hermesBaseUrl} />
         <input class="input mono" placeholder="profile" bind:value={settings.providers.hermesProfile} style="width:110px;" />
       </div>
       <div class="row-wrap">
-        <button class="btn btn-sm" onclick={() => onSaveSettings(settings)}>Save URL</button>
-        <button class="btn btn-sm" onclick={async () => (hermesMsg = await onHermesCaps())}>Check capabilities</button>
+        <button class="btn btn-sm btn-pill" onclick={() => onSaveSettings(settings)}>Save URL</button>
+        <button class="btn btn-sm btn-pill" onclick={async () => (hermesMsg = await onHermesCaps())}>Check capabilities</button>
       </div>
       <div class="row">
         <input class="input" placeholder="Delegate a long-running task…" bind:value={hermesInstruction} />
         <button
-          class="btn btn-sm btn-primary"
+          class="btn btn-sm btn-pill btn-primary"
           disabled={!hermesInstruction.trim() || settings.providers.localOnly}
           onclick={async () => {
             await onDelegateHermes(hermesInstruction.trim());
@@ -284,49 +371,52 @@
         </button>
       </div>
       {#if hermesMsg}<div class="subtle">{hermesMsg}</div>{/if}
-      <div class="subtle">Tracked runs for profile "{settings.providers.hermesProfile}": {hermesRuns.length}</div>
+      <div class="subtle">Tracked runs: {hermesRuns.length}</div>
+    </section>
+
+    <section class="card stack-sm">
+      <h3 style="margin:0;">MCP Servers & Built-in Utilities</h3>
+      <div class="row-wrap">
+        <input class="input" placeholder="Server name" bind:value={mcpName} style="max-width:140px;" />
+        <select class="select" bind:value={mcpTransport} style="width:130px;">
+          <option value="stdio">stdio</option>
+          <option value="streamable_http">HTTP</option>
+          <option value="sse">SSE</option>
+        </select>
+        <input class="input mono" placeholder="Command or URL" bind:value={mcpEndpoint} style="flex:1; min-width:140px;" />
+        <button class="btn btn-sm btn-pill btn-primary" onclick={addMcp}>Add</button>
+      </div>
+      {#each mcpServers as srv}
+        <div class="key-row">
+          <div>
+            <strong style="font-size:12.5px;">{srv.name}</strong>
+            <div class="subtle mono">{srv.transport} · {srv.endpointOrCommand}</div>
+          </div>
+          <div class="row">
+            <button class="btn btn-sm btn-pill" onclick={async () => (mcpMessage = await onProbeMcp(srv))}>Test</button>
+            {#if srv.transport !== 'builtin'}
+              <button class="btn btn-sm btn-pill btn-danger" onclick={() => onDeleteMcp(srv.id)}>Delete</button>
+            {/if}
+          </div>
+        </div>
+      {/each}
+      {#if mcpMessage}<div class="subtle">{mcpMessage}</div>{/if}
+      <div class="row-wrap">
+        {#each builtinTools as t}
+          <button class="btn btn-sm btn-pill" onclick={() => testBuiltin(t.name)}>{t.name}</button>
+        {/each}
+      </div>
+      {#if utilOutput}
+        <pre class="out-box">{utilOutput}</pre>
+      {/if}
     </section>
   </div>
-
-  <section class="card stack-sm">
-    <h3 style="margin:0;">MCP Servers & 5 Built-in Rust Utilities</h3>
-    <div class="row-wrap">
-      <input class="input" placeholder="Server name" bind:value={mcpName} style="max-width:170px;" />
-      <select class="select" bind:value={mcpTransport} style="width:160px;">
-        <option value="stdio">stdio</option>
-        <option value="streamable_http">Streamable HTTP</option>
-        <option value="sse">Legacy SSE</option>
-      </select>
-      <input class="input mono" placeholder="Command or HTTPS URL" bind:value={mcpEndpoint} style="flex:1; min-width:200px;" />
-      <button class="btn btn-sm btn-primary" onclick={addMcp}>Add server</button>
-    </div>
-    {#each mcpServers as srv}
-      <div class="key-row">
-        <div>
-          <strong>{srv.name}</strong>
-          <div class="subtle mono">{srv.transport} · {srv.endpointOrCommand}</div>
-        </div>
-        <button class="btn btn-sm" onclick={async () => (mcpMessage = await onProbeMcp(srv))}>Test / Refresh</button>
-        {#if srv.transport !== 'builtin'}
-          <button class="btn btn-sm btn-danger" onclick={() => onDeleteMcp(srv.id)}>Delete</button>
-        {/if}
-      </div>
-    {/each}
-    {#if mcpMessage}<div class="subtle">{mcpMessage}</div>{/if}
-    <div class="row-wrap" style="margin-top:4px;">
-      {#each builtinTools as t}
-        <button class="btn btn-sm" onclick={() => testBuiltin(t.name)}>Run {t.name}</button>
-      {/each}
-    </div>
-    {#if utilOutput}
-      <pre class="out-box">{utilOutput}</pre>
-    {/if}
-  </section>
 </div>
 
 <style>
   .stack { display: flex; flex-direction: column; gap: 14px; }
   .stack-sm { display: flex; flex-direction: column; gap: 10px; }
-  .key-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; justify-content: space-between; padding: 8px 10px; background: var(--bg-panel); border: 1px solid var(--border); border-radius: var(--radius-sm); }
-  .out-box { margin: 0; padding: 8px 10px; background: var(--bg-panel); border: 1px solid var(--border); border-radius: var(--radius-sm); white-space: pre-wrap; font-size: 12px; }
+  .win-list { display: flex; flex-direction: column; gap: 6px; max-height: 210px; overflow-y: auto; }
+  .key-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; justify-content: space-between; padding: 8px 10px; background: var(--bg-panel); border: 1px solid var(--border); border-radius: 11px; }
+  .out-box { margin: 0; padding: 8px 10px; background: var(--bg-panel); border: 1px solid var(--border); border-radius: 10px; white-space: pre-wrap; font-size: 11.8px; }
 </style>

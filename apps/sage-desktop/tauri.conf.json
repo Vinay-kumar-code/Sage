@@ -14,12 +14,6 @@
     "security": {
       "csp": "default-src 'self' asset: http://asset.localhost https://asset.localhost; script-src 'self'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: asset: http://asset.localhost https://asset.localhost; media-src 'self' blob: mediastream:; frame-src 'self' data: blob:; connect-src ipc: http://ipc.localhost https://ipc.localhost"
     },
-    "trayIcon": {
-      "id": "sage-tray",
-      "iconPath": "icons/icon.png",
-      "tooltip": "Sage — Smart Agent for Guidance and Execution",
-      "showMenuOnLeftClick": false
-    },
     "windows": [
       {
         "label": "main",
@@ -46,7 +40,7 @@
     ],
     "category": "Productivity",
     "shortDescription": "Windows 11 desktop assistant for guidance, focus, widgets, and safe execution",
-    "longDescription": "Sage (Smart Agent for Guidance and Execution) is a local-first Windows 11 desktop assistant with timers, strict 20-20-20 eye breaks, isolated floating widgets, unified accent theming, Windows settings catalog, Gemini/OpenRouter/Ollama adapters, visual guidance overlays, CUA guardrails, MCP servers, and Hermes delegation.",
+    "longDescription": "Sage (Smart Agent for Guidance and Execution) is a local-first Windows 11 desktop assistant with Gemini Live voice and screen sharing, floating timer pills, strict 20-20-20 eye breaks, isolated floating widgets, unified accent theming, Windows settings catalog, visual guidance overlays, native Win32 CUA control, MCP servers, and Hermes delegation.",
     "windows": {
       "webviewInstallMode": {
         "type": "downloadBootstrapper",

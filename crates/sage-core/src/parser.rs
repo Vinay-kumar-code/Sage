@@ -9,9 +9,11 @@ pub enum LocalIntent {
     StartTimer { label: String, duration_secs: u64, note_text: Option<String> },
     StartStopwatch { label: String },
     StartPomodoro { focus_mins: u32, break_mins: u32 },
+    StartEyeCareTimer { enabled: bool },
+    SetTimerPillsHidden { hidden: bool },
+    ManageTimersBulk { action: String },
     StopAllTimers,
     SaveNote { filename: String, content: String },
-    OpenStrictEyeCareSettings,
     WebSearch { query: String },
     Weather { location: String },
     Wikipedia { topic: String },
@@ -75,28 +77,60 @@ pub fn parse_local_intent(input: &str) -> LocalIntent {
         return LocalIntent::SystemStatus;
     }
 
+    if lower.contains("hide timer") || lower.contains("hide pills") || lower == "/hide-timers" {
+        return LocalIntent::SetTimerPillsHidden { hidden: true };
+    }
+    if lower.contains("show timer") || lower.contains("show pills") || lower == "/show-timers" {
+        return LocalIntent::SetTimerPillsHidden { hidden: false };
+    }
+
     if lower.contains("20-20-20")
-        || lower.contains("strict eye break")
+        || lower.contains("20 20 20")
+        || lower.contains("eye break")
         || lower.contains("eye care")
+        || lower.starts_with("/202020")
+        || lower.starts_with("/eyecare")
     {
-        return LocalIntent::OpenStrictEyeCareSettings;
+        let disable = lower.contains("stop")
+            || lower.contains("disable")
+            || lower.contains("turn off")
+            || lower.contains("off");
+        return LocalIntent::StartEyeCareTimer { enabled: !disable };
     }
 
     if lower == "stop all timers" || lower == "/stop-timers" {
         return LocalIntent::StopAllTimers;
     }
-
-    if lower.starts_with("/stopwatch") || lower.contains("start a stopwatch") || lower == "start stopwatch" {
-        return LocalIntent::StartStopwatch {
-            label: "Stopwatch".to_string(),
+    if lower == "pause all timers" || lower == "pause timers" {
+        return LocalIntent::ManageTimersBulk {
+            action: "pause_all".to_string(),
+        };
+    }
+    if lower == "resume all timers" || lower == "resume timers" {
+        return LocalIntent::ManageTimersBulk {
+            action: "resume_all".to_string(),
         };
     }
 
+    if lower.starts_with("/stopwatch")
+        || lower == "stopwatch"
+        || lower.contains("start a stopwatch")
+        || lower.contains("start stopwatch")
+    {
+        let label = raw
+            .strip_prefix("/stopwatch")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Stopwatch")
+            .to_string();
+        return LocalIntent::StartStopwatch { label };
+    }
+
     if lower.starts_with("/pomodoro") || lower.contains("pomodoro") {
-        let focus = extract_number_before(&lower, "focus").unwrap_or(25) as u32;
+        let (focus, brk) = parse_pomodoro_mins(&lower).unwrap_or((25, 5));
         return LocalIntent::StartPomodoro {
             focus_mins: focus.clamp(1, 180),
-            break_mins: 5,
+            break_mins: brk.clamp(1, 60),
         };
     }
 
@@ -235,11 +269,17 @@ fn parse_duration_secs(lower: &str) -> Option<u64> {
     None
 }
 
-fn extract_number_before(lower: &str, _hint: &str) -> Option<u64> {
-    lower
+fn parse_pomodoro_mins(lower: &str) -> Option<(u32, u32)> {
+    let nums: Vec<u32> = lower
         .split(|c: char| !c.is_ascii_digit())
         .filter(|s| !s.is_empty())
-        .find_map(|s| s.parse::<u64>().ok())
+        .filter_map(|s| s.parse::<u32>().ok())
+        .collect();
+    match nums.as_slice() {
+        [focus, brk, ..] if *focus > 0 && *brk > 0 => Some((*focus, *brk)),
+        [focus] if *focus > 0 => Some((*focus, 5)),
+        _ => None,
+    }
 }
 
 fn extract_note_clause(raw: &str) -> Option<String> {
@@ -275,10 +315,26 @@ mod tests {
     }
 
     #[test]
-    fn eye_care_redirects_to_settings_confirmation() {
+    fn parses_eye_care_pomodoro_stopwatch_and_pills() {
         assert_eq!(
             parse_local_intent("Turn on strict 20-20-20 eye care"),
-            LocalIntent::OpenStrictEyeCareSettings
+            LocalIntent::StartEyeCareTimer { enabled: true }
+        );
+        assert_eq!(
+            parse_local_intent("disable 20-20-20"),
+            LocalIntent::StartEyeCareTimer { enabled: false }
+        );
+        assert_eq!(
+            parse_local_intent("/pomodoro 50/10"),
+            LocalIntent::StartPomodoro { focus_mins: 50, break_mins: 10 }
+        );
+        assert_eq!(
+            parse_local_intent("/stopwatch Deep work"),
+            LocalIntent::StartStopwatch { label: "Deep work".to_string() }
+        );
+        assert_eq!(
+            parse_local_intent("hide timer pills"),
+            LocalIntent::SetTimerPillsHidden { hidden: true }
         );
     }
 

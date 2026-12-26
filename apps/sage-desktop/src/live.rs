@@ -1,7 +1,10 @@
+use crate::pills::sync_timer_pills_async;
 use crate::state::AppState;
+use crate::tray::refresh_tray_menu;
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use sage_core::VoiceState;
+use sage_cua::CuaAction;
 use sage_focus::TimerKind;
 use sage_models::{
     build_audio_stream_end_msg, build_client_text_msg, build_realtime_audio_msg,
@@ -124,26 +127,147 @@ fn execute_live_tool(
         "start_timer" => {
             let label = args["label"].as_str().unwrap_or("Live timer");
             let secs = args["duration_secs"].as_u64().unwrap_or(300).max(1);
+            let is_reminder = args["is_reminder"].as_bool().unwrap_or(false);
+            let kind = if is_reminder { TimerKind::Reminder } else { TimerKind::Countdown };
             let rid = sage_core::new_id("req");
             match state
                 .focus
                 .lock()
                 .expect("focus lock")
-                .start_countdown(&rid, label, secs, TimerKind::Countdown)
+                .start_countdown(&rid, label, secs, kind)
             {
                 Ok(entry) => {
+                    sync_timer_pills_async(app.clone(), Arc::clone(state));
+                    refresh_tray_menu(app, state);
                     let _ = app.emit("sage:state-changed", ());
                     (json!({ "output": entry }), format!("Started {label} ({secs}s)"))
                 }
                 Err(e) => (json!({ "error": e }), format!("Timer error: {e}")),
             }
         }
+        "start_stopwatch" => {
+            let label = args["label"].as_str().unwrap_or("Stopwatch");
+            let rid = sage_core::new_id("req");
+            let entry = state.focus.lock().expect("focus lock").start_stopwatch(&rid, label);
+            sync_timer_pills_async(app.clone(), Arc::clone(state));
+            refresh_tray_menu(app, state);
+            let _ = app.emit("sage:state-changed", ());
+            (json!({ "output": entry }), format!("Started stopwatch {label}"))
+        }
+        "start_pomodoro" => {
+            let focus_mins = args["focus_mins"].as_u64().unwrap_or(25).clamp(1, 180) as u32;
+            let break_mins = args["break_mins"].as_u64().unwrap_or(5).clamp(1, 60) as u32;
+            let cycles = args["cycles"].as_u64().unwrap_or(4).clamp(1, 12) as u32;
+            let rid = sage_core::new_id("req");
+            match state
+                .focus
+                .lock()
+                .expect("focus lock")
+                .start_pomodoro(&rid, focus_mins, break_mins, cycles)
+            {
+                Ok(entry) => {
+                    sync_timer_pills_async(app.clone(), Arc::clone(state));
+                    refresh_tray_menu(app, state);
+                    let _ = app.emit("sage:state-changed", ());
+                    (
+                        json!({ "output": entry }),
+                        format!("Started Pomodoro {focus_mins}/{break_mins} ({cycles} cycles)"),
+                    )
+                }
+                Err(e) => (json!({ "error": e }), format!("Pomodoro error: {e}")),
+            }
+        }
+        "start_eye_care_timer" => {
+            let enabled = args["enabled"].as_bool().unwrap_or(true);
+            let res = state.focus.lock().expect("focus lock").set_eye_care_enabled(enabled);
+            match res {
+                Ok(()) => {
+                    {
+                        let mut settings = state.settings.lock().expect("settings lock");
+                        settings.focus.strict_eye_care_enabled = enabled;
+                        let _ = state.store.save_settings(&settings);
+                    }
+                    sync_timer_pills_async(app.clone(), Arc::clone(state));
+                    refresh_tray_menu(app, state);
+                    let _ = app.emit("sage:state-changed", ());
+                    let msg = if enabled {
+                        "20-20-20 eye care timer started"
+                    } else {
+                        "Future 20-20-20 breaks disabled"
+                    };
+                    (json!({ "output": { "enabled": enabled } }), msg.to_string())
+                }
+                Err(e) => (json!({ "error": e }), format!("Eye care blocked: {e}")),
+            }
+        }
+        "manage_timer" => {
+            let action = args["action"].as_str().unwrap_or("");
+            let id_opt = args["id"].as_str().filter(|s| !s.trim().is_empty()).map(String::from);
+            let target_id = id_opt.or_else(|| {
+                state
+                    .focus
+                    .lock()
+                    .expect("focus lock")
+                    .find_latest_active_id(None)
+            });
+            let Some(tid) = target_id else {
+                return (json!({ "error": "No active timer found." }), "No active timer".to_string());
+            };
+            match state.focus.lock().expect("focus lock").manage_timer(&tid, action) {
+                Ok(entry) => {
+                    sync_timer_pills_async(app.clone(), Arc::clone(state));
+                    refresh_tray_menu(app, state);
+                    let _ = app.emit("sage:state-changed", ());
+                    (json!({ "output": entry }), format!("Timer {}: {action}", entry.label))
+                }
+                Err(e) => (json!({ "error": e }), format!("Timer error: {e}")),
+            }
+        }
+        "set_timer_pills_hidden" => {
+            let hidden = args["hidden"].as_bool().unwrap_or(false);
+            state.focus.lock().expect("focus lock").set_pills_hidden(hidden);
+            {
+                let mut settings = state.settings.lock().expect("settings lock");
+                settings.focus.timer_pills_hidden = hidden;
+                let _ = state.store.save_settings(&settings);
+            }
+            sync_timer_pills_async(app.clone(), Arc::clone(state));
+            refresh_tray_menu(app, state);
+            let _ = app.emit("sage:state-changed", ());
+            let label = if hidden { "Timer pills hidden" } else { "Timer pills shown" };
+            (json!({ "output": { "hidden": hidden } }), label.to_string())
+        }
         "stop_all_timers" => {
             let stopped = state.focus.lock().expect("focus lock").stop_all_timers();
+            sync_timer_pills_async(app.clone(), Arc::clone(state));
+            refresh_tray_menu(app, state);
             let _ = app.emit("sage:state-changed", ());
             (
                 json!({ "output": { "stopped": stopped } }),
                 format!("Stopped {stopped} timer(s)"),
+            )
+        }
+        "list_open_windows" => {
+            let windows = sage_windows::list_open_windows();
+            let count = windows.len();
+            (json!({ "output": windows }), format!("Observed {count} window(s)"))
+        }
+        "get_screen_info" => {
+            let metrics = sage_windows::get_screen_metrics();
+            let (title, proc_name) = sage_windows::get_active_window_summary();
+            let summary = format!(
+                "{}x{}, cursor ({},{})",
+                metrics.virtual_width, metrics.virtual_height, metrics.cursor_x, metrics.cursor_y
+            );
+            (
+                json!({
+                    "output": {
+                        "metrics": metrics,
+                        "activeWindowTitle": title,
+                        "activeProcessName": proc_name
+                    }
+                }),
+                summary,
             )
         }
         "highlight" => {
@@ -152,14 +276,17 @@ fn execute_live_tool(
             let ny = args["norm_y"].as_f64().unwrap_or(0.25) as f32;
             let nw = args["norm_w"].as_f64().unwrap_or(0.2) as f32;
             let nh = args["norm_h"].as_f64().unwrap_or(0.1) as f32;
+            let m = sage_windows::get_screen_metrics();
+            let sw = m.primary_width.max(1) as f32;
+            let sh = m.primary_height.max(1) as f32;
             let ann = Annotation {
                 id: sage_core::new_id("ann"),
                 kind: AnnotationKind::Rect,
                 monitor_id: "primary".to_string(),
-                x: nx.clamp(0.0, 1.0) * 1920.0,
-                y: ny.clamp(0.0, 1.0) * 1080.0,
-                width: nw.clamp(0.01, 1.0) * 1920.0,
-                height: nh.clamp(0.01, 1.0) * 1080.0,
+                x: nx.clamp(0.0, 1.0) * sw,
+                y: ny.clamp(0.0, 1.0) * sh,
+                width: nw.clamp(0.01, 1.0) * sw,
+                height: nh.clamp(0.01, 1.0) * sh,
                 stroke_width: 3.0,
                 corner_radius: 8.0,
                 color: state
@@ -190,6 +317,106 @@ fn execute_live_tool(
                 json!({ "output": { "ok": true, "label": label } }),
                 format!("Highlight: {label}"),
             )
+        }
+        "focus_window" => {
+            let query = args["query"].as_str().unwrap_or("").to_string();
+            let res = state
+                .cua
+                .lock()
+                .expect("cua lock")
+                .execute_action(&CuaAction::FocusWindow { query, hwnd: None }, 0, false);
+            let _ = app.emit("sage:state-changed", ());
+            (json!({ "output": res }), res.summary.clone())
+        }
+        "cua_click" => {
+            let x = args["x"].as_i64().unwrap_or(0) as i32;
+            let y = args["y"].as_i64().unwrap_or(0) as i32;
+            let button = args["button"].as_str().unwrap_or("left").to_string();
+            let res = state
+                .cua
+                .lock()
+                .expect("cua lock")
+                .execute_action(&CuaAction::Click { x, y, button }, 0, false);
+            (json!({ "output": res }), res.summary.clone())
+        }
+        "cua_drag" => {
+            let from_x = args["from_x"].as_i64().unwrap_or(0) as i32;
+            let from_y = args["from_y"].as_i64().unwrap_or(0) as i32;
+            let to_x = args["to_x"].as_i64().unwrap_or(0) as i32;
+            let to_y = args["to_y"].as_i64().unwrap_or(0) as i32;
+            let res = state.cua.lock().expect("cua lock").execute_action(
+                &CuaAction::Drag { from_x, from_y, to_x, to_y },
+                0,
+                false,
+            );
+            (json!({ "output": res }), res.summary.clone())
+        }
+        "cua_scroll" => {
+            let delta_y = args["delta_y"].as_i64().unwrap_or(-3) as i32;
+            let x = args["x"].as_i64().map(|v| v as i32);
+            let y = args["y"].as_i64().map(|v| v as i32);
+            let res = state
+                .cua
+                .lock()
+                .expect("cua lock")
+                .execute_action(&CuaAction::Scroll { delta_y, x, y }, 0, false);
+            (json!({ "output": res }), res.summary.clone())
+        }
+        "cua_type_text" => {
+            let text = args["text"].as_str().unwrap_or("").to_string();
+            let res = state
+                .cua
+                .lock()
+                .expect("cua lock")
+                .execute_action(&CuaAction::TypeText { text }, 0, false);
+            (json!({ "output": res }), res.summary.clone())
+        }
+        "cua_press_keys" => {
+            let keys: Vec<String> = args["keys"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                .unwrap_or_default();
+            let res = state
+                .cua
+                .lock()
+                .expect("cua lock")
+                .execute_action(&CuaAction::PressKeys { keys }, 0, false);
+            (json!({ "output": res }), res.summary.clone())
+        }
+        "open_application" => {
+            let name = args["name"].as_str().unwrap_or("");
+            let aliases = state.store.list_app_aliases().unwrap_or_default();
+            let catalog = sage_windows::discover_apps(&aliases);
+            let res = sage_windows::resolve_app_launch(name, &catalog);
+            if res.status == "found" && !res.matches.is_empty() {
+                match sage_windows::open_path_or_uri(&res.matches[0].path) {
+                    Ok(_) => {
+                        let msg = format!("Launched {}", res.matches[0].name);
+                        (json!({ "output": { "ok": true, "app": res.matches[0] } }), msg)
+                    }
+                    Err(e) => (json!({ "error": e }), format!("Launch error: {e}")),
+                }
+            } else {
+                (json!({ "output": res }), res.message.clone())
+            }
+        }
+        "open_website" => {
+            let target = args["target"].as_str().unwrap_or("");
+            let aliases = state.settings.lock().expect("settings lock").site_aliases.clone();
+            match sage_tools::resolve_website_url(target, &aliases) {
+                Ok(url) => match sage_windows::open_path_or_uri(&url) {
+                    Ok(m) => (json!({ "output": { "ok": true, "url": url } }), m),
+                    Err(e) => (json!({ "error": e }), e),
+                },
+                Err(e) => (json!({ "error": e.to_string() }), e.to_string()),
+            }
+        }
+        "media_control" => {
+            let action = args["action"].as_str().unwrap_or("");
+            match sage_windows::media_control_action(action, None) {
+                Ok(m) => (json!({ "output": { "ok": true, "message": m } }), m),
+                Err(e) => (json!({ "error": e }), e),
+            }
         }
         other => (
             json!({ "error": format!("Unsupported tool: {other}") }),
@@ -231,7 +458,7 @@ pub async fn start_live_session(
             sys_prompt.push_str(&format!("\n\nWorkspace context ({workspace}):\n- {}", mems.join("\n- ")));
         }
     }
-    sys_prompt.push_str("\n\nYou are Sage, a concise real-time Windows 11 desktop voice assistant. When the user shares their screen, analyze the live JPEG frames clearly and concisely. Keep spoken answers natural and brief unless asked for detail.");
+    sys_prompt.push_str("\n\nYou are Sage, a concise real-time Windows 11 desktop voice assistant running in Default unified mode (Observe, Guide, and Execute tools are all available together). You can start normal timers, stopwatches, Pomodoro timers, and 20-20-20 eye-care timers, control floating timer pills, inspect open windows, highlight regions, focus apps, click, drag, scroll, type text (never passwords), and press keyboard shortcuts. When the user shares their screen, analyze the live JPEG frames clearly and concisely. Keep spoken answers natural and brief unless asked for detail.");
 
     *state.voice_state.lock().expect("voice lock") = VoiceState::Thinking;
     *state.last_error.lock().expect("err lock") = None;
@@ -284,6 +511,7 @@ pub async fn start_live_session(
             setup_mode: setup_mode.clone(),
         },
     );
+    refresh_tray_menu(&app, &state);
     let _ = app.emit("sage:state-changed", ());
 
     let (mut ws_sink, mut ws_stream) = sess.ws.split();
@@ -377,6 +605,7 @@ pub async fn start_live_session(
             }
         }
         emit_live(&task_app, LiveEventPayload::Closed { reason: close_reason });
+        refresh_tray_menu(&task_app, &task_state);
         let _ = task_app.emit("sage:state-changed", ());
     });
 
@@ -515,5 +744,6 @@ pub fn stop_live_session(app: &AppHandle, state: &Arc<AppState>) {
         }
     }
     *state.voice_state.lock().expect("voice lock") = VoiceState::Ready;
+    refresh_tray_menu(app, state);
     let _ = app.emit("sage:state-changed", ());
 }

@@ -3,44 +3,23 @@
 mod blackout;
 mod commands;
 mod live;
+mod pills;
 mod state;
+mod tray;
 
 use sage_focus::EyeCarePhase;
 use state::AppState;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tauri::{
-    menu::{Menu, MenuItem, PredefinedMenuItem},
-    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent,
-};
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+use tauri::{Emitter, Manager, WindowEvent};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
-/// Creates or reveals the frameless transparent floating compact bar without putting
-/// query strings inside `WebviewUrl::App` (which breaks embedded asset lookup on Windows WebView2).
-pub fn open_compact_window(app: &AppHandle) -> Result<(), String> {
-    if let Some(win) = app.get_webview_window("compact") {
-        let _ = win.show();
-        let _ = win.unminimize();
-        let _ = win.set_focus();
-        return Ok(());
-    }
-    let url = WebviewUrl::App("index.html".into());
-    WebviewWindowBuilder::new(app, "compact", url)
-        .title("Sage Control")
-        .initialization_script("window.__SAGE_VIEW__ = 'compact';")
-        .inner_size(600.0, 76.0)
-        .min_inner_size(420.0, 64.0)
-        .always_on_top(true)
-        .decorations(false)
-        .transparent(true)
-        .shadow(false)
-        .resizable(false)
-        .skip_taskbar(true)
-        .center()
-        .build()
-        .map_err(|e| e.to_string())?;
-    Ok(())
+fn matches_combo(pressed: &Shortcut, combo: &str) -> bool {
+    combo
+        .trim()
+        .parse::<Shortcut>()
+        .map(|s| s == *pressed)
+        .unwrap_or(false)
 }
 
 fn main() {
@@ -78,27 +57,31 @@ fn main() {
                     if event.state() != ShortcutState::Pressed {
                         return;
                     }
-                    let state = app.state::<Arc<AppState>>();
+                    let state = app.state::<Arc<AppState>>().inner().clone();
                     let sc = state.settings.lock().expect("settings lock").shortcuts.clone();
-                    let pressed = shortcut.to_string().to_lowercase();
+
                     // Ignore normal Sage shortcuts during an active strict eye-care blackout.
                     if state.is_eye_care_blackout() {
                         return;
                     }
-                    if pressed == sc.emergency_stop.to_lowercase() || pressed.contains("end") {
+
+                    if matches_combo(shortcut, &sc.emergency_stop) {
                         let _ = state.emergency_stop_all();
+                        tray::refresh_tray_menu(app, &state);
                         let _ = app.emit("sage:state-changed", ());
-                    } else if pressed == sc.summon.to_lowercase()
-                        || (sc.legacy_alt_j && pressed == "alt+j")
+                    } else if matches_combo(shortcut, &sc.voice_toggle)
+                        || (sc.legacy_alt_j && matches_combo(shortcut, "Alt+J"))
                     {
-                        let _ = open_compact_window(app);
-                    } else if pressed == sc.screen_picker.to_lowercase() {
+                        tray::trigger_voice_toggle(app, &state);
+                    } else if matches_combo(shortcut, &sc.summon) {
+                        let _ = pills::open_compact_window(app, true);
+                    } else if matches_combo(shortcut, &sc.screen_picker) {
                         if let Some(win) = app.get_webview_window("main") {
                             let _ = win.show();
                             let _ = win.set_focus();
                             let _ = app.emit("sage:navigate", "chat");
                         }
-                    } else if pressed == sc.push_to_talk.to_lowercase() {
+                    } else if matches_combo(shortcut, &sc.push_to_talk) {
                         let _ = state.audio.lock().expect("audio lock").start_ptt();
                         let _ = app.emit("sage:state-changed", ());
                     }
@@ -115,152 +98,31 @@ fn main() {
                 }
             }
 
-            // Build system tray menu matching SAGE.md Section 1.
-            let show_item = MenuItem::with_id(app, "show", "Show Sage", true, None::<&str>)?;
-            let compact_item = MenuItem::with_id(app, "compact", "Compact control", true, None::<&str>)?;
-            let mute_item = MenuItem::with_id(app, "mute", "Mute / Unmute mic", true, None::<&str>)?;
-            let stop_ctrl_item = MenuItem::with_id(app, "stop_control", "Stop control", true, None::<&str>)?;
-            let stop_share_item = MenuItem::with_id(app, "stop_sharing", "Stop sharing", true, None::<&str>)?;
-            let timers_item = MenuItem::with_id(app, "timers", "Timers", true, None::<&str>)?;
-            let widgets_item = MenuItem::with_id(app, "widgets", "Widgets", true, None::<&str>)?;
-            let unlock_item = MenuItem::with_id(app, "unlock_panels", "Unlock panels", true, None::<&str>)?;
-            let settings_item = MenuItem::with_id(app, "settings", "Settings", true, None::<&str>)?;
-            let sep = PredefinedMenuItem::separator(app)?;
-            let quit_item = MenuItem::with_id(app, "quit", "Quit Sage", true, None::<&str>)?;
-
-            let menu = Menu::with_items(
-                app,
-                &[
-                    &show_item,
-                    &compact_item,
-                    &mute_item,
-                    &stop_ctrl_item,
-                    &stop_share_item,
-                    &timers_item,
-                    &widgets_item,
-                    &unlock_item,
-                    &settings_item,
-                    &sep,
-                    &quit_item,
-                ],
-            )?;
-
-            let mut tray = TrayIconBuilder::new()
-                .menu(&menu)
-                .tooltip("Sage — Smart Agent for Guidance and Execution")
-                .show_menu_on_left_click(false)
-                .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    } = event
-                    {
-                        let app = tray.app_handle();
-                        let state = app.state::<Arc<AppState>>();
-                        if state.is_eye_care_blackout() {
-                            return;
-                        }
-                        if let Some(win) = app.get_webview_window("main") {
-                            if win.is_visible().unwrap_or(false) {
-                                let _ = win.hide();
-                            } else {
-                                let _ = win.show();
-                                let _ = win.unminimize();
-                                let _ = win.set_focus();
-                            }
-                        }
-                    }
-                })
-                .on_menu_event(|app, event| {
-                    let state = app.state::<Arc<AppState>>();
-                    if state.is_eye_care_blackout() && event.id.as_ref() != "quit" {
-                        return;
-                    }
-                    match event.id.as_ref() {
-                        "show" => {
-                            if let Some(win) = app.get_webview_window("main") {
-                                let _ = win.show();
-                                let _ = win.unminimize();
-                                let _ = win.set_focus();
-                            }
-                        }
-                        "compact" => {
-                            let _ = open_compact_window(app);
-                        }
-                        "mute" => {
-                            let next_muted = {
-                                let mut audio = state.audio.lock().expect("audio lock");
-                                let m = !audio.muted;
-                                audio.set_muted(m);
-                                m
-                            };
-                            if next_muted {
-                                if let Some(handle) = state.live.lock().expect("live lock").clone() {
-                                    let _ = handle.tx.try_send(live::LiveOutgoing::AudioStreamEnd);
-                                }
-                            }
-                            let _ = app.emit("sage:state-changed", ());
-                        }
-                        "stop_control" => {
-                            let _ = state.emergency_stop_all();
-                            let _ = app.emit("sage:state-changed", ());
-                        }
-                        "stop_sharing" => {
-                            let mut share = state.share.lock().expect("share lock");
-                            let mut q = state.frame_queue.lock().expect("q lock");
-                            share.stop("tray", &mut q);
-                            drop(q);
-                            drop(share);
-                            let _ = app.emit("sage:state-changed", ());
-                        }
-                        "timers" | "widgets" | "settings" => {
-                            if let Some(win) = app.get_webview_window("main") {
-                                let _ = win.show();
-                                let _ = win.set_focus();
-                                let _ = app.emit("sage:navigate", event.id.as_ref());
-                            }
-                        }
-                        "unlock_panels" => {
-                            if let Ok(widgets) = state.store.list_widgets() {
-                                for mut w in widgets {
-                                    w.window.click_through = false;
-                                    w.window.locked = false;
-                                    let _ = state.store.save_widget(&w);
-                                    if let Some(win) = app.get_webview_window(&format!("widget-{}", w.id)) {
-                                        let _ = win.set_ignore_cursor_events(false);
-                                    }
-                                }
-                            }
-                            let _ = app.emit("sage:widgets-changed", ());
-                            let _ = app.emit("sage:state-changed", ());
-                        }
-                        "quit" => {
-                            app.exit(0);
-                        }
-                        _ => {}
-                    }
-                });
-
-            if let Some(icon) = app.default_window_icon() {
-                tray = tray.icon(icon.clone());
-            }
-            let _ = tray.build(app)?;
+            // Build the single system tray icon with rich dynamic timer controls.
+            tray::setup_tray(app, &app_state)?;
 
             // Register configured global shortcuts gracefully (conflict never crashes startup).
             let sc = app_state.settings.lock().expect("settings lock").shortcuts.clone();
-            let mut bindings = vec![
-                ("summon", sc.summon.as_str()),
-                ("push_to_talk", sc.push_to_talk.as_str()),
-                ("screen_picker", sc.screen_picker.as_str()),
-                ("emergency_stop", sc.emergency_stop.as_str()),
+            let mut bindings: Vec<(&str, String)> = vec![
+                ("voice_toggle", sc.voice_toggle.clone()),
+                ("summon", sc.summon.clone()),
+                ("push_to_talk", sc.push_to_talk.clone()),
+                ("screen_picker", sc.screen_picker.clone()),
+                ("emergency_stop", sc.emergency_stop.clone()),
             ];
-            if sc.legacy_alt_j {
-                bindings.push(("legacy_alt_j", "Alt+J"));
+            if sc.legacy_alt_j && !sc.voice_toggle.eq_ignore_ascii_case("Alt+J") {
+                bindings.push(("legacy_alt_j", "Alt+J".to_string()));
             }
             let mut sc_map = app_state.shortcut_status.lock().expect("sc lock");
             for (name, combo) in bindings {
-                match app.global_shortcut().register(combo) {
+                let parsed = match combo.trim().parse::<Shortcut>() {
+                    Ok(s) => s,
+                    Err(e) => {
+                        sc_map.insert(name.to_string(), format!("Invalid ({combo}): {e}"));
+                        continue;
+                    }
+                };
+                match app.global_shortcut().register(parsed) {
                     Ok(()) => {
                         sc_map.insert(name.to_string(), format!("Registered ({combo})"));
                     }
@@ -272,12 +134,16 @@ fn main() {
             }
             drop(sc_map);
 
+            // Sync floating timer pills on startup if eye care is already enabled.
+            pills::sync_timer_pills_async(handle.clone(), Arc::clone(&app_state));
+
             // Spawn monotonic Rust scheduler loop independent of web UI, network, or model.
             let tick_state = Arc::clone(&app_state);
             let tick_handle = handle.clone();
             tauri::async_runtime::spawn(async move {
                 let mut last = Instant::now();
                 let mut last_phase = EyeCarePhase::Disabled;
+                let mut last_tray_sig = String::new();
                 loop {
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     let delta = last.elapsed().as_secs().max(1);
@@ -308,6 +174,7 @@ fn main() {
                             .expect("focus lock")
                             .set_eye_care_coverage(covered);
                         let _ = tick_handle.emit("sage:state-changed", ());
+                        pills::sync_timer_pills_async(tick_handle.clone(), Arc::clone(&tick_state));
                     }
 
                     // Transition OUT of strict blackout only after full uninterrupted coverage.
@@ -323,14 +190,25 @@ fn main() {
                             }
                         }
                         let _ = tick_handle.emit("sage:state-changed", ());
+                        pills::sync_timer_pills_async(tick_handle.clone(), Arc::clone(&tick_state));
                     }
 
                     last_phase = phase;
                     if !events.is_empty() {
                         let _ = tick_handle.emit("sage:timer-events", &events);
+                        pills::sync_timer_pills_async(tick_handle.clone(), Arc::clone(&tick_state));
                     }
+
                     let snap = tick_state.focus.lock().expect("focus lock").snapshot();
                     let _ = tick_handle.emit("sage:focus-tick", &snap);
+
+                    // Tooltip updates freely without dismissing an open Windows context menu.
+                    tray::update_tray_tooltip(&tick_handle, &tick_state);
+                    let sig = tray::tray_menu_signature(&tick_state);
+                    if sig != last_tray_sig {
+                        last_tray_sig = sig;
+                        tray::refresh_tray_menu(&tick_handle, &tick_state);
+                    }
                 }
             });
 
@@ -370,6 +248,12 @@ fn main() {
             commands::start_stopwatch,
             commands::start_pomodoro,
             commands::manage_timer,
+            commands::dismiss_timer,
+            commands::pause_all_timers,
+            commands::resume_all_timers,
+            commands::set_timer_pills_hidden,
+            commands::set_eye_care_pill_hidden,
+            commands::reset_eye_care,
             commands::stop_all_timers,
             commands::set_strict_eye_care,
             commands::list_widgets,
@@ -399,6 +283,13 @@ fn main() {
             commands::apply_annotation_op,
             commands::set_control_mode,
             commands::cua_self_test,
+            commands::cua_list_windows,
+            commands::cua_screen_info,
+            commands::cua_focus_window,
+            commands::cua_execute,
+            commands::cua_grant_app,
+            commands::cua_clear_grant,
+            commands::trigger_voice_toggle,
             commands::start_sharing_metadata,
             commands::stop_sharing,
             commands::set_audio_muted,

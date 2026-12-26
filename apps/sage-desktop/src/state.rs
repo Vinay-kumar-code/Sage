@@ -45,6 +45,7 @@ impl AppState {
         focus.eye_care.interval_secs = settings.focus.eye_care_interval_secs;
         focus.eye_care.break_secs = settings.focus.eye_care_break_secs;
         focus.eye_care.warning_secs = settings.focus.eye_care_warning_secs;
+        focus.pills_hidden = settings.focus.timer_pills_hidden;
         let _ = focus.set_eye_care_enabled(settings.focus.strict_eye_care_enabled);
 
         let policy = PolicyEngine::new(
@@ -151,11 +152,6 @@ impl AppState {
     }
 
     pub fn set_control_mode(&self, mode: ControlMode) {
-        let mut cua = self.cua.lock().expect("cua lock");
-        cua.mode = mode;
-        if mode != ControlMode::Execute {
-            cua.grant = None;
-            cua.status.target_app = None;
-        }
+        self.cua.lock().expect("cua lock").set_mode(mode);
     }
 }

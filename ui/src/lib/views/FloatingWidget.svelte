@@ -137,11 +137,13 @@
     display: flex;
     flex-direction: column;
     gap: 8px;
-    padding: 10px 12px;
-    border-radius: 14px;
-    border: 1px solid var(--sage-accent-border);
-    background: color-mix(in srgb, var(--bg-elevated) 95%, transparent);
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.36);
+    padding: 11px 13px;
+    border-radius: 18px;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    background: rgba(12, 18, 22, 0.80);
+    backdrop-filter: blur(26px) saturate(180%);
+    -webkit-backdrop-filter: blur(26px) saturate(180%);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.44), inset 0 1px 0 rgba(255, 255, 255, 0.15);
     overflow: hidden;
   }
   .panel-head {

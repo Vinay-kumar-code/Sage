@@ -7,10 +7,10 @@
     runtime: RuntimeSnapshot;
     focus: FocusSnapshot;
     muted: boolean;
+    onToggleLive: () => void;
     onToggleMute: () => void;
-    onStopLive: () => void;
     onStopSharing: () => void;
-    onStop: () => void;
+    onTogglePills: () => void;
     onOpenMain: () => void;
     onClose: () => void;
   }
@@ -19,57 +19,99 @@
     runtime,
     focus,
     muted,
+    onToggleLive,
     onToggleMute,
-    onStopLive,
     onStopSharing,
-    onStop,
+    onTogglePills,
     onOpenMain,
     onClose
   }: Props = $props();
 
   let activeTimer = $derived(focus.timers.find((t) => t.state === 'running') ?? null);
-  let stateLabel = $derived(
+  let statusText = $derived(
     runtime.liveActive
       ? muted
         ? 'Muted'
         : runtime.voiceState === 'speaking'
           ? 'Speaking'
-          : 'Listening'
-      : runtime.voiceState
+          : 'Live'
+      : activeTimer
+        ? formatDuration(activeTimer.kind === 'stopwatch' ? activeTimer.elapsedSecs : activeTimer.remainingSecs)
+        : 'Alt+J'
+  );
+  let hasTimers = $derived(
+    focus.timers.some((t) => t.state === 'running' || t.state === 'paused') || focus.eyeCare.enabled
   );
 </script>
 
 <div class="bar-root">
-  <div class="compact-bar" data-tauri-drag-region>
-    <div class="left" data-tauri-drag-region>
-      <span class="dot" class:live={runtime.liveActive && !muted} class:speaking={runtime.voiceState === 'speaking'}></span>
-      <strong class="brand" data-tauri-drag-region>SAGE</strong>
-      <span class="badge" class:badge-accent={runtime.liveActive} data-tauri-drag-region>{stateLabel}</span>
-      {#if activeTimer}
-        <span class="badge mono" data-tauri-drag-region>
-          {formatDuration(activeTimer.kind === 'stopwatch' ? activeTimer.elapsedSecs : activeTimer.remainingSecs)}
-        </span>
-      {:else if runtime.sharingActive}
-        <span class="badge badge-warn" data-tauri-drag-region>Sharing</span>
-      {/if}
+  <div class="compact-pill" class:is-live={runtime.liveActive} data-tauri-drag-region>
+    <div class="drag-cluster" data-tauri-drag-region title="Drag to reposition · Alt+J toggles voice">
+      <span
+        class="orb"
+        class:live={runtime.liveActive && !muted}
+        class:speaking={runtime.voiceState === 'speaking'}
+        class:sharing={runtime.sharingActive}
+        data-tauri-drag-region
+      ></span>
+      <span class="status mono tabular" class:accent={runtime.liveActive || Boolean(activeTimer)} data-tauri-drag-region>
+        {statusText}
+      </span>
     </div>
 
-    <div class="actions">
-      <button class="btn btn-sm icon-btn" onclick={onToggleMute} title={muted ? 'Unmute microphone' : 'Mute microphone'}>
-        {muted ? 'Unmute' : 'Mute'}
+    <div class="controls">
+      <button
+        class="icon-btn voice-btn"
+        class:active={runtime.liveActive}
+        onclick={onToggleLive}
+        title={runtime.liveActive ? 'End voice session (Alt+J)' : 'Start Gemini Live voice (Alt+J)'}
+        aria-label={runtime.liveActive ? 'End voice session' : 'Start voice session'}
+      >
+        <Icon name={runtime.liveActive ? 'stop' : 'mic'} size={13} />
       </button>
-      {#if runtime.sharingActive}
-        <button class="btn btn-sm btn-danger" onclick={onStopSharing} title="Stop screen sharing">Stop share</button>
-      {/if}
+
       {#if runtime.liveActive}
-        <button class="btn btn-sm btn-danger" onclick={onStopLive} title="End Gemini Live">End Live</button>
-      {:else if runtime.controlMode === 'execute' || runtime.emergencyStopped}
-        <button class="btn btn-sm btn-danger" onclick={onStop} title="Emergency stop">Stop</button>
+        <button
+          class="icon-btn"
+          class:warn={muted}
+          onclick={onToggleMute}
+          title={muted ? 'Unmute microphone' : 'Mute microphone'}
+          aria-label={muted ? 'Unmute microphone' : 'Mute microphone'}
+        >
+          <Icon name={muted ? 'mic-off' : 'mic'} size={13} />
+        </button>
       {/if}
-      <button class="btn btn-sm btn-primary" onclick={onOpenMain}>
-        <Icon name="chat" size={13} /> Chat
+
+      {#if runtime.sharingActive}
+        <button
+          class="icon-btn danger"
+          onclick={onStopSharing}
+          title="Stop screen sharing"
+          aria-label="Stop screen sharing"
+        >
+          <Icon name="screen" size={13} />
+        </button>
+      {/if}
+
+      {#if hasTimers}
+        <button
+          class="icon-btn"
+          class:dim={focus.pillsHidden}
+          onclick={onTogglePills}
+          title={focus.pillsHidden ? 'Show timer pills' : 'Hide timer pills'}
+          aria-label={focus.pillsHidden ? 'Show timer pills' : 'Hide timer pills'}
+        >
+          <Icon name={focus.pillsHidden ? 'eye-off' : 'timer'} size={13} />
+        </button>
+      {/if}
+
+      <button class="icon-btn" onclick={onOpenMain} title="Open Sage workspace" aria-label="Open Sage">
+        <Icon name="chat" size={13} />
       </button>
-      <button class="close-btn" onclick={onClose} aria-label="Close compact bar" title="Close compact bar">×</button>
+
+      <button class="icon-btn close" onclick={onClose} title="Hide compact bar" aria-label="Close compact bar">
+        <Icon name="x" size={12} />
+      </button>
     </div>
   </div>
 </div>
@@ -78,84 +120,161 @@
   .bar-root {
     width: 100%;
     height: 100vh;
-    padding: 6px;
+    padding: 4px;
     display: flex;
     align-items: center;
+    justify-content: center;
     background: transparent;
   }
-  .compact-bar {
+
+  .compact-pill {
     width: 100%;
-    min-height: 56px;
+    height: 44px;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
-    padding: 8px 12px 8px 14px;
-    border-radius: 16px;
-    border: 1px solid var(--sage-accent-border);
-    background: color-mix(in srgb, var(--bg-elevated) 95%, transparent);
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.38);
+    gap: 8px;
+    padding: 4px 6px 4px 12px;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    background: rgba(12, 18, 22, 0.80);
+    backdrop-filter: blur(26px) saturate(185%);
+    -webkit-backdrop-filter: blur(26px) saturate(185%);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.16);
     user-select: none;
+    overflow: hidden;
   }
-  .left {
+
+  .compact-pill.is-live {
+    border-color: var(--sage-accent-border);
+    box-shadow:
+      0 8px 24px rgba(0, 0, 0, 0.42),
+      0 0 18px rgba(var(--sage-accent-rgb), 0.28),
+      inset 0 1px 0 rgba(255, 255, 255, 0.20);
+  }
+
+  .drag-cluster {
     display: flex;
     align-items: center;
     gap: 8px;
     min-width: 0;
     flex: 1;
     cursor: grab;
+    padding: 2px 0;
   }
-  .left:active {
+
+  .drag-cluster:active {
     cursor: grabbing;
   }
-  .brand {
-    letter-spacing: 0.1em;
-    font-size: 13px;
-  }
-  .actions {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex-shrink: 0;
-  }
-  .icon-btn {
-    white-space: nowrap;
-  }
-  .close-btn {
-    width: 26px;
-    height: 26px;
-    border-radius: 999px;
-    border: 1px solid transparent;
-    background: transparent;
-    color: var(--text-muted);
-    font-size: 18px;
-    line-height: 1;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    padding: 0;
-  }
-  .close-btn:hover {
-    background: var(--bg-hover);
-    color: var(--text);
-  }
-  .dot {
+
+  .orb {
     width: 10px;
     height: 10px;
     border-radius: 50%;
     flex-shrink: 0;
     background: var(--sage-accent);
+    box-shadow: 0 0 8px rgba(var(--sage-accent-rgb), 0.65);
   }
-  .dot.live {
-    box-shadow: 0 0 0 4px var(--sage-accent-soft), 0 0 12px var(--sage-accent-focus);
-    animation: pulse 1.6s ease-in-out infinite;
+
+  .orb.live {
+    animation: orbPulse 1.5s ease-in-out infinite;
+    box-shadow: 0 0 0 3px var(--sage-accent-soft), 0 0 14px var(--sage-accent);
   }
-  .dot.speaking {
-    box-shadow: 0 0 0 6px var(--sage-accent-soft), 0 0 16px var(--sage-accent);
-    animation: pulse 0.8s ease-in-out infinite;
+
+  .orb.speaking {
+    animation: orbPulse 0.72s ease-in-out infinite;
+    box-shadow: 0 0 0 5px var(--sage-accent-soft), 0 0 18px var(--sage-accent);
   }
-  @keyframes pulse {
+
+  .orb.sharing {
+    outline: 1.5px solid var(--warn);
+    outline-offset: 2px;
+  }
+
+  .status {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-muted);
+    letter-spacing: 0.02em;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .status.accent {
+    color: var(--sage-accent);
+  }
+
+  .controls {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    flex-shrink: 0;
+  }
+
+  .icon-btn {
+    width: 29px;
+    height: 29px;
+    padding: 0;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    background: rgba(255, 255, 255, 0.07);
+    color: #eef5f4;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: background 120ms ease, border-color 120ms ease, transform 120ms ease;
+  }
+
+  .icon-btn:hover {
+    background: rgba(255, 255, 255, 0.16);
+    border-color: var(--sage-accent-border);
+    transform: scale(1.05);
+  }
+
+  .voice-btn {
+    background: rgba(var(--sage-accent-rgb), 0.22);
+    border-color: var(--sage-accent-border);
+    color: var(--sage-accent);
+  }
+
+  .voice-btn.active {
+    background: rgba(242, 114, 114, 0.24);
+    border-color: rgba(242, 114, 114, 0.55);
+    color: var(--danger);
+  }
+
+  .icon-btn.warn {
+    background: var(--warn-soft);
+    border-color: rgba(244, 190, 88, 0.5);
+    color: var(--warn);
+  }
+
+  .icon-btn.danger {
+    background: var(--danger-soft);
+    border-color: rgba(242, 114, 114, 0.5);
+    color: var(--danger);
+  }
+
+  .icon-btn.dim {
+    opacity: 0.55;
+  }
+
+  .icon-btn.close {
+    width: 24px;
+    height: 24px;
+    background: transparent;
+    border-color: transparent;
+    color: rgba(235, 244, 242, 0.58);
+  }
+
+  .icon-btn.close:hover {
+    background: rgba(255, 255, 255, 0.12);
+    color: #ffffff;
+  }
+
+  @keyframes orbPulse {
     0%, 100% { transform: scale(1); opacity: 1; }
-    50% { transform: scale(1.22); opacity: 0.82; }
+    50% { transform: scale(1.24); opacity: 0.82; }
   }
 </style>

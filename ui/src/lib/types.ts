@@ -1,5 +1,5 @@
 export type ThemeMode = 'dark' | 'light' | 'high_contrast';
-export type ControlMode = 'observe' | 'guide' | 'execute';
+export type ControlMode = 'default' | 'observe' | 'guide' | 'execute';
 export type ProviderRoute = 'gemini_live';
 export type ToolPermissionMode = 'automatic' | 'ask' | 'disabled';
 
@@ -19,6 +19,7 @@ export interface ThemePalette {
 
 export interface ShortcutBindings {
   summon: string;
+  voiceToggle: string;
   pushToTalk: string;
   screenPicker: string;
   emergencyStop: string;
@@ -86,6 +87,7 @@ export interface FocusSettings {
   eyeCareWarningSecs: number;
   pomodoroFocusMins: number;
   pomodoroBreakMins: number;
+  timerPillsHidden: boolean;
   healthAlertsEnabled: boolean;
   batteryLowPct: number;
   batteryFullPct: number;
@@ -169,6 +171,7 @@ export interface EyeCareState {
   blackoutCoveredSecs: number;
   coverageVerified: boolean;
   lockedOrAsleep: boolean;
+  pillHidden: boolean;
   completedBreaks: number;
   interruptedBreaks: number;
 }
@@ -176,6 +179,39 @@ export interface EyeCareState {
 export interface FocusSnapshot {
   timers: TimerEntry[];
   eyeCare: EyeCareState;
+  pillsHidden: boolean;
+}
+
+export interface WindowInfo {
+  hwnd: number;
+  title: string;
+  processName: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  isForeground: boolean;
+}
+
+export interface ScreenMetrics {
+  virtualX: number;
+  virtualY: number;
+  virtualWidth: number;
+  virtualHeight: number;
+  primaryWidth: number;
+  primaryHeight: number;
+  cursorX: number;
+  cursorY: number;
+}
+
+export interface CuaExecutionResult {
+  ok: boolean;
+  outcome: string;
+  summary: string;
+  foregroundWindow: string | null;
+  foregroundProcess: string | null;
+  cursorX: number;
+  cursorY: number;
 }
 
 export interface ChatMessage {
@@ -384,10 +420,14 @@ export interface BootstrapPayload {
     driverKind: string;
     connected: boolean;
     version: string;
+    mode: ControlMode;
     supportedActions: string[];
     targetApp: string | null;
+    activeWindowTitle: string | null;
+    activeProcessName: string | null;
     lastSelfTest: string | null;
     lastSelfTestOk: boolean;
+    lastSelfTestMessage: string;
   };
   shortcuts: Record<string, string>;
   toolDescriptors: { name: string; category: string; description: string; cloudRequired: boolean }[];
