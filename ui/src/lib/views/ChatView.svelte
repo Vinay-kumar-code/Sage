@@ -3,6 +3,8 @@
     ApprovalRequest,
     ChatMessage,
     ControlMode,
+    DictationRecord,
+    DictationStats,
     MemoryEntry
   } from '../types';
   import Icon from '../components/Icon.svelte';
@@ -11,8 +13,15 @@
     shortcuts: import('../types').ShortcutBindings;
     dictation: import('../types').DictationStatus;
     dictating: boolean;
+    dictations: DictationRecord[];
+    dictationStats: DictationStats;
     onDictate: () => void;
+    onTranslate: () => void;
     onCancelDictation: () => void;
+    onSearchDictations: (query: string) => void;
+    onDeleteDictation: (id: string) => void;
+    onClearDictations: () => void;
+    onExportDictations: () => void;
     onInspect: () => void;
     messages: ChatMessage[];
     workspace: string;
@@ -46,7 +55,9 @@
   }
 
   let {
-    shortcuts, dictation, dictating, onDictate, onCancelDictation, onInspect,
+    shortcuts, dictation, dictating, dictations, dictationStats,
+    onDictate, onTranslate, onCancelDictation, onSearchDictations,
+    onDeleteDictation, onClearDictations, onExportDictations, onInspect,
     messages,
     workspace,
     privateMode,
@@ -82,6 +93,8 @@
   let historyIdx = $state(-1);
   let showTools = $state(false);
   let showContext = $state(false);
+  let showDictHistory = $state(false);
+  let dictSearch = $state('');
   let editDrafts: Record<string, string> = $state({});
 
   function submit() {
@@ -162,6 +175,19 @@
         <Icon name={dictating ? 'stop' : 'dictate'} size={14}/>
         {dictating ? 'Finish' : 'Dictate'}
       </button>
+      {#if !dictating}
+        <button class="btn btn-sm btn-pill"
+          onclick={onTranslate} disabled={localOnly || liveActive || liveConnecting || dictation.phase === 'processing'}
+          title={'Live translate · ' + shortcuts.translateDictation}>
+          <Icon name="globe" size={13}/> Translate
+        </button>
+      {/if}
+      <button class={['btn btn-sm btn-pill', { 'btn-primary': showDictHistory }]}
+        onclick={() => { showDictHistory = !showDictHistory; if (showDictHistory) onSearchDictations(dictSearch); }}
+        title="Dictation history and stats">
+        <Icon name="history" size={13}/>
+        {dictationStats.totalRecords > 0 ? dictationStats.totalRecords : 'History'}
+      </button>
       {#if liveActive || micMuted}
         <button class={['btn btn-sm btn-pill', { 'btn-danger': micMuted }]} onclick={onToggleMute}>
           <Icon name={micMuted ? 'mic-off' : 'mic'} size={13} />
@@ -204,6 +230,56 @@
         {/if}
       </div>
       {#if dictation.preview}<div class="dict-text">{dictation.preview}</div>{/if}
+    </section>
+  {/if}
+
+  {#if showDictHistory}
+    <section class="card dict-history">
+      <div class="row-wrap" style="justify-content:space-between;">
+        <div class="row-wrap" style="gap:8px;">
+          <strong>Dictation History</strong>
+          <span class="badge badge-accent">{dictationStats.totalRecords} clips · {dictationStats.totalWords} words</span>
+          {#if dictationStats.avgWpm > 0}<span class="badge">{dictationStats.avgWpm} WPM avg</span>{/if}
+          <span class="badge">{dictationStats.insertedCount} inserted</span>
+        </div>
+        <div class="row-wrap">
+          <button class="btn btn-sm" onclick={onExportDictations} disabled={dictations.length === 0}>Export JSON</button>
+          <button class="btn btn-sm btn-danger" onclick={onClearDictations} disabled={dictations.length === 0}>Clear all</button>
+          <button class="btn btn-sm" onclick={() => (showDictHistory = false)}>Close</button>
+        </div>
+      </div>
+      <div class="row">
+        <input
+          class="input"
+          placeholder="Search transcripts (literal text)…"
+          bind:value={dictSearch}
+          oninput={() => onSearchDictations(dictSearch)}
+        />
+      </div>
+      <div class="dict-list">
+        {#if dictations.length === 0}
+          <div class="subtle" style="padding:10px 4px;">No saved transcripts yet. Press {shortcuts.dictation} to dictate or {shortcuts.translateDictation} to translate.</div>
+        {:else}
+          {#each dictations as item (item.id)}
+            <article class="dict-item">
+              <div class="row-wrap" style="justify-content:space-between; font-size:11.5px;">
+                <div class="row-wrap" style="gap:6px;">
+                  <span class="badge">{item.mode.toUpperCase()}{item.targetLang ? ` → ${item.targetLang}` : ''}</span>
+                  <span class="subtle">{new Date(item.createdAt).toLocaleString()}</span>
+                  <span class="subtle">{item.wordCount} words · {(item.durationMs / 1000).toFixed(1)}s</span>
+                  <span class="badge">{item.inserted ? 'Inserted' : 'Saved'}</span>
+                </div>
+                <div class="row-wrap" style="gap:4px;">
+                  <button class="btn btn-sm" onclick={() => copyText(item.text)}>Copy</button>
+                  <button class="btn btn-sm" onclick={() => { draft = item.text; showDictHistory = false; }}>Use</button>
+                  <button class="btn btn-sm btn-danger" onclick={() => onDeleteDictation(item.id)}>Delete</button>
+                </div>
+              </div>
+              <div class="dict-item-body">{item.text}</div>
+            </article>
+          {/each}
+        {/if}
+      </div>
     </section>
   {/if}
 
@@ -392,6 +468,10 @@
   .transcript { border-color: var(--sage-accent-border); background: linear-gradient(105deg,var(--sage-accent-soft),var(--bg-panel)); padding: 12px 16px; }
   .transcript strong { flex:1; }
   .dict-text { margin-top:8px; line-height:1.6; white-space:pre-wrap; overflow:auto; max-height:120px; overflow-wrap:anywhere; user-select:text; }
+  .dict-history { max-height: 290px; display: flex; flex-direction: column; gap: 10px; padding: 12px 14px; border-color: var(--sage-accent-border); }
+  .dict-list { overflow-y: auto; display: flex; flex-direction: column; gap: 8px; max-height: 185px; padding-right: 4px; }
+  .dict-item { padding: 9px 11px; background: var(--bg-panel); border: 1px solid var(--border); border-radius: 12px; display: flex; flex-direction: column; gap: 6px; }
+  .dict-item-body { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12.8px; line-height: 1.5; user-select: text; }
 
   .chat-shell { display: flex; flex-direction: column; flex:1; min-height:0; gap: 12px; }
   .chat-head { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; padding: 11px 14px; }

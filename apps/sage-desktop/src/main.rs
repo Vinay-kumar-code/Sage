@@ -25,11 +25,12 @@ fn matches_combo(pressed: &Shortcut, combo: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn bindings(sc: &sage_core::ShortcutBindings) -> [(&'static str, &str); 6] {
+fn bindings(sc: &sage_core::ShortcutBindings) -> [(&'static str, &str); 7] {
     [
         ("summon", &sc.summon),
         ("voice_toggle", &sc.voice_toggle),
         ("dictation", &sc.dictation),
+        ("translate_dictation", &sc.translate_dictation),
         ("push_to_talk", &sc.push_to_talk),
         ("screen_picker", &sc.screen_picker),
         ("emergency_stop", &sc.emergency_stop),
@@ -123,6 +124,8 @@ fn main() {
                         tray::toggle_bar(app);
                     } else if matches_combo(shortcut, &sc.dictation) {
                         tray::dictate(app, &state);
+                    } else if matches_combo(shortcut, &sc.translate_dictation) {
+                        tray::translate(app, &state);
                     } else if matches_combo(shortcut, &sc.screen_picker) {
                         tray::request_vision(app, "toggle");
                     } else if matches_combo(shortcut, &sc.push_to_talk) {
@@ -159,6 +162,10 @@ fn main() {
                 let mut was_stopped = false;
                 let mut last_phase = EyeCarePhase::Disabled;
                 let mut last_tray_sig = String::new();
+                let mut last_health_check = Instant::now();
+                let mut high_cpu_streak: u32 = 0;
+                let mut health_cooldowns: std::collections::HashMap<&'static str, Instant> =
+                    std::collections::HashMap::new();
                 loop {
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     let delta = last.elapsed().as_secs().max(1);
@@ -260,6 +267,71 @@ fn main() {
                     if sig != last_tray_sig {
                         last_tray_sig = sig;
                         tray::refresh_tray_menu(&tick_handle, &tick_state);
+                    }
+
+                    // Periodic 60s system health monitor (battery, RAM, sustained CPU).
+                    if last_health_check.elapsed() >= Duration::from_secs(60) {
+                        last_health_check = Instant::now();
+                        let focus_cfg = tick_state.settings.lock().unwrap().focus.clone();
+                        if focus_cfg.health_alerts_enabled
+                            && !tick_state.is_eye_care_blackout()
+                            && !(focus_cfg.quiet_hours_enabled
+                                && in_quiet_hours(
+                                    &focus_cfg.quiet_hours_start,
+                                    &focus_cfg.quiet_hours_end,
+                                    chrono::Local::now(),
+                                ))
+                        {
+                            let snap = sage_windows::sample_system_status();
+                            let mut alerts: Vec<(&'static str, String, u64)> = Vec::new();
+                            if let (Some(pct), Some(charging)) =
+                                (snap.battery_pct, snap.battery_charging)
+                            {
+                                if !charging && pct <= focus_cfg.battery_low_pct {
+                                    alerts.push((
+                                        "low_battery",
+                                        format!("Low battery: {pct}% remaining. Plug in your charger."),
+                                        900,
+                                    ));
+                                } else if charging && pct >= focus_cfg.battery_full_pct {
+                                    alerts.push((
+                                        "full_battery",
+                                        format!("Battery charged to {pct}%. You can unplug."),
+                                        1800,
+                                    ));
+                                }
+                            }
+                            if snap.ram_usage_pct >= focus_cfg.high_ram_pct as f32 {
+                                alerts.push((
+                                    "high_ram",
+                                    format!("High RAM usage: {:.0}%.", snap.ram_usage_pct),
+                                    900,
+                                ));
+                            }
+                            if snap.cpu_usage_pct >= focus_cfg.high_cpu_pct as f32 {
+                                high_cpu_streak += 1;
+                                if high_cpu_streak >= 3 {
+                                    alerts.push((
+                                        "high_cpu",
+                                        format!("Sustained high CPU usage: {:.0}%.", snap.cpu_usage_pct),
+                                        900,
+                                    ));
+                                }
+                            } else {
+                                high_cpu_streak = 0;
+                            }
+                            for (key, msg, cd) in alerts {
+                                let ready = health_cooldowns
+                                    .get(key)
+                                    .map(|t| t.elapsed() >= Duration::from_secs(cd))
+                                    .unwrap_or(true);
+                                if ready {
+                                    health_cooldowns.insert(key, Instant::now());
+                                    let _ = tick_handle.emit_to("main", "sage:notice", &msg);
+                                    let _ = sage_windows::notify_message("Sage · System Health", &msg);
+                                }
+                            }
+                        }
                     }
                 }
             });
@@ -371,11 +443,59 @@ fn main() {
             commands::control_eye_care,
             dictation::dictation_audio,
             dictation::toggle_dictation,
+            dictation::toggle_translate,
             dictation::cancel_dictation,
             dictation::dictation_status,
+            commands::list_dictations,
+            commands::delete_dictation,
+            commands::clear_dictations,
+            commands::dictation_stats,
+            commands::export_dictations,
+            commands::copy_text_clipboard,
+            commands::take_screenshot,
+            commands::generate_image,
             commands::export_profile,
             commands::open_local_path,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Sage");
+}
+
+fn parse_hh_mm(value: &str) -> Option<u32> {
+    let (h, m) = value.trim().split_once(':')?;
+    let h: u32 = h.parse().ok()?;
+    let m: u32 = m.parse().ok()?;
+    (h < 24 && m < 60).then_some(h * 60 + m)
+}
+
+fn in_quiet_hours(start: &str, end: &str, now: chrono::DateTime<chrono::Local>) -> bool {
+    use chrono::Timelike;
+    let (Some(s), Some(e)) = (parse_hh_mm(start), parse_hh_mm(end)) else {
+        return false;
+    };
+    let cur = now.hour() * 60 + now.minute();
+    if s == e {
+        return false;
+    }
+    if s < e {
+        cur >= s && cur < e
+    } else {
+        cur >= s || cur < e
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    #[test]
+    fn quiet_hours_handles_overnight_windows() {
+        let late = chrono::Local.with_ymd_and_hms(2026, 12, 27, 23, 15, 0).unwrap();
+        let noon = chrono::Local.with_ymd_and_hms(2026, 12, 27, 12, 0, 0).unwrap();
+        assert!(in_quiet_hours("22:00", "07:00", late));
+        assert!(!in_quiet_hours("22:00", "07:00", noon));
+        assert!(in_quiet_hours("09:00", "17:00", noon));
+        assert!(!in_quiet_hours("09:00", "17:00", late));
+    }
 }

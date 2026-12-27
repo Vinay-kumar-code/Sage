@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use tauri::{AppHandle, LogicalPosition, Manager, WebviewUrl, WebviewWindowBuilder};
 
-const COMPACT_W: f64 = 368.0;
+const COMPACT_W: f64 = 404.0;
 const COMPACT_H: f64 = 52.0;
 const PILL_W: f64 = 248.0;
 const PILL_H: f64 = 46.0;

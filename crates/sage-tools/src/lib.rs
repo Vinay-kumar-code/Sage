@@ -59,6 +59,8 @@ pub fn builtin_tool_descriptors() -> Vec<ToolDescriptor> {
         t("list_directory", "Files", "List approved folder with types and sizes.", false),
         t("read_text_file", "Files", "Read bounded UTF-8 file from approved folder.", false),
         t("save_note", "Files", "Idempotent Markdown note append with undo.", false),
+        t("take_screenshot", "Vision", "Capture primary screen and save PNG locally.", false),
+        t("generate_image", "Media", "Generate an image with Gemini and save PNG locally.", true),
         t("world_clock", "Local MCP", "Compare two named IANA time zones.", false),
         t("top_processes", "Local MCP", "Top N processes ordered by memory.", false),
         t("network_summary", "Local MCP", "Local host and interface summary.", false),
@@ -460,6 +462,99 @@ pub fn mcp_format_json(raw: &str) -> Result<serde_json::Value, ToolError> {
     let formatted = serde_json::to_string_pretty(&parsed)
         .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
     Ok(json!({ "formatted": formatted }))
+}
+
+/// Generates an image using the Gemini Developer API (`generateContent` with `IMAGE` modality)
+/// and writes it into `<output_dir>/Images`. Keeps the API key in the `x-goog-api-key` header.
+pub async fn generate_image_gemini(
+    api_key: &str,
+    prompt: &str,
+    output_dir: &Path,
+    local_only: bool,
+) -> Result<serde_json::Value, ToolError> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+
+    if local_only {
+        return Err(ToolError::LocalOnlyBlocked(
+            "Image generation blocked in Offline mode.".into(),
+        ));
+    }
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() {
+        return Err(ToolError::InvalidInput("Image prompt is empty.".into()));
+    }
+    if api_key.trim().is_empty() {
+        return Err(ToolError::InvalidInput(
+            "Save a Gemini API key in Connections first.".into(),
+        ));
+    }
+    let client = http_client()?;
+    let body = json!({
+        "contents": [{ "parts": [{ "text": trimmed }] }],
+        "generationConfig": { "responseModalities": ["IMAGE", "TEXT"] }
+    });
+    let mut last_err = String::from("No image model returned image bytes.");
+    for model in ["gemini-2.5-flash-image", "gemini-2.0-flash-exp-image-generation"] {
+        let url = format!(
+            "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        );
+        let resp = match client
+            .post(&url)
+            .header("x-goog-api-key", api_key.trim())
+            .json(&body)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = e.to_string();
+                continue;
+            }
+        };
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let err_txt = resp.text().await.unwrap_or_default();
+            last_err = format!("{model} returned HTTP {status}: {}", err_txt.chars().take(180).collect::<String>());
+            continue;
+        }
+        let val: serde_json::Value = resp.json().await?;
+        let parts = val["candidates"][0]["content"]["parts"].as_array();
+        if let Some(parts) = parts {
+            for part in parts {
+                let inline = part.get("inlineData").or_else(|| part.get("inline_data"));
+                if let Some(b64) = inline.and_then(|d| d["data"].as_str()) {
+                    let bytes = STANDARD
+                        .decode(b64)
+                        .map_err(|e| ToolError::InvalidInput(format!("Invalid image data: {e}")))?;
+                    let mime = inline
+                        .and_then(|d| d["mimeType"].as_str().or_else(|| d["mime_type"].as_str()))
+                        .unwrap_or("image/png");
+                    let ext = if mime.contains("jpeg") || mime.contains("jpg") {
+                        "jpg"
+                    } else if mime.contains("webp") {
+                        "webp"
+                    } else {
+                        "png"
+                    };
+                    let images_dir = output_dir.join("Images");
+                    std::fs::create_dir_all(&images_dir)?;
+                    let out_path = images_dir.join(format!(
+                        "sage_img_{}.{ext}",
+                        Local::now().format("%Y%m%d_%H%M%S")
+                    ));
+                    std::fs::write(&out_path, &bytes)?;
+                    return Ok(json!({
+                        "ok": true,
+                        "model": model,
+                        "path": out_path.to_string_lossy(),
+                        "bytes": bytes.len(),
+                        "mimeType": mime,
+                    }));
+                }
+            }
+        }
+    }
+    Err(ToolError::InvalidInput(last_err))
 }
 
 pub fn validate_power_action(action: &str) -> Result<(), String> {

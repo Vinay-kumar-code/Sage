@@ -91,6 +91,7 @@ pub struct ShortcutBindings {
     pub screen_picker: String,
     pub emergency_stop: String,
     pub dictation: String,
+    pub translate_dictation: String,
 }
 
 impl Default for ShortcutBindings {
@@ -102,6 +103,7 @@ impl Default for ShortcutBindings {
             screen_picker: "Ctrl+Alt+G".to_string(),
             emergency_stop: "Ctrl+Alt+End".to_string(),
             dictation: "Ctrl+Alt+D".into(),
+            translate_dictation: "Ctrl+Alt+T".into(),
         }
     }
 }
@@ -144,6 +146,8 @@ pub struct VoiceSettings {
     pub vocabulary: Vec<String>,
     pub verbatim: bool,
     pub auto_insert: bool,
+    pub copy_to_clipboard: bool,
+    pub paste_multiline: bool,
     pub silence_ms: u32,
     pub speak_completions: bool,
     pub enabled: bool,
@@ -172,6 +176,8 @@ impl Default for VoiceSettings {
             vocabulary: vec![],
             verbatim: false,
             auto_insert: true,
+            copy_to_clipboard: true,
+            paste_multiline: true,
             silence_ms: 0,
             speak_completions: false,
             wake_sensitivity: 0.55,

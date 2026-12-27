@@ -16,6 +16,8 @@
     ControlMode,
     CuaExecutionResult,
     DictationStatus,
+    DictationRecord,
+    DictationStats,
     FocusSnapshot,
     HermesRunRecord,
     KeyStatus,
@@ -109,8 +111,8 @@
 
   let settings: AppSettings = $state({
     appearance: { accentColor: '#58B994', themeMode: 'dark', followWindowsAccent: false, reducedMotion: false, recentColors: ['#58B994', '#3B82F6', '#E07A5F', '#A78BFA'] },
-    shortcuts: { summon: 'Ctrl+Alt+Space', voiceToggle: 'Ctrl+Alt+J', pushToTalk: 'Ctrl+Alt+V', screenPicker: 'Ctrl+Alt+G', emergencyStop: 'Ctrl+Alt+End', dictation: 'Ctrl+Alt+D' },
-    voice: { dictationModel: 'gemini-3.5-transcribe-live', translationModel: 'gemini-3.5-live-translate-preview', translateTo: '', dictationLanguages: [], vocabulary: [], verbatim: false, autoInsert: true, silenceMs: 0, speakCompletions: false, enabled: true, wakeWordEnabled: false, wakeSensitivity: 0.55, noiseCalibration: 0.4, echoSuppression: true, language: 'en-US', voiceName: 'Puck', speechSpeed: 1, chimeEnabled: true, inputDevice: null, muted: false, recognitionMode: 'local' },
+    shortcuts: { summon: 'Ctrl+Alt+Space', voiceToggle: 'Ctrl+Alt+J', pushToTalk: 'Ctrl+Alt+V', screenPicker: 'Ctrl+Alt+G', emergencyStop: 'Ctrl+Alt+End', dictation: 'Ctrl+Alt+D', translateDictation: 'Ctrl+Alt+T' },
+    voice: { dictationModel: 'gemini-3.5-transcribe-live', translationModel: 'gemini-3.5-live-translate-preview', translateTo: '', dictationLanguages: [], vocabulary: [], verbatim: false, autoInsert: true, copyToClipboard: true, pasteMultiline: true, silenceMs: 0, speakCompletions: false, enabled: true, wakeWordEnabled: false, wakeSensitivity: 0.55, noiseCalibration: 0.4, echoSuppression: true, language: 'en-US', voiceName: 'Puck', speechSpeed: 1, chimeEnabled: true, inputDevice: null, muted: false, recognitionMode: 'local' },
     providers: { activeRoute: 'gemini_live', localOnly: false, geminiLiveModel: 'gemini-4-live', geminiLiveApiVersion: 'auto', hermesBaseUrl: '', hermesProfile: 'default', hermesModel: null },
     focus: { strictEyeCareEnabled: false, eyeCareIntervalSecs: 1200, eyeCareBreakSecs: 20, eyeCareWarningSecs: 15, pomodoroFocusMins: 25, pomodoroBreakMins: 5, timerPillsHidden: false, healthAlertsEnabled: true, batteryLowPct: 20, batteryFullPct: 95, highRamPct: 90, highCpuPct: 92, quietHoursEnabled: false, quietHoursStart: '22:00', quietHoursEnd: '07:00', timerChimeEnabled: true, spokenAlertsEnabled: false },
     launchAtSignIn: false,
@@ -175,6 +177,8 @@
   let mcpServers: McpServerConfig[] = $state([]);
   let builtinTools: McpToolInfo[] = $state([]);
   let hermesRuns: HermesRunRecord[] = $state([]);
+  let dictations: DictationRecord[] = $state([]);
+  let dictationStats: DictationStats = $state({ totalRecords: 0, totalWords: 0, totalDurationMs: 0, avgWpm: 0, insertedCount: 0 });
   let shortcutsStatus: Record<string, string> = $state({});
   let audioAssets: BootstrapPayload['audio']['assets'] = $state([]);
   let cuaStatus: BootstrapPayload['cua'] = $state({
@@ -298,16 +302,20 @@
 
     const requestedPrivate = privateMode;
     const requestedSession = sessionId;
-    const [cat, bTools, mems, msgs] = await Promise.all([
+    const [cat, bTools, mems, msgs, dicts, dStats] = await Promise.all([
       invokeCmd<{ entries: WindowsSettingEntry[]; report: SettingsCoverageReport }>('get_settings_catalog'),
       invokeCmd<McpToolInfo[]>('list_builtin_mcp_tools'),
       invokeCmd<MemoryEntry[]>('list_memories', { workspace: settings.activeWorkspace, query: null }),
-      invokeCmd<ChatMessage[]>('get_messages', { sessionId, privateMode })
+      invokeCmd<ChatMessage[]>('get_messages', { sessionId, privateMode }),
+      invokeCmd<DictationRecord[]>('list_dictations', { query: null, limit: 200 }),
+      invokeCmd<DictationStats>('dictation_stats')
     ]);
     settingsCatalog = cat.entries;
     coverage = cat.report;
     builtinTools = bTools;
     memories = mems;
+    dictations = dicts;
+    dictationStats = dStats;
     if (privateMode !== requestedPrivate || sessionId !== requestedSession) return;
     const transient = messages.filter(m => m.id.startsWith('live_') && m.sessionId === sessionId);
     messages = [...msgs, ...transient];
@@ -336,27 +344,54 @@
     }
   }
 
-  function chime(done: boolean) {
+  function chime(kind: string) {
     try {
       const audio = new AudioContext();
-      for (const [i, frequency] of (done ? [660, 880] : [880, 660]).entries()) {
+      const seq: number[] =
+        kind === 'dict_start' ? [520, 780]
+        : kind === 'dict_stop' ? [780, 520]
+        : kind === 'dict_done' ? [600, 900]
+        : kind === 'dict_error' ? [340, 250]
+        : kind === 'done' ? [660, 880]
+        : [880, 660];
+      const step = kind.startsWith('dict_') ? 0.08 : 0.15;
+      const dur = kind.startsWith('dict_') ? 0.11 : 0.34;
+      for (const [i, frequency] of seq.entries()) {
         const tone = audio.createOscillator();
         const gain = audio.createGain();
-        const t = audio.currentTime + i * 0.15;
+        const t = audio.currentTime + i * step;
         tone.frequency.value = frequency;
         gain.gain.setValueAtTime(0.001, t);
-        gain.gain.exponentialRampToValueAtTime(0.08, t + 0.015);
-        gain.gain.exponentialRampToValueAtTime(0.001, t + 0.32);
+        gain.gain.exponentialRampToValueAtTime(0.075, t + 0.015);
+        gain.gain.exponentialRampToValueAtTime(0.001, t + Math.max(0.04, dur - 0.02));
         tone.connect(gain).connect(audio.destination);
         tone.start(t);
-        tone.stop(t + 0.34);
+        tone.stop(t + dur);
       }
       window.setTimeout(() => audio.close(), 800);
-    } catch { /* Eye care runs independently of sound availability. */ }
+    } catch { /* Core flows run independently of sound availability. */ }
+  }
+
+  async function refreshDictations(query = '') {
+    if (!isTauri()) return;
+    const [list, stats] = await Promise.all([
+      invokeCmd<DictationRecord[]>('list_dictations', { query: query.trim() || null, limit: 200 }),
+      invokeCmd<DictationStats>('dictation_stats')
+    ]);
+    dictations = list;
+    dictationStats = stats;
   }
 
   async function toggleDictation() {
     try { await invokeCmd('toggle_dictation'); }
+    catch (e) {
+      dictation = { phase: 'error', message: String(e), preview: '' };
+      flash(String(e));
+    }
+  }
+
+  async function toggleTranslate() {
+    try { await invokeCmd('toggle_translate'); }
     catch (e) {
       dictation = { phase: 'error', message: String(e), preview: '' };
       flash(String(e));
@@ -698,7 +733,8 @@
       if (viewMode === 'main') {
         cleanups.push(await listenEvent<string>('sage:notice', flash));
         cleanups.push(await listenEvent<HermesRunRecord>('sage:hermes', updateHermes));
-        cleanups.push(await listenEvent<string>('sage:chime', value => chime(value === 'done')));
+        cleanups.push(await listenEvent<string>('sage:chime', value => chime(value)));
+        cleanups.push(await listenEvent<void>('sage:dictations-changed', () => { refreshDictations().catch(() => {}); }));
         cleanups.push(await listenEvent<string>('sage:vision', action => {
           tab = 'chat';
           if (action === 'stop' || (action === 'toggle' && screenCtrl)) { visionRequest = ''; stopScreenSharingOnly(); }
@@ -818,6 +854,7 @@
     {dictation}
     {dictating}
     onDictate={toggleDictation}
+    onTranslate={toggleTranslate}
     {runtime}
     {focus}
     muted={micMuted}
@@ -922,9 +959,19 @@
           shortcuts={settings.shortcuts}
           {dictation}
           {dictating}
+          {dictations}
+          {dictationStats}
           memoryLimit={settings.memoryLimit}
           onDictate={toggleDictation}
+          onTranslate={toggleTranslate}
           onCancelDictation={() => invokeCmd('cancel_dictation')}
+          onSearchDictations={refreshDictations}
+          onDeleteDictation={async (id) => { await invokeCmd('delete_dictation', { id }); await refreshDictations(); }}
+          onClearDictations={async () => { await invokeCmd('clear_dictations'); await refreshDictations(); flash('Dictation history cleared.'); }}
+          onExportDictations={async () => {
+            const res = await invokeCmd<{ path: string; count: number }>('export_dictations');
+            flash(`Exported ${res.count} dictations to ${res.path}`);
+          }}
           onInspect={() => toggleScreenShare(true)}
           {messages}
           workspace={settings.activeWorkspace}
@@ -1095,6 +1142,7 @@
           {settingsCatalog}
           {coverage}
           {toolDescriptors}
+          {dictationStats}
           onPreviewAccent={previewAccent}
           onSaveSettings={saveSettings}
           onSetAutostart={async (enabled) => { await invokeCmd('set_autostart', { enabled }); settings = { ...settings, launchAtSignIn: enabled }; }}

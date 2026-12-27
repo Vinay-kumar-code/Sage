@@ -69,6 +69,17 @@ fn build_tray_menu(app: &AppHandle, state: &Arc<AppState>) -> tauri::Result<Menu
     )
     .enabled(!live_active)
     .build(app)?;
+    let translate_item = MenuItemBuilder::with_id(
+        "translate",
+        format!(
+            "{} Translate ({})",
+            if dictating { "Finish" } else { "Start" },
+            sc.translate_dictation
+        ),
+    )
+    .enabled(!live_active)
+    .build(app)?;
+    let screenshot_item = MenuItemBuilder::with_id("screenshot", "Take Screenshot").build(app)?;
     let vision_item = MenuItemBuilder::with_id(
         "vision",
         if sharing {
@@ -264,7 +275,9 @@ fn build_tray_menu(app: &AppHandle, state: &Arc<AppState>) -> tauri::Result<Menu
         .item(&compact_item)
         .item(&voice_item)
         .item(&dictate_item)
+        .item(&translate_item)
         .item(&vision_item)
+        .item(&screenshot_item)
         .item(&mute_item)
         .separator()
         .item(&timers_submenu)
@@ -396,7 +409,17 @@ pub fn request_vision(app: &AppHandle, action: &str) {
     let _ = app.emit_to("main", "sage:vision", action);
 }
 pub fn dictate(app: &AppHandle, state: &Arc<AppState>) {
-    if let Err(message) = crate::dictation::toggle(app, state) {
+    if let Err(message) = crate::dictation::toggle_mode(app, state, Some(false)) {
+        if let Some(w) = app.get_webview_window("main") {
+            let _ = w.show();
+            let _ = w.unminimize();
+        }
+        let _ = app.emit_to("main", "sage:notice", message);
+    }
+}
+
+pub fn translate(app: &AppHandle, state: &Arc<AppState>) {
+    if let Err(message) = crate::dictation::toggle_mode(app, state, Some(true)) {
         if let Some(w) = app.get_webview_window("main") {
             let _ = w.show();
             let _ = w.unminimize();
@@ -468,6 +491,15 @@ fn handle_tray_menu_event(app: &AppHandle, id: &str) {
         }
         "compact" => toggle_bar(app),
         "dictation" => dictate(app, &state),
+        "translate" => translate(app, &state),
+        "screenshot" => {
+            let dir = crate::tools::resolved_output_dir(&state).join("Screenshots");
+            let msg = match sage_windows::capture_primary_screen_png(&dir, None) {
+                Ok(v) => format!("Screenshot saved: {}", v["path"].as_str().unwrap_or("")),
+                Err(e) => e,
+            };
+            let _ = app.emit_to("main", "sage:notice", msg);
+        }
         "vision" => request_vision(
             app,
             if state.share.lock().unwrap().active {

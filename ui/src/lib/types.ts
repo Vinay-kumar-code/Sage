@@ -24,6 +24,26 @@ export interface ShortcutBindings {
   screenPicker: string;
   emergencyStop: string;
   dictation: string;
+  translateDictation: string;
+}
+
+export interface DictationRecord {
+  id: string;
+  createdAt: string;
+  text: string;
+  mode: string;
+  targetLang: string | null;
+  durationMs: number;
+  wordCount: number;
+  inserted: boolean;
+}
+
+export interface DictationStats {
+  totalRecords: number;
+  totalWords: number;
+  totalDurationMs: number;
+  avgWpm: number;
+  insertedCount: number;
 }
 
 export interface AppearanceSettings {
@@ -48,6 +68,8 @@ export interface VoiceSettings {
   vocabulary: string[];
   verbatim: boolean;
   autoInsert: boolean;
+  copyToClipboard: boolean;
+  pasteMultiline: boolean;
   silenceMs: number;
   speakCompletions: boolean;
   enabled: boolean;

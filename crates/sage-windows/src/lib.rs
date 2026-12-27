@@ -837,23 +837,181 @@ pub fn active_window() -> Option<WindowInfo> {
         .find(|window| window.is_foreground)
 }
 
-/// Use a fixed message so the toast cannot leak task content or credentials.
+pub fn clipboard_sequence_number() -> u32 {
+    #[cfg(windows)]
+    unsafe {
+        windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber()
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+#[cfg(any(windows, test))]
+fn sanitize_screenshot_stem(raw: Option<&str>) -> String {
+    let fallback = format!("screenshot_{}", chrono::Local::now().format("%Y%m%d_%H%M%S"));
+    let Some(name) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return fallback;
+    };
+    let stem = std::path::Path::new(name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let cleaned: String = stem
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(64)
+        .collect();
+    if cleaned.is_empty() {
+        fallback
+    } else {
+        cleaned
+    }
+}
+
+/// Captures the primary display directly to a PNG file using native Win32 GDI + pure-Rust PNG.
+pub fn capture_primary_screen_png(
+    out_dir: &std::path::Path,
+    filename: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    #[cfg(windows)]
+    {
+        use std::fs::{self, File};
+        use std::io::BufWriter;
+        use std::ptr::null_mut;
+        use windows_sys::Win32::Graphics::Gdi::{
+            BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
+            GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+            DIB_RGB_COLORS, SRCCOPY,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN,
+        };
+
+        fs::create_dir_all(out_dir).map_err(|e| format!("Could not create screenshot folder: {e}"))?;
+        let out_path = out_dir.join(format!("{}.png", sanitize_screenshot_stem(filename)));
+
+        let (width, height, mut pixels) = unsafe {
+            let w = GetSystemMetrics(SM_CXSCREEN).max(1);
+            let h = GetSystemMetrics(SM_CYSCREEN).max(1);
+            let screen_dc = GetDC(null_mut());
+            if screen_dc.is_null() {
+                return Err("Could not acquire screen device context.".into());
+            }
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            if mem_dc.is_null() {
+                ReleaseDC(null_mut(), screen_dc);
+                return Err("Could not create memory device context.".into());
+            }
+            let bmp = CreateCompatibleBitmap(screen_dc, w, h);
+            if bmp.is_null() {
+                DeleteDC(mem_dc);
+                ReleaseDC(null_mut(), screen_dc);
+                return Err("Could not create screenshot bitmap.".into());
+            }
+            let old = SelectObject(mem_dc, bmp);
+            let ok = BitBlt(mem_dc, 0, 0, w, h, screen_dc, 0, 0, SRCCOPY);
+            let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
+            let mut bmi: BITMAPINFO = std::mem::zeroed();
+            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = w;
+            bmi.bmiHeader.biHeight = -h; // Top-down rows.
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+            let copied = if ok != 0 {
+                GetDIBits(
+                    mem_dc,
+                    bmp,
+                    0,
+                    h as u32,
+                    buf.as_mut_ptr() as *mut _,
+                    &mut bmi,
+                    DIB_RGB_COLORS,
+                )
+            } else {
+                0
+            };
+            SelectObject(mem_dc, old);
+            DeleteObject(bmp);
+            DeleteDC(mem_dc);
+            ReleaseDC(null_mut(), screen_dc);
+            if ok == 0 || copied == 0 {
+                return Err("Windows screen capture failed (display may be locked).".into());
+            }
+            (w as u32, h as u32, buf)
+        };
+
+        for i in (0..pixels.len()).step_by(4) {
+            pixels.swap(i, i + 2); // BGRA -> RGBA
+            pixels[i + 3] = 255;
+        }
+        let file = File::create(&out_path).map_err(|e| format!("Could not write PNG: {e}"))?;
+        let mut encoder = png::Encoder::new(BufWriter::new(file), width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder
+            .write_header()
+            .map_err(|e| format!("PNG header error: {e}"))?;
+        writer
+            .write_image_data(&pixels)
+            .map_err(|e| format!("PNG write error: {e}"))?;
+        Ok(serde_json::json!({
+            "path": out_path.to_string_lossy(),
+            "width": width,
+            "height": height,
+        }))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (out_dir, filename);
+        Err("Screen capture to PNG requires Windows.".into())
+    }
+}
+
 #[cfg(windows)]
-pub fn notify_hermes(completed: bool) -> windows::core::Result<()> {
+fn xml_escape(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// Sends a native Windows toast notification using safe XML escaping.
+#[cfg(windows)]
+pub fn notify_message(title: &str, body: &str) -> windows::core::Result<()> {
     use windows::{
         core::HSTRING,
         Data::Xml::Dom::XmlDocument,
         UI::Notifications::{ToastNotification, ToastNotificationManager},
     };
+    let safe_title = xml_escape(title);
+    let safe_body = xml_escape(body);
+    let doc = XmlDocument::new()?;
+    doc.LoadXml(&HSTRING::from(format!(
+        r#"<toast><visual><binding template="ToastGeneric"><text>{safe_title}</text><text>{safe_body}</text></binding></visual><audio silent="true"/></toast>"#
+    )))?;
+    ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from("dev.sage.desktop"))?
+        .Show(&ToastNotification::CreateToastNotification(&doc)?)
+}
+
+#[cfg(not(windows))]
+pub fn notify_message(_title: &str, _body: &str) -> Result<(), String> {
+    Ok(())
+}
+
+/// Use a fixed message so the toast cannot leak task content or credentials.
+#[cfg(windows)]
+pub fn notify_hermes(completed: bool) -> windows::core::Result<()> {
     let text = if completed {
         "Hermes finished a task."
     } else {
         "A Hermes task ended. Check Tasks for details."
     };
-    let doc = XmlDocument::new()?;
-    doc.LoadXml(&HSTRING::from(format!(r#"<toast><visual><binding template="ToastGeneric"><text>Sage</text><text>{text}</text></binding></visual><audio silent="true"/></toast>"#)))?;
-    ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from("dev.sage.desktop"))?
-        .Show(&ToastNotification::CreateToastNotification(&doc)?)
+    notify_message("Sage", text)
 }
 
 #[cfg(test)]
@@ -880,5 +1038,12 @@ mod tests {
             rep.direct_count + rep.guided_count + rep.admin_required_count + rep.managed_count + rep.unavailable_count,
             rep.total_entries
         );
+    }
+
+    #[test]
+    fn screenshot_name_sanitizes_traversal_and_symbols() {
+        assert_eq!(sanitize_screenshot_stem(Some("../evil:name!.png")), "evilname");
+        assert!(sanitize_screenshot_stem(None).starts_with("screenshot_"));
+        assert!(sanitize_screenshot_stem(Some("   ")).starts_with("screenshot_"));
     }
 }

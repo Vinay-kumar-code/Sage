@@ -77,6 +77,29 @@ pub struct McpServerConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct DictationRecord {
+    pub id: String,
+    pub created_at: DateTime<Utc>,
+    pub text: String,
+    pub mode: String, // "smart" | "verbatim" | "translate"
+    pub target_lang: Option<String>,
+    pub duration_ms: u64,
+    pub word_count: usize,
+    pub inserted: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DictationStats {
+    pub total_records: usize,
+    pub total_words: usize,
+    pub total_duration_ms: u64,
+    pub avg_wpm: f32,
+    pub inserted_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct HermesRunRecord {
     pub local_request_id: String,
     pub idempotency_key: String,
@@ -268,6 +291,23 @@ impl SageStore {
             BEGIN
                 DELETE FROM tool_audit_log WHERE rowid <=
                   (SELECT rowid FROM tool_audit_log ORDER BY rowid DESC LIMIT 1 OFFSET 500);
+            END;
+
+            CREATE TABLE IF NOT EXISTS dictations (
+                id TEXT PRIMARY KEY,
+                created_at TEXT NOT NULL,
+                text TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                target_lang TEXT,
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                word_count INTEGER NOT NULL DEFAULT 0,
+                inserted INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_dictations_created_at ON dictations(created_at DESC);
+            CREATE TRIGGER IF NOT EXISTS trim_dictations AFTER INSERT ON dictations
+            BEGIN
+                DELETE FROM dictations WHERE rowid <=
+                  (SELECT rowid FROM dictations ORDER BY rowid DESC LIMIT 1 OFFSET 500);
             END;
             "#,
         )?;
@@ -828,6 +868,108 @@ impl SageStore {
         Ok(())
     }
 
+    pub fn save_dictation(&self, rec: &DictationRecord) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("store lock");
+        conn.execute(
+            "INSERT INTO dictations (id, created_at, text, mode, target_lang, duration_ms, word_count, inserted)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                rec.id,
+                rec.created_at.to_rfc3339(),
+                rec.text,
+                rec.mode,
+                rec.target_lang,
+                rec.duration_ms as i64,
+                rec.word_count as i64,
+                i32::from(rec.inserted),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_dictations(
+        &self,
+        query: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<DictationRecord>, StoreError> {
+        let conn = self.conn.lock().expect("store lock");
+        let cap = limit.clamp(1, 500) as i64;
+        let q = query.map(str::trim).unwrap_or("");
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<DictationRecord> {
+            let ts: String = r.get(1)?;
+            Ok(DictationRecord {
+                id: r.get(0)?,
+                created_at: DateTime::parse_from_rfc3339(&ts)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now()),
+                text: r.get(2)?,
+                mode: r.get(3)?,
+                target_lang: r.get(4)?,
+                duration_ms: r.get::<_, i64>(5)? as u64,
+                word_count: r.get::<_, i64>(6)? as usize,
+                inserted: r.get::<_, i32>(7)? != 0,
+            })
+        };
+        let mut out = Vec::new();
+        if q.is_empty() {
+            let mut stmt = conn.prepare(
+                "SELECT id, created_at, text, mode, target_lang, duration_ms, word_count, inserted
+                 FROM dictations ORDER BY created_at DESC, rowid DESC LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![cap], map_row)?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, created_at, text, mode, target_lang, duration_ms, word_count, inserted
+                 FROM dictations WHERE instr(lower(text), lower(?1)) > 0
+                 ORDER BY created_at DESC, rowid DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![q, cap], map_row)?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn delete_dictation(&self, id: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("store lock");
+        conn.execute("DELETE FROM dictations WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn clear_dictations(&self) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("store lock");
+        conn.execute("DELETE FROM dictations", [])?;
+        Ok(())
+    }
+
+    pub fn dictation_stats(&self) -> Result<DictationStats, StoreError> {
+        let conn = self.conn.lock().expect("store lock");
+        let (total_records, total_words, total_duration_ms, inserted_count): (i64, i64, i64, i64) =
+            conn.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(word_count), 0), COALESCE(SUM(duration_ms), 0), COALESCE(SUM(inserted), 0)
+                 FROM dictations",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
+        let avg_wpm = if total_duration_ms > 500 {
+            ((total_words as f64 / (total_duration_ms as f64 / 60_000.0)) * 10.0).round() as f32
+                / 10.0
+        } else {
+            0.0
+        };
+        Ok(DictationStats {
+            total_records: total_records as usize,
+            total_words: total_words as usize,
+            total_duration_ms: total_duration_ms as u64,
+            avg_wpm,
+            inserted_count: inserted_count as usize,
+        })
+    }
+
     pub fn list_audit(&self, limit: usize) -> Result<Vec<AuditEntry>, StoreError> {
         let conn = self.conn.lock().expect("store lock");
         let mut stmt = conn.prepare(
@@ -1079,5 +1221,45 @@ mod tests {
         store.save_idempotency("req-1", "hash-a", "{\"ok\":true}").unwrap();
         let found = store.check_idempotency("req-1").unwrap().unwrap();
         assert_eq!(found.payload_hash, "hash-a");
+    }
+
+    #[test]
+    fn dictation_history_literal_search_stats_and_trim() {
+        let store = SageStore::open_in_memory().unwrap();
+        store
+            .save_dictation(&DictationRecord {
+                id: "d1".into(),
+                created_at: Utc::now(),
+                text: "discount is 50% off_today".into(),
+                mode: "smart".into(),
+                target_lang: None,
+                duration_ms: 6000,
+                word_count: 4,
+                inserted: true,
+            })
+            .unwrap();
+        store
+            .save_dictation(&DictationRecord {
+                id: "d2".into(),
+                created_at: Utc::now(),
+                text: "hello world".into(),
+                mode: "translate".into(),
+                target_lang: Some("en".into()),
+                duration_ms: 6000,
+                word_count: 2,
+                inserted: false,
+            })
+            .unwrap();
+        assert_eq!(store.list_dictations(Some("50%"), 50).unwrap().len(), 1);
+        assert_eq!(store.list_dictations(Some("off_t"), 50).unwrap().len(), 1);
+        let stats = store.dictation_stats().unwrap();
+        assert_eq!(stats.total_records, 2);
+        assert_eq!(stats.total_words, 6);
+        assert_eq!(stats.inserted_count, 1);
+        assert!((stats.avg_wpm - 30.0).abs() < 0.1);
+        store.delete_dictation("d1").unwrap();
+        assert_eq!(store.list_dictations(None, 50).unwrap().len(), 1);
+        store.clear_dictations().unwrap();
+        assert_eq!(store.dictation_stats().unwrap().total_records, 0);
     }
 }

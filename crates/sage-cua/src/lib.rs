@@ -790,21 +790,83 @@ fn win32_press_keys(keys: &[String]) -> Result<String, String> {
     Ok(format!("Dry-run press keys: {}", keys.join("+")))
 }
 
-/// A transcript is literal text. Never turn a spoken newline into Enter/Submit.
+pub fn needs_clipboard_paste(text: &str, paste_multiline: bool) -> bool {
+    paste_multiline && (text.len() > 4000 || text.contains(['\n', '\r', '\t']))
+}
+
+/// Inserts dictated text into the original focused field.
+/// Short single-line text uses direct Win32 Unicode typing; multiline or >4,000-byte text
+/// pastes via Ctrl+V with optional automatic clipboard restore (matching FlowType safety).
 pub fn insert_dictation(
     target: sage_windows::DictationTarget,
     text: &str,
+    copy_to_clipboard: bool,
+    paste_multiline: bool,
 ) -> Result<String, String> {
-    let literal = text.replace(['\n', '\r', '\t'], " ");
+    if text.is_empty() {
+        return Err("Transcript is empty.".into());
+    }
     if !sage_windows::can_insert(target) {
         return Err("Focus changed or a modifier is held. Copy the transcript from Sage.".into());
     }
-    win32_type_text(&literal)
+
+    if needs_clipboard_paste(text, paste_multiline) {
+        let mut cb = arboard::Clipboard::new()
+            .map_err(|e| format!("Clipboard unavailable for multiline paste: {e}"))?;
+        let previous = if !copy_to_clipboard {
+            cb.get_text().ok()
+        } else {
+            None
+        };
+        cb.set_text(text.to_string())
+            .map_err(|e| format!("Could not write clipboard for paste: {e}"))?;
+        let verified = cb.get_text().ok().as_deref() == Some(text);
+        let seq = sage_windows::clipboard_sequence_number();
+        if !verified || !sage_windows::can_insert(target) {
+            if let Some(prev) = previous {
+                if sage_windows::clipboard_sequence_number() == seq {
+                    let _ = cb.set_text(prev);
+                }
+            }
+            return Err("Focus changed before paste. Text left safe without pressing Ctrl+V.".into());
+        }
+        drop(cb);
+        let pressed = win32_press_keys(&["ctrl".into(), "v".into()]);
+        if let Some(prev) = previous {
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(450));
+                if sage_windows::clipboard_sequence_number() == seq {
+                    if let Ok(mut restore_cb) = arboard::Clipboard::new() {
+                        let _ = restore_cb.set_text(prev);
+                    }
+                }
+            });
+        }
+        return pressed.map(|_| format!("Pasted {} chars via clipboard.", text.chars().count()));
+    }
+
+    let literal = text.replace(['\n', '\r', '\t'], " ");
+    let typed = win32_type_text(&literal)?;
+    if copy_to_clipboard {
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            let _ = cb.set_text(text.to_string());
+        }
+    }
+    Ok(typed)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dictation_routes_multiline_and_large_text_to_clipboard_paste() {
+        assert!(!needs_clipboard_paste("hello world", true));
+        assert!(needs_clipboard_paste("line 1\nline 2", true));
+        assert!(needs_clipboard_paste("col1\tcol2", true));
+        assert!(!needs_clipboard_paste("line 1\nline 2", false));
+        assert!(needs_clipboard_paste(&"a".repeat(4001), true));
+    }
 
     #[test]
     fn default_mode_unifies_observe_guide_and_execute() {

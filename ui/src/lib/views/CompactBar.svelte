@@ -8,6 +8,7 @@
     dictation: import('../types').DictationStatus;
     dictating: boolean;
     onDictate: () => void;
+    onTranslate: () => void;
     runtime: RuntimeSnapshot;
     focus: FocusSnapshot;
     muted: boolean;
@@ -20,7 +21,7 @@
   }
 
   let {
-    shortcuts, dictation, dictating, onDictate,
+    shortcuts, dictation, dictating, onDictate, onTranslate,
     runtime,
     focus,
     muted,
@@ -75,6 +76,12 @@
           aria-label={dictating ? 'Finish dictation' : 'Dictate'} onclick={onDictate}>
           <Icon name={dictating ? 'stop' : 'dictate'} size={15}/>
         </button>
+        {#if !dictating}
+          <button class="icon-btn" title={'Translate · ' + shortcuts.translateDictation}
+            aria-label="Translate speech" onclick={onTranslate}>
+            <Icon name="globe" size={14}/>
+          </button>
+        {/if}
       {/if}
       <button
         class={['icon-btn voice-btn', { 'active': runtime.liveActive }]}

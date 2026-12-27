@@ -2093,6 +2093,94 @@ pub fn open_local_path(path: String) -> Result<String, String> {
     open_path_or_uri(&path)
 }
 
+#[tauri::command]
+pub fn list_dictations(
+    state: State<'_, Arc<AppState>>,
+    query: Option<String>,
+    limit: Option<usize>,
+) -> Result<Vec<sage_store::DictationRecord>, String> {
+    state
+        .store
+        .list_dictations(query.as_deref(), limit.unwrap_or(200))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn delete_dictation(state: State<'_, Arc<AppState>>, id: String) -> Result<(), String> {
+    state
+        .store
+        .delete_dictation(&id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn clear_dictations(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    state.store.clear_dictations().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn dictation_stats(
+    state: State<'_, Arc<AppState>>,
+) -> Result<sage_store::DictationStats, String> {
+    state.store.dictation_stats().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn export_dictations(state: State<'_, Arc<AppState>>) -> Result<serde_json::Value, String> {
+    let records = state
+        .store
+        .list_dictations(None, 500)
+        .map_err(|e| e.to_string())?;
+    let stats = state.store.dictation_stats().map_err(|e| e.to_string())?;
+    let out_dir = crate::tools::resolved_output_dir(&state);
+    std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+    let path = out_dir.join(format!(
+        "dictations_{}.json",
+        chrono::Local::now().format("%Y%m%d_%H%M%S")
+    ));
+    let payload = serde_json::json!({
+        "exportedAt": Utc::now().to_rfc3339(),
+        "stats": stats,
+        "records": records,
+    });
+    std::fs::write(&path, serde_json::to_string_pretty(&payload).unwrap_or_default())
+        .map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({
+        "path": path.to_string_lossy(),
+        "count": records.len(),
+    }))
+}
+
+#[tauri::command]
+pub fn copy_text_clipboard(text: String) -> Result<(), String> {
+    sage_tools::write_clipboard_text(&text).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn take_screenshot(
+    state: State<'_, Arc<AppState>>,
+    filename: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let dir = crate::tools::resolved_output_dir(&state).join("Screenshots");
+    sage_windows::capture_primary_screen_png(&dir, filename.as_deref())
+}
+
+#[tauri::command]
+pub async fn generate_image(
+    state: State<'_, Arc<AppState>>,
+    prompt: String,
+) -> Result<serde_json::Value, String> {
+    let local_only = state.settings.lock().unwrap().providers.local_only;
+    let key = state
+        .store
+        .get_secret("GEMINI_API_KEY")
+        .ok_or("Save a Gemini API key in Connections first.")?;
+    let out_dir = crate::tools::resolved_output_dir(&state);
+    sage_tools::generate_image_gemini(&key, &prompt, &out_dir, local_only)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 fn format_secs(secs: u64) -> String {
     format!("{:02}:{:02}", secs / 60, secs % 60)
 }

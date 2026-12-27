@@ -79,6 +79,10 @@
     <path d="M12 2c1 4 5 6.5 5 11a5 5 0 1 1-10 0c0-2.5 1.5-4.5 2.5-6 .5 1.5 1.5 2 2 2 .2-2.5 0-5 .5-7z" />
   {:else if name === 'chevron-up'}
     <polyline points="18 15 12 9 6 15" />
+  {:else if name === 'globe'}
+    <circle cx="12" cy="12" r="9" /><path d="M3 12h18" /><path d="M12 3a14 14 0 0 1 0 18" /><path d="M12 3a14 14 0 0 0 0 18" />
+  {:else if name === 'history'}
+    <path d="M3 12a9 9 0 1 0 3-6.7L3 8" /><path d="M3 3v5h5" /><path d="M12 7v5l3 2" />
   {:else}
     <circle cx="12" cy="12" r="9" />
   {/if}

@@ -113,6 +113,72 @@ pub fn extra(state: &AppState) -> Vec<Value> {
             json!({"id":s,"request_id":s,"choice":{"type":"STRING","enum":["once","deny"]}}),
             &["id", "request_id", "choice"],
         ),
+        declaration(
+            "web_search",
+            "Search the web via DuckDuckGo for current facts, documentation, or news.",
+            json!({"query":s,"limit":{"type":"INTEGER"}}),
+            &["query"],
+        ),
+        declaration(
+            "fetch_webpage",
+            "Fetch and read clean text from an HTTP/HTTPS webpage URL.",
+            json!({"url":s,"max_chars":{"type":"INTEGER"}}),
+            &["url"],
+        ),
+        declaration(
+            "get_weather",
+            "Get current real-time weather temperature, humidity, and wind for a city.",
+            json!({"city":s}),
+            &["city"],
+        ),
+        declaration(
+            "wikipedia_summary",
+            "Fetch a concise Wikipedia summary for a topic, person, or concept.",
+            json!({"topic":s}),
+            &["topic"],
+        ),
+        declaration(
+            "read_clipboard",
+            "Read current text from the system clipboard after confirmation.",
+            json!({}),
+            &[],
+        ),
+        declaration(
+            "write_clipboard",
+            "Copy text to the system clipboard after confirmation.",
+            json!({"text":s}),
+            &["text"],
+        ),
+        declaration(
+            "list_directory",
+            "List files and subfolders inside an approved local folder.",
+            json!({"path":s}),
+            &["path"],
+        ),
+        declaration(
+            "read_text_file",
+            "Read bounded UTF-8 text from a file inside an approved local folder.",
+            json!({"path":s,"max_bytes":{"type":"INTEGER"}}),
+            &["path"],
+        ),
+        declaration(
+            "save_note",
+            "Append a Markdown note in Sage's notes folder with undo support.",
+            json!({"filename":s,"content":s}),
+            &["content"],
+        ),
+        declaration(
+            "take_screenshot",
+            "Capture the primary screen to a PNG file in Sage's output folder.",
+            json!({"filename":s}),
+            &[],
+        ),
+        declaration(
+            "generate_image",
+            "Generate an image from a descriptive prompt via Gemini and save it locally.",
+            json!({"prompt":s}),
+            &["prompt"],
+        ),
     ];
     for tool in sage_mcp::builtin_local_tools("sage-local-utilities") {
         tools.push(json!({"name":tool.name,"description":tool.description,"parameters":sage_mcp::sanitize_schema(&tool.input_schema)}))
@@ -420,6 +486,92 @@ async fn dispatch(
         "world_clock" | "top_processes" | "network_summary" | "unit_convert" | "format_json" => {
             sage_mcp::call_builtin_local_tool(name, args).map_err(|e| e.to_string())?
         }
+        "web_search" => {
+            let local_only = state.settings.lock().unwrap().providers.local_only;
+            let limit = args["limit"].as_u64().unwrap_or(5).clamp(1, 10) as usize;
+            sage_tools::web_search(arg("query"), limit, local_only)
+                .await
+                .map_err(|e| e.to_string())?
+        }
+        "fetch_webpage" => {
+            let local_only = state.settings.lock().unwrap().providers.local_only;
+            let max_chars = args["max_chars"].as_u64().unwrap_or(6000).clamp(500, 16000) as usize;
+            sage_tools::fetch_webpage(arg("url"), max_chars, local_only)
+                .await
+                .map_err(|e| e.to_string())?
+        }
+        "get_weather" => {
+            let local_only = state.settings.lock().unwrap().providers.local_only;
+            sage_tools::get_weather(arg("city"), local_only)
+                .await
+                .map_err(|e| e.to_string())?
+        }
+        "wikipedia_summary" => {
+            let local_only = state.settings.lock().unwrap().providers.local_only;
+            sage_tools::wikipedia_summary(arg("topic"), local_only)
+                .await
+                .map_err(|e| e.to_string())?
+        }
+        "read_clipboard" => {
+            let txt = sage_tools::read_clipboard_text().map_err(|e| e.to_string())?;
+            json!({"content": txt.chars().take(6000).collect::<String>(), "length": txt.len()})
+        }
+        "write_clipboard" => {
+            let txt = args["text"].as_str().unwrap_or_default();
+            sage_tools::write_clipboard_text(txt).map_err(|e| e.to_string())?;
+            json!({"ok": true, "copiedChars": txt.len()})
+        }
+        "list_directory" => {
+            let folders = allowed_folders(state);
+            let raw = arg("path");
+            let path = if raw.is_empty() {
+                std::path::PathBuf::from(folders.first().cloned().unwrap_or_default())
+            } else {
+                std::path::PathBuf::from(raw)
+            };
+            json!(sage_tools::list_directory(&path, &folders).map_err(|e| e.to_string())?)
+        }
+        "read_text_file" => {
+            let folders = allowed_folders(state);
+            let max_bytes = args["max_bytes"].as_u64().unwrap_or(16384).clamp(256, 65536) as usize;
+            sage_tools::read_text_file(std::path::Path::new(arg("path")), &folders, max_bytes)
+                .map_err(|e| e.to_string())?
+        }
+        "save_note" => {
+            let notes_dir = resolved_notes_dir(state);
+            let filename = {
+                let f = arg("filename");
+                if f.is_empty() {
+                    "SageNotes.md"
+                } else {
+                    f
+                }
+            };
+            sage_tools::save_note_append(
+                &state.store,
+                &sage_core::new_id("live_note"),
+                &notes_dir,
+                filename,
+                arg("content"),
+            )
+            .map_err(|e| e.to_string())?
+        }
+        "take_screenshot" => {
+            let dir = resolved_output_dir(state).join("Screenshots");
+            let name = (!arg("filename").is_empty()).then(|| arg("filename"));
+            sage_windows::capture_primary_screen_png(&dir, name)?
+        }
+        "generate_image" => {
+            let local_only = state.settings.lock().unwrap().providers.local_only;
+            let key = state
+                .store
+                .get_secret("GEMINI_API_KEY")
+                .ok_or("Save a Gemini API key in Connections first.")?;
+            let out_dir = resolved_output_dir(state);
+            sage_tools::generate_image_gemini(&key, arg("prompt"), &out_dir, local_only)
+                .await
+                .map_err(|e| e.to_string())?
+        }
         n if n.starts_with("mcp_") => {
             let tool = state
                 .mcp_tools
@@ -454,6 +606,35 @@ async fn dispatch(
         json!({"output":output}),
         format!("Completed {}", name.replace('_', " ")),
     ))
+}
+
+pub fn resolved_notes_dir(state: &AppState) -> std::path::PathBuf {
+    let raw = state.settings.lock().unwrap().notes_dir.clone();
+    if raw.trim().is_empty() {
+        sage_store::SageStore::default_notes_dir()
+    } else {
+        std::path::PathBuf::from(raw.trim())
+    }
+}
+
+pub fn resolved_output_dir(state: &AppState) -> std::path::PathBuf {
+    let raw = state.settings.lock().unwrap().output_dir.clone();
+    if raw.trim().is_empty() {
+        state.store.data_dir.join("Outputs")
+    } else {
+        std::path::PathBuf::from(raw.trim())
+    }
+}
+
+pub fn allowed_folders(state: &AppState) -> Vec<String> {
+    let mut folders = state.settings.lock().unwrap().approved_folders.clone();
+    let notes = resolved_notes_dir(state);
+    let outputs = resolved_output_dir(state);
+    let _ = std::fs::create_dir_all(&notes);
+    let _ = std::fs::create_dir_all(&outputs);
+    folders.push(notes.to_string_lossy().to_string());
+    folders.push(outputs.to_string_lossy().to_string());
+    folders
 }
 
 #[cfg(test)]

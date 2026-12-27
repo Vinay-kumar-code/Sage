@@ -1,6 +1,7 @@
 <script lang="ts">
   import type {
     AppSettings,
+    DictationStats,
     SettingsCoverageReport,
     ThemeMode,
     ThemePalette,
@@ -14,11 +15,72 @@
   let auditError = $state('');
   let toolFilter = $state('');
   let inputs = $state<MediaDeviceInfo[]>([]);
+  let newApprovedFolder = $state('');
+  let micTesting = $state(false);
+  let micTestLevel = $state(0);
+  let micTestMsg = $state('');
+  let micStopFn: (() => void) | null = null;
   async function devices() {
     try { inputs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'audioinput' && d.deviceId); }
     catch { inputs = []; }
   }
+  async function testMic() {
+    if (micTesting) {
+      micStopFn?.();
+      micStopFn = null;
+      micTesting = false;
+      micTestLevel = 0;
+      return;
+    }
+    micTestMsg = '';
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: settings.voice.inputDevice ? { deviceId: { exact: settings.voice.inputDevice } } : true
+      });
+      const ctx = new AudioContext();
+      const src = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      src.connect(analyser);
+      const data = new Uint8Array(analyser.frequencyBinCount);
+      micTesting = true;
+      const timer = window.setInterval(() => {
+        analyser.getByteTimeDomainData(data);
+        let sum = 0;
+        for (let i = 0; i < data.length; i++) {
+          const v = (data[i] - 128) / 128;
+          sum += v * v;
+        }
+        micTestLevel = Math.min(1, Math.sqrt(sum / data.length) * 4);
+      }, 60);
+      const stop = () => {
+        window.clearInterval(timer);
+        stream.getTracks().forEach(t => t.stop());
+        ctx.close().catch(() => {});
+        micTesting = false;
+        micTestLevel = 0;
+        micStopFn = null;
+      };
+      micStopFn = stop;
+      window.setTimeout(stop, 5000);
+    } catch (e) {
+      micTestMsg = `Microphone test failed: ${String(e)}`;
+      micTesting = false;
+    }
+  }
   const splitList = (value:string) => value.split(',').map(x => x.trim()).filter(Boolean);
+  const commonLangs = [
+    { label: 'Auto detect', code: '' },
+    { label: 'English (India)', code: 'en-IN' },
+    { label: 'English (US)', code: 'en-US' },
+    { label: 'Hindi', code: 'hi-IN' },
+    { label: 'Telugu', code: 'te-IN' },
+    { label: 'Tamil', code: 'ta-IN' },
+    { label: 'Spanish', code: 'es-ES' },
+    { label: 'French', code: 'fr-FR' },
+    { label: 'German', code: 'de-DE' },
+    { label: 'Japanese', code: 'ja-JP' }
+  ];
   interface Props {
     settings: AppSettings;
     palette: ThemePalette;
@@ -27,6 +89,7 @@
     settingsCatalog: WindowsSettingEntry[];
     coverage: SettingsCoverageReport | null;
     toolDescriptors: { name: string; category: string; description: string; cloudRequired: boolean }[];
+    dictationStats: DictationStats;
     onPreviewAccent: (hex: string, mode: ThemeMode) => void;
     onSaveSettings: (next: AppSettings) => void;
     onSetAutostart: (enabled: boolean) => void;
@@ -43,6 +106,7 @@
     settingsCatalog,
     coverage,
     toolDescriptors,
+    dictationStats,
     onPreviewAccent,
     onSaveSettings,
     onSetAutostart,
@@ -175,7 +239,8 @@
       <div class="subtle">Voice opens the bar. Dictation uses the focused app when you start it.</div>
       <label class="field">Show or hide bar<input class="input mono" bind:value={settings.shortcuts.summon}/></label>
       <label class="field">Voice assistant<input class="input mono" bind:value={settings.shortcuts.voiceToggle}/></label>
-      <label class="field">Dictate or translate<input class="input mono" bind:value={settings.shortcuts.dictation}/></label>
+      <label class="field">Dictate speech<input class="input mono" bind:value={settings.shortcuts.dictation}/></label>
+      <label class="field">Translate speech<input class="input mono" bind:value={settings.shortcuts.translateDictation}/></label>
       <button class="btn btn-sm btn-primary" onclick={() => onSaveSettings(settings)}>Apply shortcuts</button>
       {#each Object.entries(shortcutsStatus) as [k, v]}
         <div class="row" style="justify-content:space-between;">
@@ -195,8 +260,33 @@
         />
         Launch Sage at Windows sign-in (tray)
       </label>
-      <div class="subtle">Notes dir: <code class="mono">{settings.notesDir}</code></div>
+      <label class="field">Notes folder<input class="input mono" bind:value={settings.notesDir} placeholder="Default Documents/Sage/Notes"/></label>
+      <label class="field">Outputs folder (screenshots, images, exports)<input class="input mono" bind:value={settings.outputDir} placeholder="Default app data Outputs"/></label>
+      <div class="stack-sm">
+        <div class="subtle">Approved folders (for list_directory and read_text_file):</div>
+        <div class="row">
+          <input class="input mono" bind:value={newApprovedFolder} placeholder="C:\Users\You\Projects"/>
+          <button class="btn btn-sm" onclick={() => {
+            const p = newApprovedFolder.trim();
+            if (!p || settings.approvedFolders.includes(p)) return;
+            const next = { ...settings, approvedFolders: [...settings.approvedFolders, p] };
+            newApprovedFolder = '';
+            onSaveSettings(next);
+          }}>Add</button>
+        </div>
+        {#if settings.approvedFolders.length > 0}
+          <div class="row-wrap">
+            {#each settings.approvedFolders as folder}
+              <span class="badge">
+                <span class="mono">{folder}</span>
+                <button type="button" style="border:0;background:none;color:inherit;margin-left:6px;padding:0;" aria-label={`Remove ${folder}`} onclick={() => onSaveSettings({ ...settings, approvedFolders: settings.approvedFolders.filter((f) => f !== folder) })}>×</button>
+              </span>
+            {/each}
+          </div>
+        {/if}
+      </div>
       <div class="row-wrap">
+        <button class="btn btn-sm btn-primary" onclick={() => onSaveSettings(settings)}>Save storage paths</button>
         <button class="btn btn-sm" onclick={async () => (exportMsg = await onExportProfile())}>Export sanitized profile</button>
       </div>
       <h4>Power</h4>
@@ -213,15 +303,26 @@
 
   <section class="card stack-sm">
     <div class="row-wrap" style="justify-content:space-between">
-      <h3 style="margin:0">Voice & dictation</h3>
+      <div class="row-wrap" style="gap:8px;">
+        <h3 style="margin:0">Voice & dictation</h3>
+        <span class="badge badge-accent">{dictationStats.totalRecords} saved · {dictationStats.totalWords} words</span>
+      </div>
       <button class="btn btn-primary btn-sm" onclick={() => onSaveSettings(settings)}>Save voice settings</button>
     </div>
-    <div class="subtle">Gemini processes audio in the cloud. Leave translation blank for dictation. Start with {settings.shortcuts.dictation} in your editor and press it again to finish.</div>
+    <div class="subtle">Press {settings.shortcuts.dictation} to dictate or {settings.shortcuts.translateDictation} to live-translate into your target language (defaults to English). Press again to finish.</div>
     <div class="grid-2">
       <label class="field">Translate to (language code)
-        <input class="input" placeholder="Off · e.g. en, hi, te" bind:value={settings.voice.translateTo}/>
+        <input class="input" placeholder="en · e.g. en, hi, te, es" bind:value={settings.voice.translateTo}/>
       </label>
-      <label class="field">Spoken languages
+      <label class="field">Spoken language hint
+        <select class="select" value={settings.voice.dictationLanguages[0] ?? ''} onchange={(e) => {
+          const code = (e.currentTarget as HTMLSelectElement).value;
+          settings.voice.dictationLanguages = code ? [code] : [];
+        }}>
+          {#each commonLangs as l}<option value={l.code}>{l.label}</option>{/each}
+        </select>
+      </label>
+      <label class="field">Custom language codes (comma separated)
         <input class="input" placeholder="Auto · e.g. en-IN, hi-IN" value={settings.voice.dictationLanguages.join(', ')} onchange={e=>settings.voice.dictationLanguages=splitList(e.currentTarget.value)}/>
       </label>
       <label class="field">Finish after silence
@@ -234,14 +335,17 @@
       </label>
       <label class="row"><input type="checkbox" bind:checked={settings.voice.verbatim}/>Keep filler words</label>
       <label class="row"><input type="checkbox" bind:checked={settings.voice.autoInsert}/>Type into the original field when available</label>
+      <label class="row"><input type="checkbox" bind:checked={settings.voice.copyToClipboard}/>Keep transcript on clipboard</label>
+      <label class="row"><input type="checkbox" bind:checked={settings.voice.pasteMultiline}/>Preserve newlines via paste (Ctrl+V)</label>
+      <label class="row"><input type="checkbox" bind:checked={settings.voice.chimeEnabled}/>Play dictation chimes</label>
       <label class="row"><input type="checkbox" bind:checked={settings.voice.speakCompletions}/>Speak Hermes completion alerts</label>
       <label class="row"><input type="checkbox" bind:checked={settings.focus.timerChimeEnabled}/>Play eye break chimes</label>
     </div>
     <details>
       <summary>Microphone and model IDs</summary>
       <div class="stack-sm" style="padding-top:10px">
-        <div class="row">
-          <select class="select" aria-label="Microphone" bind:value={settings.voice.inputDevice}>
+        <div class="row-wrap">
+          <select class="select" style="flex:1;min-width:180px;" aria-label="Microphone" bind:value={settings.voice.inputDevice}>
             <option value={null}>System microphone</option>
             {#if settings.voice.inputDevice && !inputs.some(d=>d.deviceId===settings.voice.inputDevice)}<option value={settings.voice.inputDevice}>Saved device</option>{/if}
             {#each inputs as device, i}
@@ -249,11 +353,31 @@
             {/each}
           </select>
           <button class="btn btn-sm" onclick={devices}>Find microphones</button>
+          <button class={['btn btn-sm', { 'btn-danger': micTesting }]} onclick={testMic}>{micTesting ? 'Stop test' : 'Test mic (5s)'}</button>
         </div>
+        {#if micTesting || micTestLevel > 0}<meter min="0" max="1" value={micTestLevel} style="width:100%;" aria-label="Microphone test level"></meter>{/if}
+        {#if micTestMsg}<div class="subtle">{micTestMsg}</div>{/if}
         <label class="field">Transcription<input class="input mono" bind:value={settings.voice.dictationModel}/></label>
         <label class="field">Translation<input class="input mono" bind:value={settings.voice.translationModel}/></label>
       </div>
     </details>
+  </section>
+
+  <section class="card stack-sm">
+    <div class="row-wrap" style="justify-content:space-between">
+      <h3 style="margin:0;">System health alerts</h3>
+      <button class="btn btn-sm btn-primary" onclick={() => onSaveSettings(settings)}>Save alerts</button>
+    </div>
+    <div class="grid-2">
+      <label class="row"><input type="checkbox" bind:checked={settings.focus.healthAlertsEnabled}/>Enable battery, RAM and CPU alerts</label>
+      <label class="row"><input type="checkbox" bind:checked={settings.focus.quietHoursEnabled}/>Silence alerts during quiet hours</label>
+      <label class="field">Low battery (%)<input class="input" type="number" min="5" max="50" bind:value={settings.focus.batteryLowPct}/></label>
+      <label class="field">Full battery (%)<input class="input" type="number" min="60" max="100" bind:value={settings.focus.batteryFullPct}/></label>
+      <label class="field">High RAM (%)<input class="input" type="number" min="50" max="99" bind:value={settings.focus.highRamPct}/></label>
+      <label class="field">High CPU sustained (%)<input class="input" type="number" min="50" max="100" bind:value={settings.focus.highCpuPct}/></label>
+      <label class="field">Quiet hours start<input class="input mono" placeholder="22:00" bind:value={settings.focus.quietHoursStart}/></label>
+      <label class="field">Quiet hours end<input class="input mono" placeholder="07:00" bind:value={settings.focus.quietHoursEnd}/></label>
+    </div>
   </section>
 
   <section class="card stack-sm">
