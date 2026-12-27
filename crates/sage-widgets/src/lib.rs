@@ -211,6 +211,10 @@ pub fn default_study_panel() -> WidgetRecord {
                 id: "clock".to_string(),
                 binding: "timer.focus.remaining".to_string(),
             },
+            WidgetBlock::Timer {
+                id: "eye".to_string(),
+                binding: "timer.eyecare.remaining".to_string(),
+            },
             WidgetBlock::Checklist {
                 id: "tasks".to_string(),
                 items: vec![
@@ -233,7 +237,10 @@ pub fn default_study_panel() -> WidgetRecord {
                 value: "Questions for class".to_string(),
             },
         ],
-        grants: vec!["timer.focus.read".to_string()],
+        grants: vec![
+            "timer.focus.read".to_string(),
+            "timer.eyecare.read".to_string(),
+        ],
         updated_at: Utc::now(),
     }
 }
@@ -429,9 +436,11 @@ mod tests {
 
     #[test]
     fn clamp_keeps_widget_on_screen_after_monitor_removal() {
-        let mut w = WidgetWindow::default();
-        w.monitor = "monitor-2".to_string();
-        w.bounds_dip = [2500, 1400, 340, 280];
+        let w = WidgetWindow {
+            monitor: "monitor-2".to_string(),
+            bounds_dip: [2500, 1400, 340, 280],
+            ..WidgetWindow::default()
+        };
         let clamped = clamp_bounds_to_work_areas(
             &w,
             &[MonitorWorkArea {

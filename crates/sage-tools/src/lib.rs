@@ -462,9 +462,33 @@ pub fn mcp_format_json(raw: &str) -> Result<serde_json::Value, ToolError> {
     Ok(json!({ "formatted": formatted }))
 }
 
+pub fn validate_power_action(action: &str) -> Result<(), String> {
+    match action {
+        "lock" | "sleep" | "restart" | "shutdown" => Ok(()),
+        _ => Err("Unknown power action".into()),
+    }
+}
+pub fn get_active_window() -> serde_json::Value {
+    if let Some(window) = sage_windows::active_window() {
+        json!(window)
+    } else {
+        let (title, process) = sage_windows::get_active_window_summary();
+        json!({"title":title,"processName":process})
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn power_actions_are_an_allowlist() {
+        for name in ["lock", "sleep", "restart", "shutdown"] {
+            assert!(validate_power_action(name).is_ok())
+        }
+        for name in ["", "restart /f", "shutdown now"] {
+            assert!(validate_power_action(name).is_err())
+        }
+    }
 
     #[test]
     fn unit_convert_and_json_format_and_world_clock() {

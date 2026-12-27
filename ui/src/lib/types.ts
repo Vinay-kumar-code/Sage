@@ -23,7 +23,7 @@ export interface ShortcutBindings {
   pushToTalk: string;
   screenPicker: string;
   emergencyStop: string;
-  legacyAltJ: boolean;
+  dictation: string;
 }
 
 export interface AppearanceSettings {
@@ -34,7 +34,22 @@ export interface AppearanceSettings {
   recentColors: string[];
 }
 
+export interface DictationStatus {
+  phase: string;
+  preview: string;
+  message: string;
+}
+
 export interface VoiceSettings {
+  dictationModel: string;
+  translationModel: string;
+  translateTo: string;
+  dictationLanguages: string[];
+  vocabulary: string[];
+  verbatim: boolean;
+  autoInsert: boolean;
+  silenceMs: number;
+  speakCompletions: boolean;
   enabled: boolean;
   wakeWordEnabled: boolean;
   wakeSensitivity: number;
@@ -112,6 +127,7 @@ export interface AppSettings {
   approvedFolders: string[];
   siteAliases: Record<string, string>;
   toolPermissions: Record<string, ToolPermissionMode>;
+  memoryLimit: number;
   auditRetentionDays: number;
   activeWorkspace: string;
   assistantInstructions: string;
@@ -162,6 +178,7 @@ export interface TimerEntry {
 }
 
 export interface EyeCareState {
+  paused: boolean;
   enabled: boolean;
   phase: 'disabled' | 'counting' | 'preparing' | 'blackout' | 'restoring';
   intervalSecs: number;
@@ -342,6 +359,7 @@ export interface McpToolInfo {
 }
 
 export interface HermesRunRecord {
+  approval: { request_id: string; command?: string; description?: string; choices?: string[] } | null;
   localRequestId: string;
   idempotencyKey: string;
   remoteRunId: string | null;

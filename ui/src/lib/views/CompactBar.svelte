@@ -4,6 +4,10 @@
   import Icon from '../components/Icon.svelte';
 
   interface Props {
+    shortcuts: import('../types').ShortcutBindings;
+    dictation: import('../types').DictationStatus;
+    dictating: boolean;
+    onDictate: () => void;
     runtime: RuntimeSnapshot;
     focus: FocusSnapshot;
     muted: boolean;
@@ -16,6 +20,7 @@
   }
 
   let {
+    shortcuts, dictation, dictating, onDictate,
     runtime,
     focus,
     muted,
@@ -37,7 +42,7 @@
           : 'Live'
       : activeTimer
         ? formatDuration(activeTimer.kind === 'stopwatch' ? activeTimer.elapsedSecs : activeTimer.remainingSecs)
-        : 'Alt+J'
+        : runtime.voiceState === 'thinking' ? 'Connecting…' : 'Sage · ' + shortcuts.voiceToggle
   );
   let hasTimers = $derived(
     focus.timers.some((t) => t.state === 'running' || t.state === 'paused') || focus.eyeCare.enabled
@@ -45,35 +50,44 @@
 </script>
 
 <div class="bar-root">
-  <div class="compact-pill" class:is-live={runtime.liveActive} data-tauri-drag-region>
-    <div class="drag-cluster" data-tauri-drag-region title="Drag to reposition · Alt+J toggles voice">
+  <div class={['compact-pill', { 'is-live': runtime.liveActive || dictating }]} data-tauri-drag-region>
+    <div class="drag-cluster" data-tauri-drag-region title={"Drag to reposition · " + shortcuts.voiceToggle + " toggles voice"}>
       <span
-        class="orb"
-        class:live={runtime.liveActive && !muted}
-        class:speaking={runtime.voiceState === 'speaking'}
-        class:sharing={runtime.sharingActive}
+        class={['orb', { 'live': dictating || (runtime.liveActive && !muted), 'speaking': runtime.voiceState === 'speaking', 'sharing': runtime.sharingActive }]}
         data-tauri-drag-region
       ></span>
-      <span class="status mono tabular" class:accent={runtime.liveActive || Boolean(activeTimer)} data-tauri-drag-region>
+      {#if dictating || (!runtime.liveActive && (dictation.phase === 'error' || dictation.phase === 'done'))}
+        <div class="dict-copy" title={dictation.message} data-tauri-drag-region>
+          <strong>{dictation.message}</strong>
+          {#if dictating && dictation.preview}<span>{dictation.preview.slice(-50)}</span>{/if}
+        </div>
+      {:else}
+      <span class={['status mono tabular', { 'accent': runtime.liveActive || Boolean(activeTimer) }]} data-tauri-drag-region>
         {statusText}
       </span>
+      {/if}
     </div>
 
     <div class="controls">
+      {#if !runtime.liveActive}
+        <button class={['icon-btn', { 'active': dictating }]} disabled={dictation.phase === 'processing'}
+          title={(dictating ? 'Finish dictation · ' : 'Dictate · ') + shortcuts.dictation}
+          aria-label={dictating ? 'Finish dictation' : 'Dictate'} onclick={onDictate}>
+          <Icon name={dictating ? 'stop' : 'dictate'} size={15}/>
+        </button>
+      {/if}
       <button
-        class="icon-btn voice-btn"
-        class:active={runtime.liveActive}
+        class={['icon-btn voice-btn', { 'active': runtime.liveActive }]}
         onclick={onToggleLive}
-        title={runtime.liveActive ? 'End voice session (Alt+J)' : 'Start Gemini Live voice (Alt+J)'}
+        disabled={dictating} title={(runtime.liveActive ? 'End voice · ' : 'Start voice · ') + shortcuts.voiceToggle}
         aria-label={runtime.liveActive ? 'End voice session' : 'Start voice session'}
       >
         <Icon name={runtime.liveActive ? 'stop' : 'mic'} size={13} />
       </button>
 
-      {#if runtime.liveActive}
+      {#if runtime.liveActive || muted}
         <button
-          class="icon-btn"
-          class:warn={muted}
+          class={['icon-btn', { 'warn': muted }]}
           onclick={onToggleMute}
           title={muted ? 'Unmute microphone' : 'Mute microphone'}
           aria-label={muted ? 'Unmute microphone' : 'Mute microphone'}
@@ -95,8 +109,7 @@
 
       {#if hasTimers}
         <button
-          class="icon-btn"
-          class:dim={focus.pillsHidden}
+          class={['icon-btn', { 'dim': focus.pillsHidden }]}
           onclick={onTogglePills}
           title={focus.pillsHidden ? 'Show timer pills' : 'Hide timer pills'}
           aria-label={focus.pillsHidden ? 'Show timer pills' : 'Hide timer pills'}
@@ -117,6 +130,11 @@
 </div>
 
 <style>
+  .dict-copy { min-width:0; display:grid; gap:1px; pointer-events:none; }
+  .dict-copy strong, .dict-copy span { font-size:11px; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+  .dict-copy strong { color:var(--sage-accent); }
+  .dict-copy span { color:var(--text); text-align:left; unicode-bidi:plaintext; }
+
   .bar-root {
     width: 100%;
     height: 100vh;

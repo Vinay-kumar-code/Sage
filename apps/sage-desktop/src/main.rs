@@ -2,9 +2,12 @@
 
 mod blackout;
 mod commands;
+mod dictation;
+mod integrations;
 mod live;
 mod pills;
 mod state;
+mod tools;
 mod tray;
 
 use sage_focus::EyeCarePhase;
@@ -20,6 +23,51 @@ fn matches_combo(pressed: &Shortcut, combo: &str) -> bool {
         .parse::<Shortcut>()
         .map(|s| s == *pressed)
         .unwrap_or(false)
+}
+
+fn bindings(sc: &sage_core::ShortcutBindings) -> [(&'static str, &str); 6] {
+    [
+        ("summon", &sc.summon),
+        ("voice_toggle", &sc.voice_toggle),
+        ("dictation", &sc.dictation),
+        ("push_to_talk", &sc.push_to_talk),
+        ("screen_picker", &sc.screen_picker),
+        ("emergency_stop", &sc.emergency_stop),
+    ]
+}
+fn validate_shortcuts(sc: &sage_core::ShortcutBindings) -> Result<(), String> {
+    let mut seen = Vec::new();
+    for (name, combo) in bindings(sc) {
+        let parsed = combo
+            .trim()
+            .parse::<Shortcut>()
+            .map_err(|e| format!("Invalid shortcut for {name}: {e}"))?;
+        if !combo.contains('+') || seen.contains(&parsed) {
+            return Err(format!(
+                "Choose a unique combination with modifiers for {name}"
+            ));
+        }
+        seen.push(parsed);
+    }
+    Ok(())
+}
+fn register_shortcuts(app: &tauri::AppHandle, state: &AppState, reset: bool) {
+    let sc = state.settings.lock().unwrap().shortcuts.clone();
+    if reset {
+        let _ = app.global_shortcut().unregister_all();
+    }
+    let mut status = std::collections::HashMap::new();
+    for (name, combo) in bindings(&sc) {
+        let result = match combo.trim().parse::<Shortcut>() {
+            Ok(key) => match app.global_shortcut().register(key) {
+                Ok(()) => format!("Registered ({combo})"),
+                Err(e) => format!("Conflict ({combo}): {e}"),
+            },
+            Err(e) => format!("Invalid ({combo}): {e}"),
+        };
+        status.insert(name.to_owned(), result);
+    }
+    *state.shortcut_status.lock().unwrap() = status;
 }
 
 fn main() {
@@ -69,18 +117,14 @@ fn main() {
                         let _ = state.emergency_stop_all();
                         tray::refresh_tray_menu(app, &state);
                         let _ = app.emit("sage:state-changed", ());
-                    } else if matches_combo(shortcut, &sc.voice_toggle)
-                        || (sc.legacy_alt_j && matches_combo(shortcut, "Alt+J"))
-                    {
+                    } else if matches_combo(shortcut, &sc.voice_toggle) {
                         tray::trigger_voice_toggle(app, &state);
                     } else if matches_combo(shortcut, &sc.summon) {
-                        let _ = pills::open_compact_window(app, true);
+                        tray::toggle_bar(app);
+                    } else if matches_combo(shortcut, &sc.dictation) {
+                        tray::dictate(app, &state);
                     } else if matches_combo(shortcut, &sc.screen_picker) {
-                        if let Some(win) = app.get_webview_window("main") {
-                            let _ = win.show();
-                            let _ = win.set_focus();
-                            let _ = app.emit("sage:navigate", "chat");
-                        }
+                        tray::request_vision(app, "toggle");
                     } else if matches_combo(shortcut, &sc.push_to_talk) {
                         let _ = state.audio.lock().expect("audio lock").start_ptt();
                         let _ = app.emit("sage:state-changed", ());
@@ -101,38 +145,8 @@ fn main() {
             // Build the single system tray icon with rich dynamic timer controls.
             tray::setup_tray(app, &app_state)?;
 
-            // Register configured global shortcuts gracefully (conflict never crashes startup).
-            let sc = app_state.settings.lock().expect("settings lock").shortcuts.clone();
-            let mut bindings: Vec<(&str, String)> = vec![
-                ("voice_toggle", sc.voice_toggle.clone()),
-                ("summon", sc.summon.clone()),
-                ("push_to_talk", sc.push_to_talk.clone()),
-                ("screen_picker", sc.screen_picker.clone()),
-                ("emergency_stop", sc.emergency_stop.clone()),
-            ];
-            if sc.legacy_alt_j && !sc.voice_toggle.eq_ignore_ascii_case("Alt+J") {
-                bindings.push(("legacy_alt_j", "Alt+J".to_string()));
-            }
-            let mut sc_map = app_state.shortcut_status.lock().expect("sc lock");
-            for (name, combo) in bindings {
-                let parsed = match combo.trim().parse::<Shortcut>() {
-                    Ok(s) => s,
-                    Err(e) => {
-                        sc_map.insert(name.to_string(), format!("Invalid ({combo}): {e}"));
-                        continue;
-                    }
-                };
-                match app.global_shortcut().register(parsed) {
-                    Ok(()) => {
-                        sc_map.insert(name.to_string(), format!("Registered ({combo})"));
-                    }
-                    Err(e) => {
-                        tracing::warn!("Shortcut conflict for {name} ({combo}): {e}");
-                        sc_map.insert(name.to_string(), format!("Conflict ({combo}): {e}"));
-                    }
-                }
-            }
-            drop(sc_map);
+            register_shortcuts(&handle, &app_state, false);
+            integrations::on_start(handle.clone(), app_state.clone());
 
             // Sync floating timer pills on startup if eye care is already enabled.
             pills::sync_timer_pills_async(handle.clone(), Arc::clone(&app_state));
@@ -142,13 +156,18 @@ fn main() {
             let tick_handle = handle.clone();
             tauri::async_runtime::spawn(async move {
                 let mut last = Instant::now();
+                let mut was_stopped = false;
                 let mut last_phase = EyeCarePhase::Disabled;
                 let mut last_tray_sig = String::new();
                 loop {
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     let delta = last.elapsed().as_secs().max(1);
-                    last = Instant::now();
+                    last += Duration::from_secs(delta);
 
+                    let skip = tick_state.blackout.lock().unwrap().skip_requested();
+                    if skip && tick_state.is_eye_care_blackout() {
+                        let _ = tick_state.focus.lock().unwrap().control_eye_care("skip");
+                    }
                     let (events, phase, break_secs) = {
                         let mut focus = tick_state.focus.lock().expect("focus lock");
                         let evs = focus.tick(delta);
@@ -157,8 +176,22 @@ fn main() {
 
                     // Transition INTO strict 20-20-20 blackout.
                     if phase == EyeCarePhase::Blackout && last_phase != EyeCarePhase::Blackout {
-                        tick_state.policy.lock().expect("policy lock").strict_blackout_active = true;
+                        tick_state
+                            .policy
+                            .lock()
+                            .expect("policy lock")
+                            .strict_blackout_active = true;
+                        was_stopped = tick_state.cua.lock().unwrap().emergency_stopped;
                         let _ = tick_state.emergency_stop_all();
+                        if tick_state
+                            .settings
+                            .lock()
+                            .unwrap()
+                            .focus
+                            .timer_chime_enabled
+                        {
+                            let _ = tick_handle.emit_to("main", "sage:chime", "rest");
+                        }
                         let mut hidden = Vec::new();
                         for (label, win) in tick_handle.webview_windows() {
                             if win.is_visible().unwrap_or(false) {
@@ -173,14 +206,33 @@ fn main() {
                             .lock()
                             .expect("focus lock")
                             .set_eye_care_coverage(covered);
+                        if !covered {
+                            let _ = tick_state.focus.lock().unwrap().control_eye_care("skip");
+                        }
                         let _ = tick_handle.emit("sage:state-changed", ());
                         pills::sync_timer_pills_async(tick_handle.clone(), Arc::clone(&tick_state));
                     }
 
-                    // Transition OUT of strict blackout only after full uninterrupted coverage.
+                    // Release the overlay after a completed or skipped rest.
                     if phase != EyeCarePhase::Blackout && last_phase == EyeCarePhase::Blackout {
                         tick_state.blackout.lock().expect("bo lock").release();
-                        tick_state.policy.lock().expect("policy lock").strict_blackout_active = false;
+                        if !was_stopped {
+                            tick_state.cua.lock().unwrap().resume();
+                        }
+                        if tick_state
+                            .settings
+                            .lock()
+                            .unwrap()
+                            .focus
+                            .timer_chime_enabled
+                        {
+                            let _ = tick_handle.emit_to("main", "sage:chime", "done");
+                        }
+                        tick_state
+                            .policy
+                            .lock()
+                            .expect("policy lock")
+                            .strict_blackout_active = false;
                         let to_restore = std::mem::take(
                             &mut *tick_state.windows_hidden_for_blackout.lock().expect("hidden lock"),
                         );
@@ -314,8 +366,13 @@ fn main() {
             commands::list_hermes_runs,
             commands::hermes_capabilities,
             commands::delegate_to_hermes,
-            commands::poll_hermes_run,
-            commands::stop_hermes_run,
+            commands::manage_hermes,
+            commands::pin_memory,
+            commands::control_eye_care,
+            dictation::dictation_audio,
+            dictation::toggle_dictation,
+            dictation::cancel_dictation,
+            dictation::dictation_status,
             commands::export_profile,
             commands::open_local_path,
         ])

@@ -8,6 +8,17 @@
     WindowsSettingEntry
   } from '../types';
 
+  import { invokeCmd } from '../api';
+  type AuditEntry = {timestamp:string; action:string; decision:string; status:string};
+  let audit = $state<AuditEntry[]>([]);
+  let auditError = $state('');
+  let toolFilter = $state('');
+  let inputs = $state<MediaDeviceInfo[]>([]);
+  async function devices() {
+    try { inputs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'audioinput' && d.deviceId); }
+    catch { inputs = []; }
+  }
+  const splitList = (value:string) => value.split(',').map(x => x.trim()).filter(Boolean);
   interface Props {
     settings: AppSettings;
     palette: ThemePalette;
@@ -134,8 +145,7 @@
       {#each presets as c}
         <button
           type="button"
-          class="swatch"
-          class:active={draftAccent.toLowerCase() === c.toLowerCase()}
+          class={['swatch', { 'active': draftAccent.toLowerCase() === c.toLowerCase() }]}
           style={`background:${c};`}
           onclick={() => preview(c)}
           aria-label={`Use accent ${c}`}
@@ -146,9 +156,9 @@
 
     <div class="row-wrap">
       <span class="subtle">Theme:</span>
-      <button class="btn btn-sm" class:btn-primary={draftMode === 'dark'} onclick={() => preview(draftAccent, 'dark')}>Dark</button>
-      <button class="btn btn-sm" class:btn-primary={draftMode === 'light'} onclick={() => preview(draftAccent, 'light')}>Light</button>
-      <button class="btn btn-sm" class:btn-primary={draftMode === 'high_contrast'} onclick={() => preview(draftAccent, 'high_contrast')}>High contrast</button>
+      <button class={['btn btn-sm', { 'btn-primary': draftMode === 'dark' }]} onclick={() => preview(draftAccent, 'dark')}>Dark</button>
+      <button class={['btn btn-sm', { 'btn-primary': draftMode === 'light' }]} onclick={() => preview(draftAccent, 'light')}>Light</button>
+      <button class={['btn btn-sm', { 'btn-primary': draftMode === 'high_contrast' }]} onclick={() => preview(draftAccent, 'high_contrast')}>High contrast</button>
       <label class="row subtle"><input type="checkbox" bind:checked={draftReduced} /> Reduced motion</label>
       <label class="row subtle"><input type="checkbox" bind:checked={draftFollowWin} /> Match Windows accent</label>
     </div>
@@ -162,20 +172,17 @@
   <div class="grid-2">
     <section class="card stack-sm">
       <h3 style="margin:0;">Keyboard Shortcuts</h3>
-      <div class="subtle">Default voice session shortcut: <code class="mono">Alt+J</code> (opens compact glass pill and toggles Gemini Live).</div>
+      <div class="subtle">Voice opens the bar. Dictation uses the focused app when you start it.</div>
+      <label class="field">Show or hide bar<input class="input mono" bind:value={settings.shortcuts.summon}/></label>
+      <label class="field">Voice assistant<input class="input mono" bind:value={settings.shortcuts.voiceToggle}/></label>
+      <label class="field">Dictate or translate<input class="input mono" bind:value={settings.shortcuts.dictation}/></label>
+      <button class="btn btn-sm btn-primary" onclick={() => onSaveSettings(settings)}>Apply shortcuts</button>
       {#each Object.entries(shortcutsStatus) as [k, v]}
         <div class="row" style="justify-content:space-between;">
           <span class="mono" style="font-size:12.5px;">{k}</span>
-          <span class="badge" class:badge-warn={v.includes('Conflict') || v.includes('Invalid')}>{v}</span>
+          <span class={['badge', { 'badge-warn': v.includes('Conflict') || v.includes('Invalid') }]}>{v}</span>
         </div>
       {/each}
-      <div class="field">
-        <label for="voice-sc">Voice toggle shortcut (restart to apply)</label>
-        <div class="row">
-          <input id="voice-sc" class="input mono" bind:value={settings.shortcuts.voiceToggle} placeholder="Alt+J" />
-          <button class="btn btn-sm btn-pill btn-primary" onclick={() => onSaveSettings(settings)}>Save</button>
-        </div>
-      </div>
     </section>
 
     <section class="card stack-sm">
@@ -191,7 +198,13 @@
       <div class="subtle">Notes dir: <code class="mono">{settings.notesDir}</code></div>
       <div class="row-wrap">
         <button class="btn btn-sm" onclick={async () => (exportMsg = await onExportProfile())}>Export sanitized profile</button>
-        <button class="btn btn-sm" onclick={async () => (powerMsg = await onRequestPower('lock'))}>Test lock challenge</button>
+      </div>
+      <h4>Power</h4>
+      <div class="subtle">Save your work first. Each action needs confirmation.</div>
+      <div class="row-wrap">
+        {#each ['lock','sleep','restart','shutdown'] as option}
+          <button class="btn btn-sm" onclick={async () => (powerMsg = await onRequestPower(option))}>{option}</button>
+        {/each}
       </div>
       {#if exportMsg}<div class="subtle">{exportMsg}</div>{/if}
       {#if powerMsg}<div class="subtle">{powerMsg}</div>{/if}
@@ -199,13 +212,96 @@
   </div>
 
   <section class="card stack-sm">
-    <h3 style="margin:0;">Voice & Local Speech Assets</h3>
+    <div class="row-wrap" style="justify-content:space-between">
+      <h3 style="margin:0">Voice & dictation</h3>
+      <button class="btn btn-primary btn-sm" onclick={() => onSaveSettings(settings)}>Save voice settings</button>
+    </div>
+    <div class="subtle">Gemini processes audio in the cloud. Leave translation blank for dictation. Start with {settings.shortcuts.dictation} in your editor and press it again to finish.</div>
+    <div class="grid-2">
+      <label class="field">Translate to (language code)
+        <input class="input" placeholder="Off · e.g. en, hi, te" bind:value={settings.voice.translateTo}/>
+      </label>
+      <label class="field">Spoken languages
+        <input class="input" placeholder="Auto · e.g. en-IN, hi-IN" value={settings.voice.dictationLanguages.join(', ')} onchange={e=>settings.voice.dictationLanguages=splitList(e.currentTarget.value)}/>
+      </label>
+      <label class="field">Finish after silence
+        <select class="select" bind:value={settings.voice.silenceMs}>
+          <option value={0}>Manual stop</option><option value={1200}>1.2 seconds</option><option value={2500}>2.5 seconds</option><option value={5000}>5 seconds</option>
+        </select>
+      </label>
+      <label class="field">Vocabulary
+        <input class="input" placeholder="Names or terms, comma separated" value={settings.voice.vocabulary.join(', ')} onchange={e=>settings.voice.vocabulary=splitList(e.currentTarget.value)}/>
+      </label>
+      <label class="row"><input type="checkbox" bind:checked={settings.voice.verbatim}/>Keep filler words</label>
+      <label class="row"><input type="checkbox" bind:checked={settings.voice.autoInsert}/>Type into the original field when available</label>
+      <label class="row"><input type="checkbox" bind:checked={settings.voice.speakCompletions}/>Speak Hermes completion alerts</label>
+      <label class="row"><input type="checkbox" bind:checked={settings.focus.timerChimeEnabled}/>Play eye break chimes</label>
+    </div>
+    <details>
+      <summary>Microphone and model IDs</summary>
+      <div class="stack-sm" style="padding-top:10px">
+        <div class="row">
+          <select class="select" aria-label="Microphone" bind:value={settings.voice.inputDevice}>
+            <option value={null}>System microphone</option>
+            {#if settings.voice.inputDevice && !inputs.some(d=>d.deviceId===settings.voice.inputDevice)}<option value={settings.voice.inputDevice}>Saved device</option>{/if}
+            {#each inputs as device, i}
+              <option value={device.deviceId}>{device.label || 'Microphone ' + (i+1)}</option>
+            {/each}
+          </select>
+          <button class="btn btn-sm" onclick={devices}>Find microphones</button>
+        </div>
+        <label class="field">Transcription<input class="input mono" bind:value={settings.voice.dictationModel}/></label>
+        <label class="field">Translation<input class="input mono" bind:value={settings.voice.translationModel}/></label>
+      </div>
+    </details>
+  </section>
+
+  <section class="card stack-sm">
+    <div class="row-wrap" style="justify-content:space-between">
+      <h3 style="margin:0;">Tool permissions</h3>
+      <input class="input" style="max-width:230px" placeholder="Find a tool" bind:value={toolFilter}/>
+    </div>
+    <div class="subtle">Power actions and Hermes approvals always need confirmation when enabled.</div>
+    <details>
+      <summary>Recent activity</summary>
+      <button class="btn btn-sm" onclick={async () => {try { audit=await invokeCmd('list_audit'); auditError=''; }catch(e){auditError=String(e)}}}>Load last 100</button>
+      <div class="subtle">{auditError}</div>
+      <div style="overflow:auto;max-height:240px">
+        {#each audit as item}
+          <div class="row-wrap subcard"><span class="subtle">{new Date(item.timestamp).toLocaleString()}</span><strong>{item.action}</strong> {item.decision} · {item.status}</div>
+        {/each}
+      </div>
+    </details>
+    <div class="grid-2">
+      {#each toolDescriptors.filter(t=>t.name.toLowerCase().includes(toolFilter.toLowerCase())) as t}
+        <div class="row subcard" style="justify-content:space-between;">
+          <div>
+            <div class="mono" style="font-size:12.5px;">{t.name}</div>
+            <div class="subtle">{t.cloudRequired ? 'Cloud' : 'Local'}</div>
+          </div>
+          <select
+            class="select"
+            style="width:120px;"
+            value={settings.toolPermissions[t.name] ?? 'ask'}
+            onchange={(e) => setToolPerm(t.name, (e.currentTarget as HTMLSelectElement).value as ToolPermissionMode)}
+          >
+            <option value="automatic" disabled={['power_control','respond_hermes_approval'].includes(t.name)}>Auto</option>
+            <option value="ask">Confirm</option>
+            <option value="disabled">Disabled</option>
+          </select>
+        </div>
+      {/each}
+    </div>
+  </section>
+
+  <section class="card stack-sm">
+    <h3 style="margin:0;">Local speech assets</h3>
     <div class="grid-2">
       {#each audioAssets as a}
         <div class="subcard">
           <div class="row" style="justify-content:space-between;">
             <strong>{a.label}</strong>
-            <span class="badge" class:badge-accent={a.installed}>{a.installed ? 'Installed' : 'Not installed'}</span>
+            <span class={['badge', { 'badge-accent': a.installed }]}>{a.installed ? 'Installed' : 'Not installed'}</span>
           </div>
           <div class="subtle">{a.note} {a.sizeMb > 0 ? `(${a.sizeMb} MB)` : ''}</div>
         </div>
@@ -224,7 +320,7 @@
     </div>
     <div class="row-wrap">
       {#each categories as cat}
-        <button class="btn btn-sm" class:btn-primary={activeCat === cat} onclick={() => (activeCat = cat)}>{cat}</button>
+        <button class={['btn btn-sm', { 'btn-primary': activeCat === cat }]} onclick={() => (activeCat = cat)}>{cat}</button>
       {/each}
     </div>
     <div class="grid-2">
@@ -232,7 +328,7 @@
         <div class="subcard">
           <div class="row" style="justify-content:space-between; gap:6px;">
             <strong style="font-size:13px;">{entry.label}</strong>
-            <span class="badge" class:badge-accent={entry.support === 'direct'}>{entry.support}</span>
+            <span class={['badge', { 'badge-accent': entry.support === 'direct' }]}>{entry.support}</span>
           </div>
           <div class="subtle">{entry.description}</div>
           <div style="margin-top:6px;">
@@ -243,29 +339,6 @@
     </div>
   </section>
 
-  <section class="card stack-sm">
-    <h3 style="margin:0;">Tool Permissions</h3>
-    <div class="grid-2">
-      {#each toolDescriptors as t}
-        <div class="row subcard" style="justify-content:space-between;">
-          <div>
-            <div class="mono" style="font-size:12.5px;">{t.name}</div>
-            <div class="subtle">{t.cloudRequired ? 'Cloud' : 'Local'}</div>
-          </div>
-          <select
-            class="select"
-            style="width:120px;"
-            value={settings.toolPermissions[t.name] ?? (t.cloudRequired ? 'ask' : 'automatic')}
-            onchange={(e) => setToolPerm(t.name, (e.currentTarget as HTMLSelectElement).value as ToolPermissionMode)}
-          >
-            <option value="automatic">Automatic</option>
-            <option value="ask">Ask</option>
-            <option value="disabled">Disabled</option>
-          </select>
-        </div>
-      {/each}
-    </div>
-  </section>
 </div>
 
 <style>

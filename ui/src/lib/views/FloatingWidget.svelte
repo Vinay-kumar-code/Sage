@@ -27,6 +27,10 @@
 
   function timerText(): string {
     const t = focus.timers.find((x) => x.state === 'running') ?? focus.timers.find((x) => x.state === 'paused');
+    if (!t && focus.eyeCare.enabled && !widget?.blocks.some(item=>item.kind==='timer' && item.binding==='timer.eyecare.remaining')) {
+      const eye = focus.eyeCare;
+      return (eye.paused ? 'Paused · ' : 'Eye care · ') + formatDuration(eye.intervalSecs - eye.activeElapsedSecs);
+    }
     if (!t) return 'No active timer';
     return formatDuration(t.kind === 'stopwatch' ? t.elapsedSecs : t.remainingSecs);
   }
@@ -58,15 +62,19 @@
         {#each widget.blocks as b}
           {#if b.kind === 'clock'}
             <div class="mono big-num">{nowStr}</div>
+          {:else if b.kind === 'timer' && b.binding === 'timer.eyecare.remaining'}
+            {#if focus.eyeCare.enabled}
+              <div class="badge badge-accent">Eye care · {focus.eyeCare.paused ? 'Paused · ' : ''}{formatDuration(focus.eyeCare.intervalSecs-focus.eyeCare.activeElapsedSecs)}</div>
+            {/if}
           {:else if b.kind === 'timer'}
-            <div class="mono big-num" class:dim={!focus.timers.some((x) => x.state === 'running' || x.state === 'paused')}>
+            <div class={['mono big-num', { 'dim': !focus.eyeCare.enabled && !focus.timers.some((x) => x.state === 'running' || x.state === 'paused') }]}>
               {timerText()}
             </div>
           {:else if b.kind === 'checklist'}
             <ul class="checklist">
               {#each b.items as it, idx}
                 <li>
-                  <label class="check-row" class:done={it.done}>
+                  <label class={['check-row', { 'done': it.done }]}>
                     <input
                       type="checkbox"
                       checked={it.done}

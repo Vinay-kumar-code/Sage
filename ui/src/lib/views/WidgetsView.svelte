@@ -133,6 +133,7 @@
       blocks: [
         { kind: 'clock', id: 'clock' },
         { kind: 'timer', id: 'timer', binding: 'timer.focus.remaining' },
+        { kind:'timer', id:'eye', binding:'timer.eyecare.remaining' },
         {
           kind: 'checklist',
           id: 'tasks',
@@ -140,7 +141,7 @@
         },
         { kind: 'text', id: 'notes', label: 'Notes', editable: true, value: '' }
       ],
-      grants: ['timer.focus.read'],
+      grants: ['timer.focus.read','timer.eyecare.read'],
       updatedAt: new Date().toISOString()
     });
     panelFirstTask = 'Review open tasks';
@@ -174,8 +175,12 @@
     onSaveWidget(updated);
   }
 
-  function firstTimerLabel(): string {
+  function firstTimerLabel(widget: WidgetRecord): string {
     const t = focus.timers.find((x) => x.state === 'running') ?? focus.timers.find((x) => x.state === 'paused');
+    if (!t && focus.eyeCare.enabled && !widget.blocks.some(item=>item.kind==='timer' && item.binding==='timer.eyecare.remaining')) {
+      const eye = focus.eyeCare;
+      return (eye.paused ? 'Paused · ' : 'Eye care · ') + formatDuration(eye.intervalSecs - eye.activeElapsedSecs);
+    }
     if (!t) return 'No active timer';
     return formatDuration(t.kind === 'stopwatch' ? t.elapsedSecs : t.remainingSecs);
   }
@@ -234,9 +239,13 @@
           {#each w.blocks as block}
             {#if block.kind === 'clock'}
               <div class="widget-timer mono">{nowStr}</div>
-            {:else if block.kind === 'timer'}
-              <div class="widget-timer mono" class:dim={!focus.timers.some((x) => x.state === 'running' || x.state === 'paused')}>
-                {firstTimerLabel()}
+            {:else if block.kind === 'timer' && block.binding === 'timer.eyecare.remaining'}
+            {#if focus.eyeCare.enabled}
+              <div class="badge badge-accent">Eye care · {focus.eyeCare.paused ? 'Paused · ' : ''}{formatDuration(focus.eyeCare.intervalSecs-focus.eyeCare.activeElapsedSecs)}</div>
+            {/if}
+          {:else if block.kind === 'timer'}
+              <div class={['widget-timer mono', { 'dim': !focus.eyeCare.enabled && !focus.timers.some((x) => x.state === 'running' || x.state === 'paused') }]}>
+                {firstTimerLabel(w)}
               </div>
             {:else if block.kind === 'checklist'}
               <div class="stack-xs">

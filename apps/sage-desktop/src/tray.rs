@@ -34,6 +34,11 @@ pub fn tray_menu_signature(state: &Arc<AppState>) -> String {
         "l={live_active}|m={muted}|s={sharing}|ph={}|ec={}:{:?}:{}",
         snap.pills_hidden, snap.eye_care.enabled, snap.eye_care.phase, snap.eye_care.pill_hidden
     );
+    sig.push_str(&format!(
+        "|dict={}|pause={}",
+        state.dictation.lock().unwrap().is_some(),
+        snap.eye_care.paused
+    ));
     for t in &snap.timers {
         if matches!(t.state, TimerState::Running | TimerState::Paused | TimerState::Completed) {
             sig.push_str(&format!("|{}:{:?}:{}:{}", t.id, t.state, t.hidden, t.label));
@@ -48,14 +53,40 @@ fn build_tray_menu(app: &AppHandle, state: &Arc<AppState>) -> tauri::Result<Menu
     let muted = state.audio.lock().expect("audio lock").muted;
     let sharing = state.share.lock().expect("share lock").active;
 
-    let show_item = MenuItemBuilder::with_id("show", "Show Sage").build(app)?;
-    let compact_item = MenuItemBuilder::with_id("compact", "Compact Control Bar").build(app)?;
-    let voice_label = if live_active {
-        "End Voice Session (Alt+J)"
-    } else {
-        "Start Voice Session (Alt+J)"
-    };
-    let voice_item = MenuItemBuilder::with_id("voice_toggle", voice_label).build(app)?;
+    let sc = state.settings.lock().unwrap().shortcuts.clone();
+    let show_item = MenuItemBuilder::with_id("show", "Open Chat").build(app)?;
+    let compact_item =
+        MenuItemBuilder::with_id("compact", format!("Show / Hide Bar ({})", sc.summon))
+            .build(app)?;
+    let dictating = state.dictation.lock().unwrap().is_some();
+    let dictate_item = MenuItemBuilder::with_id(
+        "dictation",
+        format!(
+            "{} Dictation ({})",
+            if dictating { "Finish" } else { "Start" },
+            sc.dictation
+        ),
+    )
+    .enabled(!live_active)
+    .build(app)?;
+    let vision_item = MenuItemBuilder::with_id(
+        "vision",
+        if sharing {
+            "Stop Live Vision"
+        } else {
+            "Start Live Vision…"
+        },
+    )
+    .enabled(!dictating)
+    .build(app)?;
+    let voice_label = format!(
+        "{} Voice ({})",
+        if live_active { "End" } else { "Start" },
+        sc.voice_toggle
+    );
+    let voice_item = MenuItemBuilder::with_id("voice_toggle", voice_label)
+        .enabled(!dictating)
+        .build(app)?;
     let mute_label = if muted { "Unmute Mic" } else { "Mute Mic" };
     let mute_item = MenuItemBuilder::with_id("mute", mute_label).build(app)?;
 
@@ -70,7 +101,7 @@ fn build_tray_menu(app: &AppHandle, state: &Arc<AppState>) -> tauri::Result<Menu
         .iter()
         .filter(|t| t.state == TimerState::Running)
         .count()
-        + usize::from(snap.eye_care.enabled);
+        + usize::from(snap.eye_care.enabled && !snap.eye_care.paused);
 
     let status_text = format!(
         "{running_count} running · Pills {}",
@@ -124,8 +155,28 @@ fn build_tray_menu(app: &AppHandle, state: &Arc<AppState>) -> tauri::Result<Menu
     )
     .enabled(snap.eye_care.enabled)
     .build(app)?;
+    let ec_pause = MenuItemBuilder::with_id(
+        "ec_pause",
+        if snap.eye_care.paused {
+            "Resume"
+        } else {
+            "Pause"
+        },
+    )
+    .enabled(snap.eye_care.enabled && !in_blackout)
+    .build(app)?;
+    let ec_skip = MenuItemBuilder::with_id(
+        "ec_skip",
+        if snap.eye_care.phase == EyeCarePhase::Preparing {
+            "Skip next rest"
+        } else {
+            "Rest now"
+        },
+    )
+    .enabled(snap.eye_care.enabled && !snap.eye_care.paused)
+    .build(app)?;
     let ec_sub = SubmenuBuilder::new(app, "20-20-20 Eye Care")
-        .items(&[&ec_toggle, &ec_reset, &ec_pill])
+        .items(&[&ec_toggle, &ec_pause, &ec_skip, &ec_reset, &ec_pill])
         .build()?;
 
     let mut timers_builder = SubmenuBuilder::new(app, "Timers")
@@ -208,19 +259,16 @@ fn build_tray_menu(app: &AppHandle, state: &Arc<AppState>) -> tauri::Result<Menu
         .item(&open_timers)
         .build()?;
 
-    let mut root = MenuBuilder::new(app)
+    let root = MenuBuilder::new(app)
         .item(&show_item)
         .item(&compact_item)
         .item(&voice_item)
+        .item(&dictate_item)
+        .item(&vision_item)
         .item(&mute_item)
         .separator()
         .item(&timers_submenu)
         .separator();
-
-    if sharing {
-        let stop_share = MenuItemBuilder::with_id("stop_sharing", "Stop Screen Sharing").build(app)?;
-        root = root.item(&stop_share);
-    }
 
     let stop_ctrl = MenuItemBuilder::with_id("stop_control", "Stop Control (Emergency Stop)").build(app)?;
     let widgets_item = MenuItemBuilder::with_id("widgets", "Widgets").build(app)?;
@@ -243,7 +291,7 @@ pub fn setup_tray(app: &tauri::App, state: &Arc<AppState>) -> tauri::Result<()> 
 
     let mut tray = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
-        .tooltip("Sage — Voice (Alt+J) · Timers Ready")
+        .tooltip("Sage · Voice, dictation and timers")
         .show_menu_on_left_click(false)
         .on_tray_icon_event(|tray, event| {
             if let TrayIconEvent::Click {
@@ -298,6 +346,15 @@ pub fn update_tray_tooltip(app: &AppHandle, state: &Arc<AppState>) {
     } else {
         "Sage".to_string()
     }];
+    if state.dictation.lock().unwrap().is_some() {
+        parts.push("Dictation".into());
+    }
+    if state.share.lock().unwrap().active {
+        parts.push("Screen shared".into());
+    }
+    if snap.eye_care.paused {
+        parts.push("Eye care paused".into());
+    }
     if let Some(t) = snap.timers.iter().find(|t| t.state == TimerState::Running) {
         let secs = if t.kind == TimerKind::Stopwatch {
             t.elapsed_secs
@@ -316,6 +373,38 @@ pub fn update_tray_tooltip(app: &AppHandle, state: &Arc<AppState>) {
     let _ = tray.set_tooltip(Some(parts.join(" · ")));
 }
 
+pub fn toggle_bar(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("compact") {
+        if w.is_visible().unwrap_or(false) {
+            let _ = w.hide();
+            return;
+        }
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _ = open_compact_window(&app, false);
+    });
+}
+pub fn request_vision(app: &AppHandle, action: &str) {
+    if action != "stop" {
+        if let Some(w) = app.get_webview_window("main") {
+            let _ = w.show();
+            let _ = w.unminimize();
+            let _ = w.set_focus();
+        }
+    }
+    let _ = app.emit_to("main", "sage:vision", action);
+}
+pub fn dictate(app: &AppHandle, state: &Arc<AppState>) {
+    if let Err(message) = crate::dictation::toggle(app, state) {
+        if let Some(w) = app.get_webview_window("main") {
+            let _ = w.show();
+            let _ = w.unminimize();
+        }
+        let _ = app.emit_to("main", "sage:notice", message);
+    }
+}
+
 pub fn trigger_voice_toggle(app: &AppHandle, state: &Arc<AppState>) {
     if state.is_eye_care_blackout() {
         return;
@@ -325,7 +414,10 @@ pub fn trigger_voice_toggle(app: &AppHandle, state: &Arc<AppState>) {
         live::stop_live_session(app, state);
         let _ = app.emit("sage:toggle-live", "stop");
     } else {
-        let _ = open_compact_window(app, false);
+        let handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = open_compact_window(&handle, false);
+        });
         let _ = app.emit("sage:toggle-live", "start");
     }
     refresh_tray_menu(app, state);
@@ -367,14 +459,35 @@ fn handle_tray_menu_event(app: &AppHandle, id: &str) {
 
     match id {
         "show" => {
+            let _ = app.emit_to("main", "sage:navigate", "chat");
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.show();
                 let _ = win.unminimize();
                 let _ = win.set_focus();
             }
         }
-        "compact" => {
-            let _ = open_compact_window(app, true);
+        "compact" => toggle_bar(app),
+        "dictation" => dictate(app, &state),
+        "vision" => request_vision(
+            app,
+            if state.share.lock().unwrap().active {
+                "stop"
+            } else {
+                "start"
+            },
+        ),
+        "ec_pause" | "ec_skip" => {
+            let mut f = state.focus.lock().unwrap();
+            let action = if id == "ec_skip" {
+                "skip"
+            } else if f.eye_care.paused {
+                "resume"
+            } else {
+                "pause"
+            };
+            let _ = f.control_eye_care(action);
+            drop(f);
+            refresh_tray_menu(app, &state);
         }
         "voice_toggle" => {
             trigger_voice_toggle(app, &state);
@@ -386,7 +499,13 @@ fn handle_tray_menu_event(app: &AppHandle, id: &str) {
                 audio.set_muted(m);
                 m
             };
+            {
+                let mut settings = state.settings.lock().unwrap();
+                settings.voice.muted = next_muted;
+                let _ = state.store.save_settings(&settings);
+            }
             if next_muted {
+                state.cancel_dictation();
                 if let Some(handle) = state.live.lock().expect("live lock").clone() {
                     let _ = handle.tx.try_send(live::LiveOutgoing::AudioStreamEnd);
                 }
@@ -456,6 +575,7 @@ fn handle_tray_menu_event(app: &AppHandle, id: &str) {
             let mut settings = state.settings.lock().expect("settings lock");
             settings.focus.timer_pills_hidden = next;
             let _ = state.store.save_settings(&settings);
+            drop(settings);
             let _ = app.emit("sage:state-changed", ());
             sync_timer_pills_async(app.clone(), Arc::clone(&state));
             refresh_tray_menu(app, &state);
@@ -493,6 +613,7 @@ fn handle_tray_menu_event(app: &AppHandle, id: &str) {
         "timers" | "widgets" | "settings" => {
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.show();
+                let _ = win.unminimize();
                 let _ = win.set_focus();
                 let _ = app.emit("sage:navigate", id);
             }
@@ -512,6 +633,11 @@ fn handle_tray_menu_event(app: &AppHandle, id: &str) {
             let _ = app.emit("sage:state-changed", ());
         }
         "quit" => {
+            state.emergency_stop_all();
+            for token in state.hermes_monitors.lock().unwrap().values() {
+                token.cancel();
+            }
+            state.blackout.lock().unwrap().release();
             app.exit(0);
         }
         _ => {}

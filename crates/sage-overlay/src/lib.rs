@@ -138,6 +138,19 @@ impl OverlayStore {
     }
 }
 
+pub fn rest_caption(remaining: u64) -> String {
+    format!("Look 20 feet away    ·    {remaining} s    ·    Esc to skip")
+}
+
+/// The main WebView owns capture. Secondary windows see only current display state.
+#[derive(Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DictationStatus {
+    pub phase: String,
+    pub preview: String,
+    pub message: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

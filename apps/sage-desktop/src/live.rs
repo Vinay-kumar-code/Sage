@@ -22,6 +22,7 @@ pub enum LiveOutgoing {
     Audio { data: String, sample_rate: u32 },
     Video { data: String, mime_type: String },
     AudioStreamEnd,
+    ToolReply(serde_json::Value),
     Text { text: String },
     Stop,
 }
@@ -29,9 +30,9 @@ pub enum LiveOutgoing {
 #[derive(Clone)]
 pub struct LiveSessionHandle {
     pub tx: mpsc::Sender<LiveOutgoing>,
+    pub cancel: tokio_util::sync::CancellationToken,
     pub model: String,
     pub api_version: String,
-    pub setup_mode: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -93,7 +94,7 @@ fn parse_pcm_sample_rate(mime_type: &str) -> u32 {
     24_000
 }
 
-fn execute_live_tool(
+pub(crate) fn execute_live_tool(
     app: &AppHandle,
     state: &Arc<AppState>,
     name: &str,
@@ -128,14 +129,18 @@ fn execute_live_tool(
             let label = args["label"].as_str().unwrap_or("Live timer");
             let secs = args["duration_secs"].as_u64().unwrap_or(300).max(1);
             let is_reminder = args["is_reminder"].as_bool().unwrap_or(false);
-            let kind = if is_reminder { TimerKind::Reminder } else { TimerKind::Countdown };
+            let kind = if is_reminder {
+                TimerKind::Reminder
+            } else {
+                TimerKind::Countdown
+            };
             let rid = sage_core::new_id("req");
-            match state
+            let result = state
                 .focus
                 .lock()
-                .expect("focus lock")
-                .start_countdown(&rid, label, secs, kind)
-            {
+                .unwrap()
+                .start_countdown(&rid, label, secs, kind);
+            match result {
                 Ok(entry) => {
                     sync_timer_pills_async(app.clone(), Arc::clone(state));
                     refresh_tray_menu(app, state);
@@ -159,12 +164,12 @@ fn execute_live_tool(
             let break_mins = args["break_mins"].as_u64().unwrap_or(5).clamp(1, 60) as u32;
             let cycles = args["cycles"].as_u64().unwrap_or(4).clamp(1, 12) as u32;
             let rid = sage_core::new_id("req");
-            match state
+            let result = state
                 .focus
                 .lock()
-                .expect("focus lock")
-                .start_pomodoro(&rid, focus_mins, break_mins, cycles)
-            {
+                .unwrap()
+                .start_pomodoro(&rid, focus_mins, break_mins, cycles);
+            match result {
                 Ok(entry) => {
                     sync_timer_pills_async(app.clone(), Arc::clone(state));
                     refresh_tray_menu(app, state);
@@ -211,9 +216,13 @@ fn execute_live_tool(
                     .find_latest_active_id(None)
             });
             let Some(tid) = target_id else {
-                return (json!({ "error": "No active timer found." }), "No active timer".to_string());
+                return (
+                    json!({ "error": "No active timer found." }),
+                    "No active timer".to_string(),
+                );
             };
-            match state.focus.lock().expect("focus lock").manage_timer(&tid, action) {
+            let changed = state.focus.lock().unwrap().manage_timer(&tid, action);
+            match changed {
                 Ok(entry) => {
                     sync_timer_pills_async(app.clone(), Arc::clone(state));
                     refresh_tray_menu(app, state);
@@ -432,6 +441,13 @@ pub async fn start_live_session(
     private_mode: bool,
     excluded_memory_ids: Vec<String>,
 ) -> Result<(String, String, String), String> {
+    if state.dictation.lock().unwrap().is_some() {
+        return Err("Finish dictation before starting voice chat.".into());
+    }
+    if state.cua.lock().unwrap().emergency_stopped || state.is_eye_care_blackout() {
+        return Err("Resume Sage before starting voice.".into());
+    }
+    let emergency = state.cancel_token.lock().unwrap().clone();
     // Stop any previous session before establishing a new socket.
     stop_live_session(&app, &state);
 
@@ -446,17 +462,22 @@ pub async fn start_live_session(
 
     let mut sys_prompt = settings.assistant_instructions.clone();
     if !private_mode {
-        let mems = state
-            .store
-            .recall_memories(&workspace, None)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|m| !excluded_memory_ids.contains(&m.id))
-            .map(|m| format!("{}: {}", m.category, m.content))
-            .collect::<Vec<_>>();
-        if !mems.is_empty() {
-            sys_prompt.push_str(&format!("\n\nWorkspace context ({workspace}):\n- {}", mems.join("\n- ")));
-        }
+        sys_prompt.push_str(
+            &state
+                .store
+                .memory_context(&workspace, settings.memory_limit, &excluded_memory_ids)
+                .map_err(|e| e.to_string())?,
+        );
+    }
+    let context = crate::tools::Context {
+        workspace,
+        private: private_mode,
+        excluded: excluded_memory_ids,
+        cancel: emergency.child_token(),
+    };
+    let mut extra = crate::tools::extra(&state);
+    if private_mode {
+        extra.retain(|v| !v["name"].as_str().unwrap_or_default().contains("memor"));
     }
     sys_prompt.push_str("\n\nYou are Sage, a concise real-time Windows 11 desktop voice assistant running in Default unified mode (Observe, Guide, and Execute tools are all available together). You can start normal timers, stopwatches, Pomodoro timers, and 20-20-20 eye-care timers, control floating timer pills, inspect open windows, highlight regions, focus apps, click, drag, scroll, type text (never passwords), and press keyboard shortcuts. When the user shares their screen, analyze the live JPEG frames clearly and concisely. Keep spoken answers natural and brief unless asked for detail.");
 
@@ -471,6 +492,7 @@ pub async fn start_live_session(
         &settings.voice.voice_name,
         &sys_prompt,
         settings.providers.local_only,
+        &extra,
     )
     .await
     {
@@ -485,16 +507,23 @@ pub async fn start_live_session(
         }
     };
 
+    if context.cancel.is_cancelled()
+        || state.settings.lock().unwrap().providers.local_only
+        || state.dictation.lock().unwrap().is_some()
+    {
+        return Err("Voice start cancelled".into());
+    }
+    *state.frame_filter.lock().unwrap() = Default::default();
     let model = sess.model.clone();
     let api_version = sess.api_version.clone();
     let setup_mode = sess.setup_mode.clone();
 
     let (tx, mut rx) = mpsc::channel::<LiveOutgoing>(128);
     let handle = LiveSessionHandle {
+        cancel: context.cancel.clone(),
         tx: tx.clone(),
         model: model.clone(),
         api_version: api_version.clone(),
-        setup_mode: setup_mode.clone(),
     };
     *state.live.lock().expect("live lock") = Some(handle);
     let is_muted = state.audio.lock().expect("audio lock").muted;
@@ -523,6 +552,8 @@ pub async fn start_live_session(
 
         loop {
             tokio::select! {
+                biased;
+                _=context.cancel.cancelled()=>{close_reason="Stopped by user.".into();break}
                 out_opt = rx.recv() => {
                     match out_opt {
                         Some(LiveOutgoing::Audio { data, sample_rate }) => {
@@ -538,6 +569,9 @@ pub async fn start_live_session(
                                 close_reason = format!("Video frame send failed: {e}");
                                 break;
                             }
+                        }
+                        Some(LiveOutgoing::ToolReply(reply))=>{
+                            if let Err(e)=ws_sink.send(Message::Text(reply.to_string().into())).await{close_reason=e.to_string();break}
                         }
                         Some(LiveOutgoing::AudioStreamEnd) => {
                             let msg = build_audio_stream_end_msg();
@@ -563,11 +597,11 @@ pub async fn start_live_session(
                 in_opt = ws_stream.next() => {
                     match in_opt {
                         Some(Ok(Message::Text(txt))) => {
-                            handle_server_json(&task_app, &task_state, &mut ws_sink, txt.as_str()).await;
+                            handle_server_json(&task_app, &task_state, &tx,&context,txt.as_str());
                         }
                         Some(Ok(Message::Binary(bytes))) => {
                             if let Ok(txt) = std::str::from_utf8(&bytes) {
-                                handle_server_json(&task_app, &task_state, &mut ws_sink, txt).await;
+                                handle_server_json(&task_app, &task_state, &tx,&context,txt);
                             }
                         }
                         Some(Ok(Message::Close(frame))) => {
@@ -591,6 +625,7 @@ pub async fn start_live_session(
             }
         }
 
+        context.cancel.cancel();
         // Only clear global state if this task is still the active handle.
         {
             let mut slot = task_state.live.lock().expect("live lock");
@@ -604,7 +639,14 @@ pub async fn start_live_session(
                 *task_state.voice_state.lock().expect("voice lock") = VoiceState::Ready;
             }
         }
-        emit_live(&task_app, LiveEventPayload::Closed { reason: close_reason });
+        if task_state.live.lock().unwrap().is_none() {
+            emit_live(
+                &task_app,
+                LiveEventPayload::Closed {
+                    reason: close_reason,
+                },
+            );
+        }
         refresh_tray_menu(&task_app, &task_state);
         let _ = task_app.emit("sage:state-changed", ());
     });
@@ -612,15 +654,13 @@ pub async fn start_live_session(
     Ok((model, api_version, setup_mode))
 }
 
-async fn handle_server_json<S>(
+fn handle_server_json(
     app: &AppHandle,
     state: &Arc<AppState>,
-    ws_sink: &mut S,
+    tx: &mpsc::Sender<LiveOutgoing>,
+    ctx: &crate::tools::Context,
     raw: &str,
-) where
-    S: futures_util::Sink<Message> + Unpin,
-    S::Error: std::fmt::Display,
-{
+) {
     let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
         return;
     };
@@ -705,31 +745,45 @@ async fn handle_server_json<S>(
     }
 
     if let Some(calls) = val["toolCall"]["functionCalls"].as_array() {
-        let mut responses = Vec::new();
-        for call in calls {
-            let id = call["id"].as_str().unwrap_or("").to_string();
-            let name = call["name"].as_str().unwrap_or("").to_string();
-            let args = &call["args"];
-            let (output, summary) = execute_live_tool(app, state, &name, args);
-            emit_live(
-                app,
-                LiveEventPayload::ToolCall {
-                    name: name.clone(),
-                    summary,
-                },
-            );
-            responses.push((id, name, output));
-        }
-        if !responses.is_empty() {
-            let reply = build_tool_response_msg(responses);
-            let _ = ws_sink.send(Message::Text(reply.to_string().into())).await;
-        }
+        let (app, state, tx, ctx, calls) = (
+            app.clone(),
+            state.clone(),
+            tx.clone(),
+            ctx.clone(),
+            calls.clone(),
+        );
+        tauri::async_runtime::spawn(async move {
+            let mut responses = Vec::new();
+            for call in calls {
+                let id = call["id"].as_str().unwrap_or_default().to_string();
+                let name = call["name"].as_str().unwrap_or_default().to_string();
+                let (output, summary) = tokio::select! {
+                    biased;
+                    _=ctx.cancel.cancelled()=>return,
+                    res=crate::tools::execute(&app,&state,&ctx,&name,&call["args"])=>res
+                };
+                emit_live(
+                    &app,
+                    LiveEventPayload::ToolCall {
+                        name: name.clone(),
+                        summary,
+                    },
+                );
+                responses.push((id, name, output));
+            }
+            if !responses.is_empty() {
+                let _ = tx
+                    .send(LiveOutgoing::ToolReply(build_tool_response_msg(responses)))
+                    .await;
+            }
+        });
     }
 }
 
 pub fn stop_live_session(app: &AppHandle, state: &Arc<AppState>) {
     let maybe_handle = state.live.lock().expect("live lock").take();
     if let Some(handle) = maybe_handle {
+        handle.cancel.cancel();
         let _ = handle.tx.try_send(LiveOutgoing::Stop);
     }
     {

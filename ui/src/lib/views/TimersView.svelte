@@ -15,6 +15,7 @@
     onToggleAllPills: (hidden: boolean) => void;
     onStopAll: () => void;
     onSetStrictEyeCare: (enabled: boolean) => void;
+    onEyeAction: (action:string) => void;
     onResetEyeCare: () => void;
     onToggleEyeCarePill: (hidden: boolean) => void;
   }
@@ -31,6 +32,7 @@
     onToggleAllPills,
     onStopAll,
     onSetStrictEyeCare,
+    onEyeAction,
     onResetEyeCare,
     onToggleEyeCarePill
   }: Props = $props();
@@ -52,6 +54,9 @@
   let activeTimers = $derived(
     focus.timers.filter((t) => t.state !== 'stopped')
   );
+  function progress(t:FocusSnapshot["timers"][number]) {
+    return t.kind === 'stopwatch' ? (t.elapsedSecs % 60) * (100 / 60) : t.totalSecs > 0 ? Math.min(100, ((t.totalSecs - t.remainingSecs) / t.totalSecs) * 100) : 0;
+  }
 </script>
 
 <div class="stack">
@@ -62,8 +67,7 @@
     </div>
     <div class="row-wrap">
       <button
-        class="btn btn-sm btn-pill"
-        class:btn-primary={!focus.pillsHidden}
+        class={['btn btn-sm btn-pill', { 'btn-primary': !focus.pillsHidden }]}
         onclick={() => onToggleAllPills(!focus.pillsHidden)}
       >
         <Icon name={focus.pillsHidden ? 'eye' : 'eye-off'} size={13} />
@@ -121,19 +125,21 @@
 
     <section class="card launch-card" style={focus.eyeCare.enabled ? 'border-color: var(--sage-accent-border);' : ''}>
       <div class="row" style="justify-content:space-between;">
-        <span class="badge" class:badge-accent={focus.eyeCare.enabled} class:badge-warn={focus.eyeCare.phase === 'preparing'}>
+        <span class={['badge', { 'badge-accent': focus.eyeCare.enabled, 'badge-warn': focus.eyeCare.phase === 'preparing' }]}>
           20-20-20
         </span>
         <span class="mono tabular subtle">{formatDuration(eyeRemaining)}</span>
       </div>
       <div class="progress-track">
-        <div class="progress-fill" class:warn={focus.eyeCare.phase === 'preparing'} style={`width:${eyePct}%;`}></div>
+        <div class={['progress-fill', { 'warn': focus.eyeCare.phase === 'preparing' }]} style={`width:${eyePct}%;`}></div>
       </div>
       <div class="subtle" style="font-size:11.3px;">
-        Strict #000000 break (20s every 20m). Completed: {focus.eyeCare.completedBreaks}.
+        Look 20 feet away for 20 seconds. Press Esc to skip a rest. {focus.eyeCare.completedBreaks} completed.
       </div>
       <div class="row-wrap" style="margin-top:auto;">
         {#if focus.eyeCare.enabled}
+          <button class="btn btn-sm btn-pill" onclick={() => onEyeAction(focus.eyeCare.paused ? 'resume' : 'pause')}>{focus.eyeCare.paused ? 'Resume' : 'Pause'}</button>
+          <button class="btn btn-sm btn-pill" disabled={focus.eyeCare.paused} onclick={() => onEyeAction('skip')}>{focus.eyeCare.phase === 'counting' ? 'Rest now' : 'Skip rest'}</button>
           <button class="btn btn-sm btn-pill" onclick={onResetEyeCare} disabled={focus.eyeCare.phase === 'blackout'} title="Restart">
             <Icon name="reset" size={12} />
           </button>
@@ -162,9 +168,8 @@
     {:else}
       <div class="stack-sm">
         {#each activeTimers as t (t.id)}
-          {@const pct = t.kind === 'stopwatch' ? (t.elapsedSecs % 60) * (100 / 60) : t.totalSecs > 0 ? Math.min(100, ((t.totalSecs - t.remainingSecs) / t.totalSecs) * 100) : 0}
           <div class="timer-row">
-            <div class="progress-under" style={`width:${pct}%;`}></div>
+            <div class="progress-under" style={`width:${progress(t)}%;`}></div>
             <div class="row-wrap" style="z-index:1;">
               <strong>{t.label}</strong>
               <span class="badge">{t.kind}</span>

@@ -8,6 +8,7 @@
     focus: FocusSnapshot;
     onManageTimer: (id: string, action: string) => void;
     onDismissTimer: (id: string) => void;
+    onEyeAction: (action:string) => void;
     onResetEyeCare: () => void;
     onHideEyeCarePill: () => void;
     onDisableEyeCare: () => void;
@@ -18,6 +19,7 @@
     focus,
     onManageTimer,
     onDismissTimer,
+    onEyeAction,
     onResetEyeCare,
     onHideEyeCarePill,
     onDisableEyeCare
@@ -43,7 +45,7 @@
   });
 
   let tagText = $derived.by(() => {
-    if (isEyeCare) return '20²⁰';
+    if (isEyeCare) return focus.eyeCare.paused ? 'II' : 'Eye';
     if (!timer) return 'TMR';
     if (timer.kind === 'stopwatch') return 'SW';
     if (timer.kind === 'pomodoro') {
@@ -66,13 +68,21 @@
 
 <div class="pill-root">
   {#if isEyeCare}
-    <div class="timer-pill" class:warn={focus.eyeCare.phase === 'preparing'} data-tauri-drag-region>
+    <div class={['timer-pill', { 'warn': focus.eyeCare.phase === 'preparing' }]} data-tauri-drag-region>
       <div class="progress-bar" style={`width: ${eyeProgress}%;`}></div>
       <div class="left" data-tauri-drag-region>
         <span class="kind-badge" data-tauri-drag-region>{tagText}</span>
         <span class="readout mono tabular" data-tauri-drag-region>{timeText}</span>
       </div>
       <div class="actions">
+        <button class="pbtn" onclick={() => onEyeAction(focus.eyeCare.paused ? 'resume' : 'pause')}
+          title={focus.eyeCare.paused ? 'Resume eye care' : 'Pause eye care'} aria-label="Pause or resume eye care">
+          <Icon name={focus.eyeCare.paused ? 'play' : 'pause'} size={11} />
+        </button>
+        <button class="pbtn" disabled={focus.eyeCare.paused} onclick={() => onEyeAction('skip')}
+          title={focus.eyeCare.phase === 'preparing' ? 'Skip this rest' : 'Rest now'} aria-label="Skip current phase">
+          <Icon name="skip" size={11} />
+        </button>
         <button
           class="pbtn"
           onclick={onResetEyeCare}
@@ -103,9 +113,7 @@
     </div>
   {:else if timer}
     <div
-      class="timer-pill"
-      class:paused={timer.state === 'paused'}
-      class:done={timer.state === 'completed'}
+      class={['timer-pill', { 'paused': timer.state === 'paused', 'done': timer.state === 'completed' }]}
       data-tauri-drag-region
     >
       <div class="progress-bar" style={`width: ${timerProgress}%;`}></div>

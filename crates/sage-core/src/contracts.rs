@@ -6,9 +6,10 @@ use uuid::Uuid;
 
 pub const DEFAULT_ACCENT: &str = "#58B994";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VoiceState {
+    #[default]
     Ready,
     Listening,
     Thinking,
@@ -18,59 +19,40 @@ pub enum VoiceState {
     Disconnected,
 }
 
-impl Default for VoiceState {
-    fn default() -> Self {
-        Self::Ready
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ControlMode {
+    #[default]
     Default,
     Observe,
     Guide,
     Execute,
 }
 
-impl Default for ControlMode {
-    fn default() -> Self {
-        Self::Default
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderRoute {
+    #[default]
     GeminiLive,
-}
-
-impl Default for ProviderRoute {
-    fn default() -> Self {
-        Self::GeminiLive
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolPermissionMode {
+    #[serde(alias = "auto")]
     Automatic,
+    #[serde(alias = "confirm")]
     Ask,
     Disabled,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeMode {
+    #[default]
     Dark,
     Light,
     HighContrast,
-}
-
-impl Default for ThemeMode {
-    fn default() -> Self {
-        Self::Dark
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,7 +79,7 @@ pub enum ApprovalDecision {
 }
 
 fn default_voice_toggle() -> String {
-    "Alt+J".to_string()
+    "Ctrl+Alt+J".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -108,7 +90,7 @@ pub struct ShortcutBindings {
     pub push_to_talk: String,
     pub screen_picker: String,
     pub emergency_stop: String,
-    pub legacy_alt_j: bool,
+    pub dictation: String,
 }
 
 impl Default for ShortcutBindings {
@@ -119,7 +101,7 @@ impl Default for ShortcutBindings {
             push_to_talk: "Ctrl+Alt+V".to_string(),
             screen_picker: "Ctrl+Alt+G".to_string(),
             emergency_stop: "Ctrl+Alt+End".to_string(),
-            legacy_alt_j: false,
+            dictation: "Ctrl+Alt+D".into(),
         }
     }
 }
@@ -153,8 +135,17 @@ impl Default for AppearanceSettings {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct VoiceSettings {
+    pub dictation_model: String,
+    pub translation_model: String,
+    pub translate_to: String,
+    pub dictation_languages: Vec<String>,
+    pub vocabulary: Vec<String>,
+    pub verbatim: bool,
+    pub auto_insert: bool,
+    pub silence_ms: u32,
+    pub speak_completions: bool,
     pub enabled: bool,
     pub wake_word_enabled: bool,
     pub wake_sensitivity: f32,
@@ -174,6 +165,15 @@ impl Default for VoiceSettings {
         Self {
             enabled: true,
             wake_word_enabled: false,
+            dictation_model: "gemini-3.5-transcribe-live".into(),
+            translation_model: "gemini-3.5-live-translate-preview".into(),
+            translate_to: String::new(),
+            dictation_languages: vec![],
+            vocabulary: vec![],
+            verbatim: false,
+            auto_insert: true,
+            silence_ms: 0,
+            speak_completions: false,
             wake_sensitivity: 0.55,
             noise_calibration: 0.4,
             echo_suppression: true,
@@ -274,12 +274,18 @@ pub struct AppSettings {
     pub approved_folders: Vec<String>,
     pub site_aliases: BTreeMap<String, String>,
     pub tool_permissions: BTreeMap<String, ToolPermissionMode>,
+    #[serde(default = "default_memory_limit")]
+    pub memory_limit: usize,
     pub audit_retention_days: u32,
     pub active_workspace: String,
     pub assistant_instructions: String,
     pub cua_max_actions: u32,
     pub cua_max_duration_secs: u64,
     pub external_cua_endpoint: String,
+}
+
+fn default_memory_limit() -> usize {
+    12
 }
 
 impl Default for AppSettings {
@@ -301,6 +307,7 @@ impl Default for AppSettings {
             approved_folders: Vec::new(),
             site_aliases,
             tool_permissions: BTreeMap::new(),
+            memory_limit: default_memory_limit(),
             audit_retention_days: 30,
             active_workspace: "Default".to_string(),
             assistant_instructions: "Be concise, accurate, and explain what requires permission before acting.".to_string(),

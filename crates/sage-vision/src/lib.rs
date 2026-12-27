@@ -184,3 +184,31 @@ mod tests {
         assert_eq!(q.pop_latest().unwrap().meta.frame_id, "f2");
     }
 }
+
+/// Drop identical JPEGs before queueing them. A manual inspection always sends one frame.
+#[derive(Default)]
+pub struct FrameFilter(Option<u32>);
+impl FrameFilter {
+    pub fn accept(&mut self, frame: &[u8], force: bool) -> bool {
+        let (mut a, mut b) = (1u32, 0u32);
+        for chunk in frame.chunks(5552) {
+            for &byte in chunk {
+                a += u32::from(byte);
+                b += a
+            }
+            a %= 65521;
+            b %= 65521;
+        }
+        let sum = (b << 16) | a;
+        self.0.replace(sum) != Some(sum) || force
+    }
+}
+#[test]
+fn dedup_allows_manual_inspection() {
+    let mut filter = FrameFilter::default();
+    assert!(filter.accept(b"Wikipedia", false));
+    assert_eq!(filter.0, Some(0x11e60398));
+    assert!(!filter.accept(b"Wikipedia", false));
+    assert!(filter.accept(b"Wikipedia", true));
+    assert!(filter.accept(b"changed", false));
+}

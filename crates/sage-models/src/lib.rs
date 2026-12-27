@@ -210,28 +210,58 @@ fn decode_ws_text(msg: &Message) -> Option<String> {
     }
 }
 
+pub fn dictation_setup(voice: &sage_core::VoiceSettings) -> serde_json::Value {
+    let target = voice.translate_to.trim();
+    let model = if target.is_empty() {
+        &voice.dictation_model
+    } else {
+        &voice.translation_model
+    };
+    let mut setup = json!({
+        "model":normalize_live_model(model),
+        "generationConfig":{"responseModalities":["TEXT"]},
+        "inputAudioTranscription":{"languageCodes":voice.dictation_languages,"mode":if voice.verbatim{"VERBATIM"}else{"SMART"}}
+    });
+    if !voice.vocabulary.is_empty() {
+        setup["inputAudioTranscription"]["customVocabulary"] = json!(voice.vocabulary)
+    }
+    if !target.is_empty() {
+        setup["generationConfig"]["translationConfig"] =
+            json!({"targetLanguageCode":target,"echoTargetLanguage":false});
+        setup["outputAudioTranscription"] = json!({});
+    }
+    json!({"setup":setup})
+}
+
+pub async fn connect_dictation(
+    key: &str,
+    voice: &sage_core::VoiceSettings,
+) -> Result<ConnectedLiveSession, ModelError> {
+    let setup = dictation_setup(voice);
+    let model = setup["setup"]["model"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    try_connect_once(key, &model, "v1alpha", setup, "dictation").await
+}
+
 async fn try_connect_once(
     api_key: &str,
     normalized_model: &str,
     api_version: &str,
-    voice_name: &str,
-    system_instruction: &str,
-    include_transcriptions: bool,
-    include_tools: bool,
+    setup: serde_json::Value,
+    mode: &str,
 ) -> Result<ConnectedLiveSession, ModelError> {
     let ws_url = gemini_live_ws_url(api_key, api_version)?;
     let (mut ws, _) = tokio::time::timeout(Duration::from_secs(12), connect_async(&ws_url))
         .await
-        .map_err(|_| ModelError::WebSocket(format!("Timed out connecting to Gemini Live ({api_version}).")))?
+        .map_err(|_| {
+            ModelError::WebSocket(format!(
+                "Timed out connecting to Gemini Live ({api_version})."
+            ))
+        })?
         .map_err(|e| ModelError::WebSocket(format!("Connection failed ({api_version}): {e}")))?;
 
-    let setup = build_live_setup_payload(
-        normalized_model,
-        voice_name,
-        system_instruction,
-        include_transcriptions,
-        include_tools,
-    );
     ws.send(Message::Text(setup.to_string().into()))
         .await
         .map_err(|e| ModelError::WebSocket(format!("Failed sending setup ({api_version}): {e}")))?;
@@ -245,11 +275,7 @@ async fn try_connect_once(
                         ws,
                         model: normalized_model.to_string(),
                         api_version: api_version.to_string(),
-                        setup_mode: if include_transcriptions && include_tools {
-                            "full".to_string()
-                        } else {
-                            "minimal".to_string()
-                        },
+                        setup_mode: mode.into(),
                     });
                 }
                 let _ = ws.close(None).await;
@@ -294,6 +320,7 @@ pub async fn connect_gemini_live_with_fallback(
     voice_name: &str,
     system_instruction: &str,
     local_only: bool,
+    extra_tools: &[serde_json::Value],
 ) -> Result<ConnectedLiveSession, ModelError> {
     if local_only {
         return Err(ModelError::OfflineBlocked("Gemini Live requires cloud access.".into()));
@@ -308,17 +335,17 @@ pub async fn connect_gemini_live_with_fallback(
     let mut last_err = ModelError::WebSocket("No connection attempts made.".into());
 
     for ver in api_version_candidates(preferred_api_version) {
-        match try_connect_once(
-            api_key,
+        let mut setup = build_live_setup_payload(
             &normalized_model,
-            ver,
             voice_name,
             system_instruction,
             true,
             true,
-        )
-        .await
-        {
+        );
+        if let Some(decls) = setup["setup"]["tools"][0]["functionDeclarations"].as_array_mut() {
+            decls.extend_from_slice(extra_tools)
+        }
+        match try_connect_once(api_key, &normalized_model, ver, setup, "full").await {
             Ok(sess) => return Ok(sess),
             Err(err_full) => {
                 // Retry once without transcription/tools in case this model variant rejects optional setup fields.
@@ -330,16 +357,30 @@ pub async fn connect_gemini_live_with_fallback(
                     || err_text.contains("1007")
                     || err_text.contains("1003");
                 if maybe_field_rejection {
-                    if let Ok(sess) = try_connect_once(
-                        api_key,
+                    if !extra_tools.is_empty() {
+                        let plain = build_live_setup_payload(
+                            &normalized_model,
+                            voice_name,
+                            system_instruction,
+                            true,
+                            true,
+                        );
+                        if let Ok(sess) =
+                            try_connect_once(api_key, &normalized_model, ver, plain, "builtin")
+                                .await
+                        {
+                            return Ok(sess);
+                        }
+                    }
+                    let minimal = build_live_setup_payload(
                         &normalized_model,
-                        ver,
                         voice_name,
                         system_instruction,
                         false,
                         false,
-                    )
-                    .await
+                    );
+                    if let Ok(sess) =
+                        try_connect_once(api_key, &normalized_model, ver, minimal, "minimal").await
                     {
                         return Ok(sess);
                     }
@@ -367,6 +408,7 @@ pub async fn test_gemini_live(
         voice_name,
         "You are Sage, a concise Windows 11 desktop assistant.",
         local_only,
+        &[],
     )
     .await?;
     let _ = sess.ws.close(None).await;
@@ -413,9 +455,13 @@ pub async fn list_gemini_live_models(
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .build()?;
-    let resp = client.get(endpoint).send().await?;
+    let resp = client
+        .get(endpoint)
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)?;
     let status = resp.status();
-    let json: serde_json::Value = resp.json().await?;
+    let json: serde_json::Value = resp.json().await.map_err(reqwest::Error::without_url)?;
     if !status.is_success() {
         let msg = json["error"]["message"].as_str().unwrap_or("Failed to list Gemini models");
         return Err(ModelError::Provider(format!("{status}: {msg}")));
@@ -721,6 +767,19 @@ pub fn sage_live_tool_declarations() -> serde_json::Value {
             ]
         }
     ])
+}
+
+#[test]
+fn dictation_is_isolated_and_translation_uses_target_config() {
+    let mut v = sage_core::VoiceSettings::default();
+    let payload = dictation_setup(&v);
+    assert_eq!(payload["setup"]["inputAudioTranscription"]["mode"], "SMART");
+    assert!(payload["setup"].get("tools").is_none());
+    v.translate_to = "te".into();
+    assert_eq!(
+        dictation_setup(&v)["setup"]["generationConfig"]["translationConfig"]["targetLanguageCode"],
+        "te"
+    );
 }
 
 #[cfg(test)]

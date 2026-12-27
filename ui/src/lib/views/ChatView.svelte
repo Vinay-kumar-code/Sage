@@ -8,6 +8,12 @@
   import Icon from '../components/Icon.svelte';
 
   interface Props {
+    shortcuts: import('../types').ShortcutBindings;
+    dictation: import('../types').DictationStatus;
+    dictating: boolean;
+    onDictate: () => void;
+    onCancelDictation: () => void;
+    onInspect: () => void;
     messages: ChatMessage[];
     workspace: string;
     privateMode: boolean;
@@ -22,6 +28,7 @@
     liveInputDraft: string;
     liveOutputDraft: string;
     localOnly: boolean;
+    memoryLimit: number;
     memories: MemoryEntry[];
     excludedMemoryIds: string[];
     approvals: ApprovalRequest[];
@@ -39,6 +46,7 @@
   }
 
   let {
+    shortcuts, dictation, dictating, onDictate, onCancelDictation, onInspect,
     messages,
     workspace,
     privateMode,
@@ -53,7 +61,7 @@
     liveInputDraft,
     liveOutputDraft,
     localOnly,
-    memories,
+    memoryLimit, memories,
     excludedMemoryIds,
     approvals,
     tools,
@@ -104,17 +112,19 @@
     }
   }
 
-  function copyText(text: string) {
-    navigator.clipboard?.writeText(text).catch(() => {});
+  let copyFeedback = $state('');
+  async function copyText(text: string) {
+    try { await navigator.clipboard.writeText(text); copyFeedback = 'Copied'; }
+    catch { copyFeedback = 'Select the text and press Ctrl+C'; }
+    window.setTimeout(() => { copyFeedback = ''; }, 3000);
   }
 
   const quickPrompts = [
-    'Start a 25-minute timer',
-    '/stopwatch Deep work',
-    '/pomodoro 25/5',
-    '/202020',
-    'sqrt(144) + 25 * 4',
-    '/status'
+    {label:'Focus for 25 min', icon:'timer', text:'Start a 25-minute timer'},
+    {label:'Start stopwatch', icon:'play', text:'/stopwatch Deep work'},
+    {label:'Pomodoro', icon:'flame', text:'/pomodoro 25/5'},
+    {label:'Eye care', icon:'eye', text:'/202020'},
+    {label:'System status', icon:'cursor', text:'/status'}
   ];
 </script>
 
@@ -122,57 +132,80 @@
   <header class="chat-head card">
     <div class="row-wrap">
       <h2 style="margin:0; font-size:17px;">{privateMode ? 'Private chat' : workspace}</h2>
-      <span class="badge" class:badge-accent={liveActive}>
+      <span class={['badge', { 'badge-accent': liveActive }]}>
         {localOnly ? 'Offline' : liveActive ? `Live · ${liveModel}` : liveModel}
       </span>
       <button
         type="button"
-        class="badge"
-        class:badge-accent={controlMode === 'default'}
+        class={['badge', { 'badge-accent': controlMode === 'default' }]}
         onclick={() => onSetControlMode('default')}
         title="Default mode keeps Observe, Guide, and Execute tools active together"
       >
-        {controlMode === 'default' ? 'Unified · Observe / Guide / Execute' : `Mode: ${controlMode} (click for Default)`}
+        {controlMode === 'default' ? 'Computer control' : `Mode: ${controlMode} (click for Default)`}
       </button>
     </div>
 
     <div class="row-wrap">
       <button
-        class="btn btn-sm btn-pill"
-        class:btn-danger={liveActive}
-        class:btn-primary={!liveActive}
+        class={['btn btn-sm btn-pill', { 'btn-danger': liveActive, 'btn-primary': !liveActive }]}
         onclick={onToggleLive}
-        disabled={localOnly || liveConnecting}
-        title="Global shortcut: Alt+J"
+        disabled={localOnly || liveConnecting || dictating}
+        title={shortcuts.voiceToggle}
       >
         <Icon name={liveActive ? 'stop' : 'mic'} size={13} />
-        {liveConnecting ? 'Connecting…' : liveActive ? 'End Live (Alt+J)' : 'Start Live (Alt+J)'}
+        {liveConnecting ? 'Connecting…' : liveActive ? 'End voice' : 'Voice'}
       </button>
 
-      {#if liveActive}
-        <button class="btn btn-sm btn-pill" class:btn-danger={micMuted} onclick={onToggleMute}>
+      <button class={['btn btn-sm btn-pill', { 'btn-primary': dictating }]}
+        onclick={onDictate} disabled={localOnly || liveActive || liveConnecting || dictation.phase === 'processing'}
+        title={shortcuts.dictation}>
+        <Icon name={dictating ? 'stop' : 'dictate'} size={14}/>
+        {dictating ? 'Finish' : 'Dictate'}
+      </button>
+      {#if liveActive || micMuted}
+        <button class={['btn btn-sm btn-pill', { 'btn-danger': micMuted }]} onclick={onToggleMute}>
           <Icon name={micMuted ? 'mic-off' : 'mic'} size={13} />
           {micMuted ? 'Unmute' : 'Mute'}
         </button>
       {/if}
 
       <button
-        class="btn btn-sm btn-pill"
-        class:btn-danger={sharingActive}
+        class={['btn btn-sm btn-pill', { 'btn-danger': sharingActive }]}
         onclick={onToggleScreenShare}
-        disabled={localOnly}
-        title="Stream screen frames (1 FPS JPEG) to Gemini Live"
+        disabled={localOnly || dictating}
+        title="Send changed frames every two seconds to Gemini Live"
       >
         <Icon name="screen" size={13} />
         {sharingActive ? 'Stop share' : 'Share'}
       </button>
 
-      <button class="btn btn-sm btn-pill" class:btn-primary={privateMode} onclick={onTogglePrivate}>
+      {#if !sharingActive}
+        <button class="btn btn-sm btn-pill" onclick={onInspect} disabled={localOnly || dictating} title="Share one image with Gemini Live">Inspect once</button>
+      {/if}
+      <button class={['btn btn-sm btn-pill', { 'btn-primary': privateMode }]} onclick={onTogglePrivate}>
         <Icon name="shield" size={13} /> {privateMode ? 'Private ON' : 'Private'}
       </button>
       <button class="btn btn-sm btn-pill" onclick={onClear}>Clear</button>
     </div>
   </header>
+
+  {#if copyFeedback}<div class="subtle" role="status">{copyFeedback}</div>{/if}
+  {#if dictating || dictation.preview || dictation.phase === 'error'}
+    <section class="card transcript" aria-live="polite">
+      <div class="row-wrap">
+        <Icon name="dictate" size={16} />
+        <strong>{dictation.message}</strong>
+        {#if dictating}
+          <meter min="0" max="1" value={micLevel} aria-label="Microphone level"></meter>
+          <button class="btn btn-sm btn-pill" onclick={onCancelDictation}>Cancel</button>
+        {:else if dictation.preview}
+          <button class="btn btn-sm btn-pill" onclick={() => copyText(dictation.preview)}>Copy</button>
+          <button class="btn btn-sm btn-pill" onclick={() => draft = dictation.preview}>Use in chat</button>
+        {/if}
+      </div>
+      {#if dictation.preview}<div class="dict-text">{dictation.preview}</div>{/if}
+    </section>
+  {/if}
 
   {#if liveActive || sharingActive}
     <div class="card live-strip">
@@ -182,7 +215,7 @@
           <div>
             <strong>{liveActive ? 'Gemini Live connected' : 'Preparing screen share'}</strong>
             <div class="subtle">
-              {micMuted ? 'Mic muted' : 'Streaming 16 kHz PCM'} · {sharingActive ? 'Screen share active (1 FPS JPEG)' : 'Screen share off'} · Alt+J to toggle
+              {micMuted ? 'Mic muted' : 'Streaming 16 kHz PCM'} · {sharingActive ? 'Screen share active (changed frames)' : 'Screen share off'} · {shortcuts.voiceToggle} to toggle
             </div>
           </div>
         </div>
@@ -203,7 +236,7 @@
   {#if !privateMode && memories.length > 0}
     <div class="context-bar card-subtle">
       <button class="ctx-toggle" onclick={() => (showContext = !showContext)}>
-        Workspace memories: {memories.filter((m) => !excludedMemoryIds.includes(m.id)).length} of {memories.length} active {showContext ? '▾' : '▸'}
+        Workspace memories · {Math.min(memoryLimit,memories.filter((m) => !excludedMemoryIds.includes(m.id)).length)} of {memories.length} included at next start {showContext ? '▾' : '▸'}
       </button>
       {#if showContext}
         <div class="ctx-list">
@@ -224,25 +257,33 @@
   {/if}
 
   <div class="messages" aria-live="polite">
-    {#if messages.length === 0 && !liveInputDraft && !liveOutputDraft}
-      <div class="empty card">
-        <div class="row" style="gap:8px; margin-bottom:6px;">
-          <span class="hero-orb"></span>
-          <strong style="font-size:16px;">Ready in unified Default mode</strong>
+    {#if messages.length === 0 && !liveInputDraft && !liveOutputDraft && !dictating && !dictation.preview}
+      <section class="welcome">
+        <div class="halo" aria-hidden="true">
+          <div class="signal">
+            {#each [9,16,26,17,35,49,29,18,40,28,17,23,11] as height}
+              <i style:height={height+'px'}></i>
+            {/each}
+          </div>
         </div>
-        <p class="muted" style="margin:0 0 14px;">
-          Press <kbd class="kbd">Alt+J</kbd> anywhere to start Gemini Live voice with screen sharing, observe, highlight, and computer control active together. Or launch any timer below.
-        </p>
-        <div class="row-wrap">
+        <h1>{liveActive ? 'Listening' : 'How can I help?'}</h1>
+        {#if localOnly}
+          <p>Try a timer, a calculation or a local command.</p>
+        {:else if liveActive}
+          <p>{micMuted ? 'Your microphone is muted.' : 'Speak naturally or type a message below.'}</p>
+        {:else}
+          <p>Talk to Sage <kbd class="kbd">{shortcuts.voiceToggle}</kbd> <span>or</span> dictate in an app <kbd class="kbd">{shortcuts.dictation}</kbd></p>
+        {/if}
+        <div class="quick">
           {#each quickPrompts as p}
-            <button class="btn btn-sm btn-pill" onclick={() => onSend(p)}>{p}</button>
+            <button class="btn btn-pill" onclick={() => onSend(p.text)}><Icon name={p.icon} size={15}/>{p.label}</button>
           {/each}
         </div>
-      </div>
+      </section>
     {/if}
 
     {#each messages as msg}
-      <article class="msg" class:user={msg.role === 'user'} class:sys={msg.role === 'system'}>
+      <article class={['msg', { 'user': msg.role === 'user', 'sys': msg.role === 'system' }]}>
         <div class="msg-meta">
           <strong>{msg.role === 'user' ? 'You' : msg.role === 'system' ? 'Action' : 'Sage'}</strong>
           {#if msg.route}
@@ -326,7 +367,7 @@
     <button type="button" class="btn btn-sm btn-pill" onclick={() => (showTools = !showTools)} title="Browse commands">/</button>
     <input
       class="composer-input"
-      placeholder={liveActive ? 'Type into live session, or press Alt+J to end voice' : 'Command Sage (/timer, /stopwatch, /pomodoro, /202020) or Alt+J for voice'}
+      placeholder={liveActive ? 'Type into Live or end voice with ' + shortcuts.voiceToggle : 'Try /timer, /stopwatch, /pomodoro, /202020 or use voice'}
       bind:value={draft}
       onkeydown={onKeydown}
       disabled={sending}
@@ -334,11 +375,10 @@
     />
     <button
       type="button"
-      class="btn btn-sm btn-pill"
-      class:btn-danger={liveActive}
+      class={['btn btn-sm btn-pill', { 'btn-danger': liveActive }]}
       onclick={onToggleLive}
-      disabled={localOnly || liveConnecting}
-      title="Toggle Gemini Live voice (Alt+J)"
+      disabled={localOnly || liveConnecting || dictating}
+      title={shortcuts.voiceToggle}
     >
       <Icon name={liveActive ? 'stop' : 'mic'} size={14} />
     </button>
@@ -349,11 +389,27 @@
 </div>
 
 <style>
-  .chat-shell { display: flex; flex-direction: column; height: 100%; gap: 10px; }
+  .transcript { border-color: var(--sage-accent-border); background: linear-gradient(105deg,var(--sage-accent-soft),var(--bg-panel)); padding: 12px 16px; }
+  .transcript strong { flex:1; }
+  .dict-text { margin-top:8px; line-height:1.6; white-space:pre-wrap; overflow:auto; max-height:120px; overflow-wrap:anywhere; user-select:text; }
+
+  .chat-shell { display: flex; flex-direction: column; flex:1; min-height:0; gap: 12px; }
   .chat-head { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; padding: 11px 14px; }
   .live-strip { display: flex; flex-direction: column; gap: 10px; padding: 10px 14px; border-color: var(--sage-accent-border); box-shadow: var(--shadow-sm), var(--shadow-glow); }
   .live-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--sage-accent); box-shadow: 0 0 12px var(--sage-accent); }
-  .hero-orb { width: 12px; height: 12px; border-radius: 50%; background: var(--sage-accent); box-shadow: 0 0 16px var(--sage-accent); }
+  .welcome { text-align:center; margin:auto; padding:24px 0; isolation:isolate; }
+  .halo { display:grid; place-items:center; position:relative; }
+  .halo::before { content:""; position:absolute; z-index:-1; width:100%; height:330px; background:radial-gradient(ellipse,var(--sage-accent-soft),transparent 66%); }
+  .signal { display:flex; align-items:center; justify-content:center; gap:4px; width:112px; height:112px; border-radius:50%;
+    background:linear-gradient(135deg,var(--sage-accent-soft),var(--bg-elevated)); border:1px solid var(--sage-accent-border);
+    box-shadow: inset 2px 3px 12px var(--sage-accent-soft),0 0 0 9px rgba(var(--sage-accent-rgb),.04),0 0 0 20px rgba(var(--sage-accent-rgb),.025); }
+  .signal i { width:2.5px; border-radius:4px; background:linear-gradient(var(--sage-accent-hover),var(--sage-accent)); box-shadow:0 0 9px var(--sage-accent-focus); }
+  .welcome h1 { margin:34px auto 10px; font-size:clamp(23px,3vw,35px); letter-spacing:-.045em; font-weight:600; }
+  .welcome p { margin:0; line-height:2; color:var(--text-muted); }
+  .welcome p span { padding:0 4px; }
+  .quick { display:flex; justify-content:center; flex-wrap:wrap; gap:8px; max-width:530px; margin:26px auto 0; }
+  .quick :global(svg) { color:var(--sage-accent); }
+  @media (max-height:630px) { .signal { width:82px;height:82px;gap:3px; } .welcome h1{ margin:20px 0 4px; } .quick{margin-top:14px} }
   .kbd { padding: 1px 6px; border-radius: 6px; border: 1px solid var(--border-strong); background: var(--bg-panel); font-family: "Cascadia Code", monospace; font-size: 11.5px; }
   .meter-wrap { width: 124px; height: 7px; border-radius: 999px; background: var(--bg-panel); border: 1px solid var(--border); overflow: hidden; }
   .meter-fill { height: 100%; background: linear-gradient(90deg, var(--sage-accent), var(--sage-accent-hover)); transition: width 70ms linear; }
@@ -361,10 +417,9 @@
   .share-preview img { width: 140px; max-height: 82px; object-fit: cover; border-radius: 10px; border: 1px solid var(--border-strong); }
   .context-bar { padding: 8px 12px; }
   .ctx-toggle { background: none; border: none; color: var(--text-muted); font-size: 12px; padding: 0; }
-  .ctx-list { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+  .ctx-list { max-height:160px; overflow-y:auto; display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
   .ctx-item { display: flex; align-items: center; gap: 8px; font-size: 12.2px; }
-  .messages { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding-right: 4px; }
-  .empty { max-width: 720px; margin: 12px 0; }
+  .messages { flex: 1; min-height:100px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; padding-right: 4px; }
   .msg {
     padding: 12px 15px;
     border-radius: 16px;

@@ -1,6 +1,7 @@
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+#[cfg(windows)]
 use std::path::{Path, PathBuf};
 use sysinfo::{Disks, Networks, System};
 
@@ -225,7 +226,7 @@ pub fn discover_apps(aliases: &BTreeMap<String, String>) -> Vec<AppEntry> {
         }
     }
 
-    entries.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    entries.sort_by_cached_key(|entry| entry.name.to_lowercase());
     entries.dedup_by(|a, b| a.name.eq_ignore_ascii_case(&b.name) && a.path == b.path);
     entries
 }
@@ -348,7 +349,7 @@ pub fn execute_power_action(action: &str) -> Result<String, String> {
             }
             #[cfg(not(windows))]
             {
-                Ok("Simulated lock (Windows-only action).".to_string())
+                Err("Power control requires Windows.".into())
             }
         }
         "sleep" => {
@@ -362,35 +363,32 @@ pub fn execute_power_action(action: &str) -> Result<String, String> {
             }
             #[cfg(not(windows))]
             {
-                Ok("Simulated sleep (Windows-only action).".to_string())
+                Err("Power control requires Windows.".into())
             }
         }
-        "restart" => {
+        "restart" | "shutdown" => {
             #[cfg(windows)]
             {
-                std::process::Command::new("shutdown")
-                    .args(["/r", "/t", "5"])
-                    .spawn()
-                    .map_err(|e| e.to_string())?;
-                Ok("Restart scheduled in 5 seconds.".to_string())
+                use std::os::windows::process::CommandExt;
+                let flag = if action == "restart" { "/r" } else { "/s" };
+                let system =
+                    std::env::var_os("SystemRoot").ok_or("Windows directory unavailable.")?;
+                // No forced termination of applications with unsaved documents.
+                let result = std::process::Command::new(
+                    PathBuf::from(system).join("System32").join("shutdown.exe"),
+                )
+                .args([flag, "/t", "0"])
+                .creation_flags(0x08000000)
+                .status()
+                .map_err(|e| e.to_string())?;
+                if !result.success() {
+                    return Err(format!("Windows rejected {action} ({result})."));
+                }
+                Ok(format!("Windows accepted {action}."))
             }
             #[cfg(not(windows))]
             {
-                Ok("Simulated restart (Windows-only action).".to_string())
-            }
-        }
-        "shutdown" => {
-            #[cfg(windows)]
-            {
-                std::process::Command::new("shutdown")
-                    .args(["/s", "/t", "5"])
-                    .spawn()
-                    .map_err(|e| e.to_string())?;
-                Ok("Shutdown scheduled in 5 seconds.".to_string())
-            }
-            #[cfg(not(windows))]
-            {
-                Ok("Simulated shutdown (Windows-only action).".to_string())
+                Err("Power control requires Windows.".into())
             }
         }
         other => Err(format!("Unsupported power action: {other}")),
@@ -421,8 +419,8 @@ pub fn sample_system_status() -> SystemStatusSnapshot {
     let active_interfaces: Vec<String> = networks
         .list()
         .keys()
-        .cloned()
         .take(12)
+        .cloned()
         .collect();
 
     let (battery_pct, battery_charging, battery_note) = read_battery();
@@ -461,7 +459,7 @@ pub fn list_top_processes(limit: usize) -> Vec<serde_json::Value> {
             )
         })
         .collect();
-    list.sort_by(|a, b| b.0.cmp(&a.0));
+    list.sort_by_key(|entry| std::cmp::Reverse(entry.0));
     list.into_iter().take(limit.clamp(1, 50)).map(|(_, v)| v).collect()
 }
 
@@ -771,6 +769,91 @@ pub fn focus_window_by_query(query: &str, hwnd_opt: Option<isize>) -> Result<Win
         let _ = target;
         Err("Window focusing is only supported on Windows.".to_string())
     }
+}
+
+/// Capture identity, never control text. Do not switch back to an old window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DictationTarget {
+    window: isize,
+    process: u32,
+    thread: u32,
+    focus: isize,
+    caret: isize,
+}
+
+#[cfg(windows)]
+pub fn dictation_target() -> Option<DictationTarget> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        let window = GetForegroundWindow();
+        let mut process = 0;
+        let thread = GetWindowThreadProcessId(window, &mut process);
+        if thread == 0 || process == std::process::id() {
+            return None;
+        }
+        let mut info: GUITHREADINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of_val(&info) as u32;
+        if GetGUIThreadInfo(thread, &mut info) == 0 || info.hwndFocus.is_null() {
+            return None;
+        }
+        let mut name = [0u16; 128];
+        let len = GetClassNameW(info.hwndFocus, name.as_mut_ptr(), 128);
+        let class = String::from_utf16_lossy(&name[..len.max(0) as usize]).to_ascii_lowercase();
+        if class.contains("password")
+            || (class.contains("edit") && GetWindowLongW(info.hwndFocus, GWL_STYLE) & 0x20 != 0)
+        {
+            return None;
+        }
+        Some(DictationTarget {
+            window: window as isize,
+            process,
+            thread,
+            focus: info.hwndFocus as isize,
+            caret: info.hwndCaret as isize,
+        })
+    }
+}
+#[cfg(not(windows))]
+pub fn dictation_target() -> Option<DictationTarget> {
+    None
+}
+
+pub fn can_insert(target: DictationTarget) -> bool {
+    #[cfg(windows)]
+    if [0x10, 0x11, 0x12, 0x5b, 0x5c]
+        .into_iter()
+        .any(|key| unsafe {
+            windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(key) < 0
+        })
+    {
+        return false;
+    }
+    dictation_target() == Some(target)
+}
+
+pub fn active_window() -> Option<WindowInfo> {
+    list_open_windows()
+        .into_iter()
+        .find(|window| window.is_foreground)
+}
+
+/// Use a fixed message so the toast cannot leak task content or credentials.
+#[cfg(windows)]
+pub fn notify_hermes(completed: bool) -> windows::core::Result<()> {
+    use windows::{
+        core::HSTRING,
+        Data::Xml::Dom::XmlDocument,
+        UI::Notifications::{ToastNotification, ToastNotificationManager},
+    };
+    let text = if completed {
+        "Hermes finished a task."
+    } else {
+        "A Hermes task ended. Check Tasks for details."
+    };
+    let doc = XmlDocument::new()?;
+    doc.LoadXml(&HSTRING::from(format!(r#"<toast><visual><binding template="ToastGeneric"><text>Sage</text><text>{text}</text></binding></visual><audio silent="true"/></toast>"#)))?;
+    ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from("dev.sage.desktop"))?
+        .Show(&ToastNotification::CreateToastNotification(&doc)?)
 }
 
 #[cfg(test)]

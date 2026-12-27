@@ -1,0 +1,487 @@
+use crate::{integrations, state::AppState};
+use chrono::Utc;
+use sage_core::{AuditEntry, MemoryEntry, ToolPermissionMode as Mode};
+use serde_json::{json, Value};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tauri::AppHandle;
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+
+#[derive(Clone)]
+pub struct Context {
+    pub workspace: String,
+    pub private: bool,
+    pub excluded: Vec<String>,
+    pub cancel: tokio_util::sync::CancellationToken,
+}
+
+fn declaration(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
+    let mut p = json!({"type":"OBJECT","properties":properties});
+    if !required.is_empty() {
+        p["required"] = json!(required)
+    }
+    json!({"name":name,"description":description,"parameters":p})
+}
+
+pub fn extra(state: &AppState) -> Vec<Value> {
+    let s = json!({"type":"STRING"});
+    let b = json!({"type":"BOOLEAN"});
+    let mut tools = vec![
+        declaration(
+            "get_active_window",
+            "Read the foreground window title, application and bounds.",
+            json!({}),
+            &[],
+        ),
+        declaration(
+            "inspect_screen",
+            "Request one fresh image. Wait for the user to select a screen before describing it.",
+            json!({}),
+            &[],
+        ),
+        declaration(
+            "toggle_live_screen_vision",
+            "Start or stop continuous sharing with user-selected source.",
+            json!({"enabled":b}),
+            &["enabled"],
+        ),
+        declaration(
+            "save_memory",
+            "Save a fact explicitly requested by the user.",
+            json!({"content":s,"category":s,"pinned":b}),
+            &["content"],
+        ),
+        declaration(
+            "recall_memories",
+            "Search this workspace's memories.",
+            json!({"query":s}),
+            &[],
+        ),
+        declaration(
+            "pin_memory",
+            "Pin or unpin a memory by id.",
+            json!({"id":s,"pinned":b}),
+            &["id", "pinned"],
+        ),
+        declaration(
+            "delete_memory",
+            "Delete one memory by id.",
+            json!({"id":s}),
+            &["id"],
+        ),
+        declaration(
+            "power_control",
+            "Request a Windows power action. The user must approve locally.",
+            json!({"action":{"type":"STRING","enum":["lock","sleep","restart","shutdown"]}}),
+            &["action"],
+        ),
+        declaration(
+            "delegate_to_hermes",
+            "Delegate a user task to the configured Hermes server.",
+            json!({"instruction":s}),
+            &["instruction"],
+        ),
+        declaration(
+            "list_hermes_tasks",
+            "List recent Hermes task IDs and status.",
+            json!({}),
+            &[],
+        ),
+        declaration(
+            "check_hermes_task",
+            "Refresh a Hermes task by id.",
+            json!({"id":s}),
+            &["id"],
+        ),
+        declaration(
+            "steer_hermes_task",
+            "Give a running task further instructions.",
+            json!({"id":s,"input":s}),
+            &["id", "input"],
+        ),
+        declaration(
+            "stop_hermes_task",
+            "Stop a Hermes task.",
+            json!({"id":s}),
+            &["id"],
+        ),
+        declaration(
+            "respond_hermes_approval",
+            "Respond to a pending request after local confirmation.",
+            json!({"id":s,"request_id":s,"choice":{"type":"STRING","enum":["once","deny"]}}),
+            &["id", "request_id", "choice"],
+        ),
+    ];
+    for tool in sage_mcp::builtin_local_tools("sage-local-utilities") {
+        tools.push(json!({"name":tool.name,"description":tool.description,"parameters":sage_mcp::sanitize_schema(&tool.input_schema)}))
+    }
+    for tool in state
+        .mcp_tools
+        .lock()
+        .unwrap()
+        .values()
+        .flatten()
+        .filter(|tool| tool.namespaced_name.starts_with("mcp_"))
+        .take(64)
+    {
+        tools.push(json!({"name":tool.namespaced_name,"description":tool.description,"parameters":tool.input_schema}))
+    }
+    // Gemini uses enum names for the type field. Preserve arbitrary property names.
+    for tool in &mut tools {
+        gemini_types(&mut tool["parameters"]);
+    }
+    tools
+}
+fn gemini_types(schema: &mut Value) {
+    if let Some(name) = schema["type"].as_str() {
+        schema["type"] = json!(name.to_ascii_uppercase());
+    }
+    if let Some(map) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+        for sub in map.values_mut() {
+            gemini_types(sub)
+        }
+    }
+    if let Some(items) = schema.get_mut("items") {
+        gemini_types(items)
+    }
+}
+
+pub fn descriptors(state: &AppState) -> Vec<sage_tools::ToolDescriptor> {
+    let mut tools = sage_tools::builtin_tool_descriptors();
+    let builtins = sage_models::sage_live_tool_declarations();
+    for d in builtins[0]["functionDeclarations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(extra(state).iter())
+    {
+        let name = d["name"].as_str().unwrap_or_default();
+        if !tools.iter().any(|t| t.name == name) {
+            tools.push(sage_tools::ToolDescriptor {
+                name: name.into(),
+                category: "Live".into(),
+                description: d["description"].as_str().unwrap_or_default().into(),
+                cloud_required: sage_policy::PolicyEngine::is_cloud_tool(name),
+            })
+        }
+    }
+    tools
+}
+
+pub fn chat_action(intent: &sage_core::LocalIntent) -> Option<&'static str> {
+    use sage_core::LocalIntent::*;
+    Some(match intent {
+        DateTime => "get_current_datetime",
+        SystemStatus => "get_system_status",
+        Calculate { .. } => "calculate",
+        StartTimer { .. } => "start_timer",
+        StartStopwatch { .. } => "start_stopwatch",
+        StartPomodoro { .. } => "start_pomodoro",
+        StartEyeCareTimer { .. } => "start_eye_care_timer",
+        SetTimerPillsHidden { .. } => "set_timer_pills_hidden",
+        StopAllTimers => "stop_all_timers",
+        ManageTimersBulk { .. } => "manage_timer",
+        SaveNote { .. } => "save_note",
+        WebSearch { .. } => "web_search",
+        Weather { .. } => "get_weather",
+        Wikipedia { .. } => "wikipedia_summary",
+        OpenWebsite { .. } => "open_website",
+        OpenApplication { .. } => "open_application",
+        MediaControl { .. } => "media_control",
+        Help | StopAllControl | ModelQuery { .. } | CreateWidgetPrompt { .. } => return None,
+    })
+}
+
+pub async fn authorize_chat(
+    app: &AppHandle,
+    state: &AppState,
+    name: &str,
+    preview: &str,
+) -> Result<(), String> {
+    let mode = state.policy.lock().unwrap().mode(name);
+    let start = Instant::now();
+    let token = state.cancel_token.lock().unwrap().clone();
+    let mut decision = match mode {
+        Mode::Disabled => Err(format!("Tool unavailable: {name}.")),
+        // File previews are editable and approved in the Tasks view.
+        Mode::Ask if name != "save_note" => confirm(app, name, preview).await,
+        _ => Ok(()),
+    };
+    if token.is_cancelled() || state.policy.lock().unwrap().mode(name) != mode {
+        decision = Err("Request cancelled because permissions changed or Sage was stopped.".into());
+    }
+    let _ = state.store.append_audit(&AuditEntry {
+        id: sage_core::new_id("aud"),
+        timestamp: Utc::now(),
+        source: "chat".into(),
+        action: name.into(),
+        decision: format!("{mode:?}"),
+        duration_ms: start.elapsed().as_millis() as u64,
+        status: if decision.is_err() {
+            "blocked"
+        } else if mode == Mode::Ask && name == "save_note" {
+            "pending"
+        } else {
+            "allowed"
+        }
+        .into(),
+        summary: format!("Chat permission for {name}"),
+    });
+    decision
+}
+
+pub async fn confirm(app: &AppHandle, name: &str, preview: &str) -> Result<(), String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let description = sage_policy::redact_secrets(preview);
+    if description.chars().count() > 3000 {
+        return Err("Request too long to review safely. Shorten it first.".into());
+    }
+    let detail = description;
+    let message = format!("Allow {name} once?\n\n{detail}\n\nThis request expires in 60 seconds.");
+    app.dialog()
+        .message(message)
+        .title("Sage · Confirm action")
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            "Allow once".into(),
+            "Cancel".into(),
+        ))
+        .show(move |answer| {
+            let _ = tx.send(answer);
+        });
+    if matches!(
+        tokio::time::timeout(Duration::from_secs(60), rx).await,
+        Ok(Ok(true))
+    ) {
+        Ok(())
+    } else {
+        Err("Declined or expired. No action taken.".into())
+    }
+}
+
+pub async fn execute(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    ctx: &Context,
+    name: &str,
+    args: &Value,
+) -> (Value, String) {
+    let start = Instant::now();
+    let mode = state.policy.lock().unwrap().live_mode(name);
+    let result = async {
+        if mode == Mode::Disabled {
+            return Err("Tool disabled.".into());
+        }
+        if ctx.private && name.contains("memor") {
+            return Err("Memory unavailable in private chat.".into());
+        }
+        if mode == Mode::Ask {
+            let mut preview = args.to_string();
+            if name == "respond_hermes_approval" {
+                let runs = state
+                    .store
+                    .list_hermes_runs(None)
+                    .map_err(|e| e.to_string())?;
+                let request = runs
+                    .iter()
+                    .find(|r| r.local_request_id == args["id"].as_str().unwrap_or_default())
+                    .and_then(|r| r.approval.as_ref())
+                    .ok_or("Approval missing")?;
+                preview = format!("Decision: {}\nRequest: {}", args["choice"], request);
+            }
+            confirm(app, name, &preview).await?;
+        }
+        if ctx.cancel.is_cancelled()
+            || state.policy.lock().unwrap().live_mode(name) != mode
+            || state.cua.lock().unwrap().emergency_stopped
+        {
+            return Err("Session stopped or permissions changed.".into());
+        }
+        dispatch(app, state, ctx, name, args).await
+    }
+    .await;
+    let (output, summary) = result.unwrap_or_else(|e: String| (json!({"error":e}), e));
+    let _ = state.store.append_audit(&AuditEntry {
+        id: sage_core::new_id("audit"),
+        timestamp: Utc::now(),
+        source: "live".into(),
+        action: name.into(),
+        decision: format!("{mode:?}"),
+        duration_ms: start.elapsed().as_millis() as u64,
+        status: if output.get("error").is_some() {
+            "blocked_or_failed"
+        } else {
+            "ok"
+        }
+        .into(),
+        summary: format!("Live tool {name}"),
+    });
+    (output, summary)
+}
+
+fn task_result(r: sage_store::HermesRunRecord) -> Value {
+    json!({"id":r.local_request_id,"status":r.status,"output":r.output_text.chars().take(8000).collect::<String>(),
+        "approval":r.approval,"error":r.error_text})
+}
+
+async fn dispatch(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    ctx: &Context,
+    name: &str,
+    args: &Value,
+) -> Result<(Value, String), String> {
+    let arg = |k: &str| args[k].as_str().unwrap_or_default().trim();
+    let id = arg("id");
+    let ws = &ctx.workspace;
+    let output = match name {
+        "get_active_window" => sage_tools::get_active_window(),
+        "power_control" => {
+            let action = arg("action");
+            sage_tools::validate_power_action(action)?;
+            json!(sage_windows::execute_power_action(action)?)
+        }
+        "inspect_screen" | "toggle_live_screen_vision" => {
+            let action = if name == "inspect_screen" {
+                "once"
+            } else if args["enabled"] == true {
+                "start"
+            } else {
+                "stop"
+            };
+            crate::tray::request_vision(app, action);
+            json!({"requested":action,"note":"The user selects the source. Do not claim to see a frame until it arrives."})
+        }
+        "recall_memories" => json!(state
+            .store
+            .recall_memories(ws, Some(arg("query")))
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter(|m| !ctx.excluded.contains(&m.id))
+            .take(12)
+            .collect::<Vec<_>>()),
+        "save_memory" => {
+            if arg("content").is_empty() {
+                return Err("Empty memory".into());
+            }
+            let entry = MemoryEntry {
+                id: sage_core::new_id("mem"),
+                workspace: ws.clone(),
+                category: arg("category").into(),
+                content: arg("content").into(),
+                pinned: args["pinned"] == true,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            };
+            state
+                .store
+                .save_memory(&entry, ctx.private)
+                .map_err(|e| e.to_string())?;
+            json!({"id":entry.id})
+        }
+        "pin_memory" | "delete_memory" => {
+            if ctx.excluded.iter().any(|x| x == id)
+                || !state
+                    .store
+                    .recall_memories(ws, None)
+                    .map_err(|e| e.to_string())?
+                    .iter()
+                    .any(|m| m.id == id)
+            {
+                return Err("Memory unavailable.".into());
+            }
+            if name == "pin_memory" {
+                state.store.pin_memory(ws, id, args["pinned"] == true)
+            } else {
+                state.store.delete_memory(id)
+            }
+            .map_err(|e| e.to_string())?;
+            json!(true)
+        }
+        "delegate_to_hermes" => {
+            task_result(integrations::delegate(app, state, arg("instruction")).await?)
+        }
+        "list_hermes_tasks" => integrations::list_tasks(state)?,
+        "check_hermes_task"
+        | "steer_hermes_task"
+        | "stop_hermes_task"
+        | "respond_hermes_approval" => {
+            let (action, content) = match name {
+                "steer_hermes_task" => ("steer", arg("input")),
+                "stop_hermes_task" => ("stop", ""),
+                "respond_hermes_approval" => ("respond_approval", arg("choice")),
+                _ => ("check", ""),
+            };
+            task_result(
+                integrations::manage(app, state, id, action, content, arg("request_id")).await?,
+            )
+        }
+        "world_clock" | "top_processes" | "network_summary" | "unit_convert" | "format_json" => {
+            sage_mcp::call_builtin_local_tool(name, args).map_err(|e| e.to_string())?
+        }
+        n if n.starts_with("mcp_") => {
+            let tool = state
+                .mcp_tools
+                .lock()
+                .unwrap()
+                .values()
+                .flatten()
+                .find(|t| t.namespaced_name == n)
+                .cloned()
+                .ok_or("Tool not available. Test its server and reconnect.")?;
+            let cfg = state
+                .store
+                .list_mcp_servers()
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .find(|c| c.enabled && c.id == tool.server_id)
+                .ok_or("Server disabled or removed.")?;
+            let offline = state.settings.lock().unwrap().providers.local_only;
+            sage_mcp::call_tool(
+                &cfg,
+                &integrations::credentials(state, &cfg),
+                offline,
+                &tool.name,
+                args,
+            )
+            .await
+            .map_err(|e| e.to_string())?
+        }
+        _ => return Ok(crate::live::execute_live_tool(app, state, name, args)),
+    };
+    Ok((
+        json!({"output":output}),
+        format!("Completed {}", name.replace('_', " ")),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gemini_preserves_property_names_and_normalizes_nested_types() {
+        let mut schema = json!({"type":"object","properties":{"type":{"type":"array","items":{"type":"string","enum":["a"]}}}});
+        gemini_types(&mut schema);
+        assert_eq!(schema["type"], "OBJECT");
+        let field = &schema["properties"]["type"];
+        assert_eq!(field["type"], "ARRAY");
+        assert_eq!(field["items"]["type"], "STRING");
+        assert_eq!(field["items"]["enum"][0], "a");
+    }
+
+    #[test]
+    fn local_commands_share_live_permissions_but_stop_is_always_available() {
+        use sage_core::LocalIntent;
+        assert_eq!(chat_action(&LocalIntent::StopAllControl), None);
+        assert_eq!(
+            chat_action(&LocalIntent::StopAllTimers),
+            Some("stop_all_timers")
+        );
+        assert_eq!(
+            chat_action(&LocalIntent::DateTime),
+            Some("get_current_datetime")
+        );
+    }
+}

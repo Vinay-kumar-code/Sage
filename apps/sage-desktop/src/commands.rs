@@ -25,7 +25,6 @@ use sage_windows::{
     AppLaunchResult, SettingsCoverageReport, SystemStatusSnapshot, WindowsSettingEntry,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
@@ -92,7 +91,21 @@ pub struct PowerConfirmChallenge {
 
 #[tauri::command]
 pub fn get_bootstrap(state: State<'_, Arc<AppState>>) -> Result<BootstrapPayload, String> {
-    let settings = state.settings.lock().expect("settings lock").clone();
+    let mut settings = state.settings.lock().expect("settings lock").clone();
+    let tool_descriptors = crate::tools::descriptors(&state);
+    for descriptor in &tool_descriptors {
+        let mode = settings
+            .tool_permissions
+            .entry(descriptor.name.clone())
+            .or_insert_with(|| sage_policy::PolicyEngine::default_mode(&descriptor.name));
+        if matches!(
+            descriptor.name.as_str(),
+            "power_control" | "respond_hermes_approval"
+        ) && *mode != sage_core::ToolPermissionMode::Disabled
+        {
+            *mode = sage_core::ToolPermissionMode::Ask;
+        }
+    }
     let tv = *state.theme_version.lock().expect("tv lock");
     let palette = derive_palette(&settings.appearance.accent_color, settings.appearance.theme_mode, tv);
     let runtime = state.runtime_snapshot();
@@ -134,7 +147,7 @@ pub fn get_bootstrap(state: State<'_, Arc<AppState>>) -> Result<BootstrapPayload
         audio,
         cua,
         shortcuts,
-        tool_descriptors: sage_tools::builtin_tool_descriptors(),
+        tool_descriptors,
         pending_approvals,
     })
 }
@@ -159,7 +172,7 @@ pub fn preview_accent(
 }
 
 #[tauri::command]
-pub fn save_settings(
+pub async fn save_settings(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     new_settings: AppSettings,
@@ -167,14 +180,36 @@ pub fn save_settings(
     if state.is_eye_care_blackout() && !new_settings.focus.strict_eye_care_enabled {
         return Err("Cannot disable Strict 20-20-20 during an active blackout.".into());
     }
-    state.store.save_settings(&new_settings).map_err(|e| e.to_string())?;
+    let old = state.settings.lock().unwrap().clone();
+    crate::validate_shortcuts(&new_settings.shortcuts)?;
+    if !new_settings.providers.hermes_base_url.trim().is_empty() {
+        HermesClient::new(
+            &new_settings.providers.hermes_base_url,
+            None,
+            &new_settings.providers.hermes_profile,
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    state
+        .store
+        .save_settings(&new_settings)
+        .map_err(|e| e.to_string())?;
 
     {
         let mut policy = state.policy.lock().expect("policy lock");
         policy.local_only = new_settings.providers.local_only;
         policy.permissions = new_settings.tool_permissions.clone();
     }
+    if new_settings.providers.local_only
+        || old.providers.hermes_base_url != new_settings.providers.hermes_base_url
+        || old.providers.hermes_profile != new_settings.providers.hermes_profile
+    {
+        for token in state.hermes_monitors.lock().unwrap().values() {
+            token.cancel();
+        }
+    }
     if new_settings.providers.local_only {
+        state.cancel_dictation();
         stop_live_session(&app, &state);
     }
     {
@@ -195,9 +230,18 @@ pub fn save_settings(
     let palette = {
         let mut tv = state.theme_version.lock().expect("tv lock");
         *tv += 1;
-        derive_palette(&new_settings.appearance.accent_color, new_settings.appearance.theme_mode, *tv)
+        derive_palette(
+            &new_settings.appearance.accent_color,
+            new_settings.appearance.theme_mode,
+            *tv,
+        )
     };
+    let shortcuts_changed =
+        crate::bindings(&old.shortcuts) != crate::bindings(&new_settings.shortcuts);
     *state.settings.lock().expect("settings lock") = new_settings;
+    if shortcuts_changed {
+        crate::register_shortcuts(&app, &state, true);
+    }
     sync_timer_pills_async(app.clone(), state.inner().clone());
     refresh_tray_menu(&app, state.inner());
     let _ = app.emit("sage:theme", &palette);
@@ -347,6 +391,7 @@ pub async fn send_chat_message(
             .unwrap_or_default()
             .into_iter()
             .filter(|m| !payload.excluded_memory_ids.contains(&m.id))
+            .take(settings.memory_limit.min(24))
             .collect::<Vec<_>>()
     };
     let included_labels: Vec<String> = included_memories
@@ -392,9 +437,17 @@ pub async fn send_chat_message(
     let mut navigate_to: Option<String> = None;
     let mut route_label = "Local".to_string();
 
+    let action = crate::tools::chat_action(&intent);
+    let note_mode = state.policy.lock().unwrap().mode("save_note");
+    let authorization = if let Some(name) = action {
+        crate::tools::authorize_chat(&app, &state, name, &payload.text).await
+    } else {
+        Ok(())
+    };
     let assistant_text = match intent {
+        _ if authorization.is_err() => authorization.unwrap_err(),
         LocalIntent::Help => {
-            "Local commands work offline without API keys:\n- `Start a 25-minute timer` (or `and save my plan: ...`)\n- `/stopwatch`, `/pomodoro 25/5`, `/202020` (start 20-20-20 eye care)\n- `/hide-timers`, `/show-timers`, `pause all timers`, `resume all timers`, `stop all timers`\n- `sqrt(144) + 25 * 4` or `/calc ...`\n- `/time` or `/status`\n- `/note <text>` to preview appending to Focus.md\n- `/search`, `/weather`, `/wiki` (blocked in Offline mode)\n- `/open <app or https://url>`\n- `/widget <description>` to open the widget builder\n- `/stop` for emergency stop · `Alt+J` starts/stops Gemini Live voice".to_string()
+            "Local commands work offline without API keys:\n- `Start a 25-minute timer` (or `and save my plan: ...`)\n- `/stopwatch`, `/pomodoro 25/5`, `/202020` (start 20-20-20 eye care)\n- `/hide-timers`, `/show-timers`, `pause all timers`, `resume all timers`, `stop all timers`\n- `sqrt(144) + 25 * 4` or `/calc ...`\n- `/time` or `/status`\n- `/note <text>` to preview appending to Focus.md\n- `/search`, `/weather`, `/wiki` (blocked in Offline mode)\n- `/open <app or https://url>`\n- `/widget <description>` to open the widget builder\n- `/stop` for emergency stop · configure voice and dictation shortcuts in Settings".to_string()
         }
         LocalIntent::StopAllControl => state.emergency_stop_all(),
         LocalIntent::DateTime => {
@@ -432,7 +485,8 @@ pub async fn send_chat_message(
         }
         LocalIntent::StartPomodoro { focus_mins, break_mins } => {
             let req_id = sage_core::new_id("req");
-            match state.focus.lock().expect("focus lock").start_pomodoro(&req_id, focus_mins, break_mins, 4) {
+            let timer=state.focus.lock().expect("focus lock").start_pomodoro(&req_id,focus_mins,break_mins,4);
+            match timer {
                 Ok(p) => {
                     sync_timer_pills_async(app.clone(), state.inner().clone());
                     refresh_tray_menu(&app, state.inner());
@@ -452,7 +506,7 @@ pub async fn send_chat_message(
                     sync_timer_pills_async(app.clone(), state.inner().clone());
                     refresh_tray_menu(&app, state.inner());
                     if enabled {
-                        "Started **20-20-20 Eye Care** timer with a floating pill. Every 20 active minutes, all monitors cover in pure `#000000` for 20 uninterrupted seconds.".to_string()
+                        "Started **20-20-20 Eye Care** timer with a floating pill. Rest for 20 seconds every 20 minutes. Press Esc to skip a rest.".to_string()
                     } else {
                         "Future 20-20-20 eye breaks disabled.".to_string()
                     }
@@ -517,7 +571,12 @@ pub async fn send_chat_message(
             let mut msg = format!("Timer running: **{}** ({}).", timer.label, format_secs(timer.remaining_secs));
 
             if let Some(text) = note_text {
-                if text.trim().is_empty() {
+                if note_mode==sage_core::ToolPermissionMode::Disabled{
+                    msg.push_str(" Note saving is disabled.");
+                } else if note_mode==sage_core::ToolPermissionMode::Automatic && !text.trim().is_empty(){
+                    sage_tools::save_note_append(&state.store,&req_id,Path::new(&settings.notes_dir),"Focus.md",&text).map_err(|e|e.to_string())?;
+                    msg.push_str(" Note saved to Focus.md.");
+                } else if text.trim().is_empty() {
                     msg.push_str("\n\nI did not invent a note. Type `/note <your plan>` or tell me what to append to `Focus.md`.");
                 } else {
                     let step_id = sage_core::new_id("stp");
@@ -532,14 +591,15 @@ pub async fn send_chat_message(
                     let apr = state.policy.lock().expect("policy lock").build_approval(
                         &run_id,
                         &step_id,
-                        "save_note",
                         &sreq,
-                        &target,
-                        "Append to Focus.md?".into(),
-                        text.clone(),
-                        None,
-                        Some(300),
-                        true,
+                        sage_policy::ApprovalPreview {
+                            target,
+                            title: "Append to Focus.md?".into(),
+                            preview: text.clone(),
+                            destination: None,
+                            expires_in_secs: Some(300),
+                            editable: true,
+                        },
                     );
                     state.pending_approvals.lock().expect("apr lock").insert(apr.id.clone(), apr.clone());
                     steps.push(TaskStep {
@@ -572,6 +632,10 @@ pub async fn send_chat_message(
             task_run = Some(run);
             msg
         }
+        LocalIntent::SaveNote {filename,content} if note_mode==sage_core::ToolPermissionMode::Automatic=>{
+            sage_tools::save_note_append(&state.store,&sage_core::new_id("note"),Path::new(&settings.notes_dir),&filename,&content).map_err(|e|e.to_string())?;
+            format!("Note saved to {filename}.")
+        }
         LocalIntent::SaveNote { filename, content } => {
             let run_id = sage_core::new_id("run");
             let step_id = sage_core::new_id("stp");
@@ -586,14 +650,15 @@ pub async fn send_chat_message(
             let apr = state.policy.lock().expect("policy lock").build_approval(
                 &run_id,
                 &step_id,
-                "save_note",
                 &sreq,
-                &target,
-                format!("Append to {filename}?"),
-                content.clone(),
-                None,
-                Some(300),
-                true,
+                sage_policy::ApprovalPreview {
+                    target,
+                    title: format!("Append to {filename}?"),
+                    preview: content.clone(),
+                    destination: None,
+                    expires_in_secs: Some(300),
+                    editable: true,
+                },
             );
             state.pending_approvals.lock().expect("apr lock").insert(apr.id.clone(), apr.clone());
             let run = TaskRun {
@@ -802,6 +867,12 @@ pub fn decide_approval(
         }
     }
 
+    if apr.expires_at.is_some_and(|deadline| deadline < Utc::now())
+        || state.policy.lock().unwrap().mode(&apr.tool_name)
+            == sage_core::ToolPermissionMode::Disabled
+    {
+        return Err("Approval expired or tool disabled.".into());
+    }
     if apr.tool_name == "save_note" {
         let settings = state.settings.lock().expect("settings lock").clone();
         let filename = apr.arguments["filename"].as_str().unwrap_or("Focus.md");
@@ -1412,21 +1483,20 @@ pub fn request_power_action(
 ) -> PowerConfirmChallenge {
     let token = sage_core::new_id("pwr");
     let exp = Utc::now() + Duration::seconds(60);
-    state
-        .pending_power_tokens
-        .lock()
-        .expect("pwr lock")
-        .insert(token.clone(), (action.clone(), exp));
+    let mut challenges = state.pending_power_tokens.lock().expect("pwr lock");
+    challenges.clear();
+    challenges.insert(token.clone(), (action.clone(), exp));
     PowerConfirmChallenge {
         token,
         action: action.clone(),
-        message: format!("Confirm {action}? This confirmation expires in 60 seconds."),
+        message: format!("Confirm {action} now? Save work before proceeding. This request expires in 60 seconds."),
         expires_at: exp.to_rfc3339(),
     }
 }
 
 #[tauri::command]
-pub fn confirm_power_action(
+pub async fn confirm_power_action(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     token: String,
 ) -> Result<String, String> {
@@ -1438,6 +1508,28 @@ pub fn confirm_power_action(
         .ok_or_else(|| "Confirmation token invalid or already used.".to_string())?;
     if Utc::now() > exp {
         return Err("Power confirmation expired. No action was executed.".into());
+    }
+    sage_tools::validate_power_action(&action)?;
+    let cancelled = state.cancel_token.lock().unwrap().clone();
+    let allowed = || {
+        !cancelled.is_cancelled()
+            && !state.is_eye_care_blackout()
+            && !state.cua.lock().unwrap().emergency_stopped
+            && state.policy.lock().unwrap().mode("power_control")
+                == sage_core::ToolPermissionMode::Ask
+    };
+    if !allowed() {
+        return Err("Power control disabled.".into());
+    }
+    // A token from the WebView alone is never consent to a power operation.
+    crate::tools::confirm(
+        &app,
+        &action,
+        "Save your work before proceeding. This affects your Windows session.",
+    )
+    .await?;
+    if Utc::now() > exp || !allowed() {
+        return Err("Confirmation expired or cancelled.".into());
     }
     execute_power_action(&action)
 }
@@ -1611,6 +1703,10 @@ pub fn start_sharing_metadata(
     if state.settings.lock().expect("settings lock").providers.local_only {
         return Err("Live cloud screen sharing is blocked in Local only mode.".into());
     }
+    if state.live.lock().unwrap().is_none() {
+        return Err("Start Live before sharing.".into());
+    }
+    *state.frame_filter.lock().unwrap() = Default::default();
     let mut share = state.share.lock().expect("share lock");
     share.active = true;
     share.mode = "live".into();
@@ -1643,6 +1739,9 @@ pub fn set_audio_muted(
     state: State<'_, Arc<AppState>>,
     muted: bool,
 ) -> sage_audio::AudioPipelineStatus {
+    if muted {
+        state.cancel_dictation();
+    }
     let status = {
         let mut audio = state.audio.lock().expect("audio lock");
         audio.set_muted(muted);
@@ -1714,8 +1813,25 @@ pub async fn live_send_video(
     state: State<'_, Arc<AppState>>,
     data: String,
     mime_type: Option<String>,
+    force: Option<bool>,
 ) -> Result<(), String> {
-    let maybe_tx = state.live.lock().expect("live lock").as_ref().map(|h| h.tx.clone());
+    if !state.share.lock().unwrap().active {
+        return Err("Select a screen before sending images.".into());
+    }
+    if !state
+        .frame_filter
+        .lock()
+        .unwrap()
+        .accept(data.as_bytes(), force.unwrap_or(false))
+    {
+        return Ok(());
+    }
+    let maybe_tx = state
+        .live
+        .lock()
+        .expect("live lock")
+        .as_ref()
+        .map(|h| h.tx.clone());
     let Some(tx) = maybe_tx else {
         return Err("Start Gemini Live before sharing your screen.".to_string());
     };
@@ -1837,6 +1953,11 @@ pub fn save_mcp_server(
     state: State<'_, Arc<AppState>>,
     server: McpServerConfig,
 ) -> Result<Vec<McpServerConfig>, String> {
+    if server.transport == "builtin" {
+        return Err("The built-in server is managed by Sage.".into());
+    }
+    sage_mcp::validate(&server, false).map_err(|e| e.to_string())?;
+    state.mcp_tools.lock().unwrap().remove(&server.id);
     state
         .store
         .save_mcp_server(&server)
@@ -1849,7 +1970,14 @@ pub fn delete_mcp_server(
     state: State<'_, Arc<AppState>>,
     id: String,
 ) -> Result<Vec<McpServerConfig>, String> {
-    state.store.delete_mcp_server(&id).map_err(|e| e.to_string())?;
+    if id == "sage-local-utilities" {
+        return Err("Built-in utilities cannot be removed.".into());
+    }
+    state.mcp_tools.lock().unwrap().remove(&id);
+    state
+        .store
+        .delete_mcp_server(&id)
+        .map_err(|e| e.to_string())?;
     state.store.list_mcp_servers().map_err(|e| e.to_string())
 }
 
@@ -1858,14 +1986,7 @@ pub async fn probe_mcp(
     state: State<'_, Arc<AppState>>,
     server: McpServerConfig,
 ) -> Result<McpServerStatus, String> {
-    let local_only = state.settings.lock().expect("settings lock").providers.local_only;
-    let mut secrets = BTreeMap::new();
-    for secret_ref in server.env_secret_refs.values().chain(server.header_secret_refs.values()) {
-        if let Some(val) = state.store.get_secret(secret_ref) {
-            secrets.insert(secret_ref.clone(), val);
-        }
-    }
-    Ok(sage_mcp::probe_mcp_server(&server, &secrets, local_only).await)
+    Ok(crate::integrations::discover(&state, &server).await)
 }
 
 #[tauri::command]
@@ -1910,95 +2031,53 @@ pub async fn hermes_capabilities(
 
 #[tauri::command]
 pub async fn delegate_to_hermes(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     instruction: String,
-    session_id: Option<String>,
 ) -> Result<HermesRunRecord, String> {
-    let settings = state.settings.lock().expect("settings lock").clone();
-    let key = state.store.get_secret("HERMES_API_KEY");
-    let client = HermesClient::new(
-        &settings.providers.hermes_base_url,
-        key,
-        &settings.providers.hermes_profile,
-    )
-    .map_err(|e| e.to_string())?;
-    let record = client.prepare_record(&instruction, session_id.as_deref());
-    // Persist BEFORE submitting so crashes/timeouts can reconcile without duplicate work.
-    state
-        .store
-        .save_hermes_run(&record)
-        .map_err(|e| e.to_string())?;
-    let updated = client
-        .submit_run(record, settings.providers.local_only)
-        .await
-        .map_err(|e| e.to_string())?;
-    state
-        .store
-        .save_hermes_run(&updated)
-        .map_err(|e| e.to_string())?;
-    Ok(updated)
+    crate::integrations::delegate(&app, &state, &instruction).await
 }
-
 #[tauri::command]
-pub async fn poll_hermes_run(
+pub async fn manage_hermes(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     local_request_id: String,
+    action: String,
+    input: Option<String>,
+    approval_id: Option<String>,
 ) -> Result<HermesRunRecord, String> {
-    let settings = state.settings.lock().expect("settings lock").clone();
-    let key = state.store.get_secret("HERMES_API_KEY");
-    let client = HermesClient::new(
-        &settings.providers.hermes_base_url,
-        key,
-        &settings.providers.hermes_profile,
+    crate::integrations::manage(
+        &app,
+        &state,
+        &local_request_id,
+        &action,
+        &input.unwrap_or_default(),
+        &approval_id.unwrap_or_default(),
     )
-    .map_err(|e| e.to_string())?;
-    let rec = state
-        .store
-        .list_hermes_runs(None)
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .find(|r| r.local_request_id == local_request_id)
-        .ok_or_else(|| "Hermes run record not found.".to_string())?;
-    let updated = client
-        .poll_run(rec, settings.providers.local_only)
-        .await
-        .map_err(|e| e.to_string())?;
-    state
-        .store
-        .save_hermes_run(&updated)
-        .map_err(|e| e.to_string())?;
-    Ok(updated)
+    .await
 }
-
 #[tauri::command]
-pub async fn stop_hermes_run(
+pub fn pin_memory(
     state: State<'_, Arc<AppState>>,
-    local_request_id: String,
-) -> Result<HermesRunRecord, String> {
-    let settings = state.settings.lock().expect("settings lock").clone();
-    let key = state.store.get_secret("HERMES_API_KEY");
-    let client = HermesClient::new(
-        &settings.providers.hermes_base_url,
-        key,
-        &settings.providers.hermes_profile,
-    )
-    .map_err(|e| e.to_string())?;
-    let rec = state
-        .store
-        .list_hermes_runs(None)
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .find(|r| r.local_request_id == local_request_id)
-        .ok_or_else(|| "Hermes run record not found.".to_string())?;
-    let updated = client
-        .stop_run(rec, settings.providers.local_only)
-        .await
-        .map_err(|e| e.to_string())?;
+    workspace: String,
+    id: String,
+    pinned: bool,
+) -> Result<(), String> {
     state
         .store
-        .save_hermes_run(&updated)
-        .map_err(|e| e.to_string())?;
-    Ok(updated)
+        .pin_memory(&workspace, &id, pinned)
+        .map_err(|e| e.to_string())
+}
+#[tauri::command]
+pub fn control_eye_care(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    action: String,
+) -> Result<(), String> {
+    state.focus.lock().unwrap().control_eye_care(&action)?;
+    refresh_tray_menu(&app, &state);
+    let _ = app.emit("sage:state-changed", ());
+    Ok(())
 }
 
 #[tauri::command]

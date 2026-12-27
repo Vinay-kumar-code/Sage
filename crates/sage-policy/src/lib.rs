@@ -34,6 +34,16 @@ pub struct ScopedGrant {
     pub expires_at: Option<DateTime<Utc>>,
 }
 
+/// The user-visible details of one approval, separate from the original tool request.
+pub struct ApprovalPreview {
+    pub target: String,
+    pub title: String,
+    pub preview: String,
+    pub destination: Option<String>,
+    pub expires_in_secs: Option<i64>,
+    pub editable: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct PolicyEngine {
     pub local_only: bool,
@@ -82,6 +92,9 @@ impl PolicyEngine {
             | "start_pomodoro"
             | "set_timer_reminder"
             | "manage_timers"
+            | "manage_timer"
+            | "set_timer_pills_hidden"
+            | "stop_all_timers"
             | "world_clock"
             | "top_processes"
             | "network_summary"
@@ -108,17 +121,48 @@ impl PolicyEngine {
         }
     }
 
-    pub fn evaluate(&self, tool_name: &str, req: &SageRequest, preview: &str, target: &str) -> PolicyOutcome {
+    /// A model cannot grant itself power or answer another agent's approval silently.
+    pub fn live_mode(&self, name: &str) -> ToolPermissionMode {
+        if self.local_only {
+            return ToolPermissionMode::Disabled;
+        }
+        self.mode(name)
+    }
+
+    pub fn mode(&self, name: &str) -> ToolPermissionMode {
+        use ToolPermissionMode::*;
+        if self.strict_blackout_active || (self.local_only && Self::is_cloud_tool(name)) {
+            return Disabled;
+        }
+        let mode = self
+            .permissions
+            .get(name)
+            .copied()
+            .unwrap_or_else(|| Self::default_mode(name));
+        if mode != Disabled && matches!(name, "power_control" | "respond_hermes_approval") {
+            Ask
+        } else {
+            mode
+        }
+    }
+
+    pub fn evaluate(
+        &self,
+        tool_name: &str,
+        req: &SageRequest,
+        preview: &str,
+        target: &str,
+    ) -> PolicyOutcome {
         // Strict eye care can never be dismissed or disabled via tools/models during blackout.
         if tool_name == "toggle_eye_care_20_20_20" {
             if self.strict_blackout_active {
                 return PolicyOutcome::Deny {
-                    reason: "Strict 20-20-20 blackout is active. Wait for the full 20-second break to complete.".to_string(),
+                    reason: "Strict 20-20-20 blackout is active. Only the user can skip this rest with Esc.".to_string(),
                 };
             }
             return PolicyOutcome::OpenSettingsRequired {
                 setting: "Settings → Focus → Strict 20-20-20".to_string(),
-                reason: "Strict eye breaks interrupt all monitors with pure black and require explicit confirmation in Settings.".to_string(),
+                reason: "Eye breaks show a rest countdown on all monitors. Press Esc to skip a rest.".to_string(),
             };
         }
 
@@ -190,30 +234,24 @@ impl PolicyEngine {
         &self,
         run_id: &str,
         step_id: &str,
-        tool_name: &str,
         req: &SageRequest,
-        target: &str,
-        title: String,
-        preview: String,
-        destination: Option<String>,
-        expires_in_secs: Option<i64>,
-        editable: bool,
+        details: ApprovalPreview,
     ) -> ApprovalRequest {
         let now = Utc::now();
         ApprovalRequest {
             id: sage_core::new_id("apr"),
             run_id: run_id.to_string(),
             step_id: step_id.to_string(),
-            tool_name: tool_name.to_string(),
-            title,
-            target: target.to_string(),
-            preview,
-            destination,
+            tool_name: req.intent.clone(),
+            title: details.title,
+            target: details.target,
+            preview: details.preview,
+            destination: details.destination,
             payload_hash: req.payload_hash(),
             arguments: req.arguments.clone(),
-            editable,
+            editable: details.editable,
             created_at: now,
-            expires_at: expires_in_secs.map(|s| now + Duration::seconds(s)),
+            expires_at: details.expires_in_secs.map(|s| now + Duration::seconds(s)),
             decision: None,
         }
     }
@@ -353,10 +391,31 @@ mod tests {
     fn edited_payload_invalidates_approval() {
         let mut engine = PolicyEngine::new(false, BTreeMap::new());
         let req1 = SageRequest::new("s1", "Default", "chat", "save_note", serde_json::json!({"text": "Plan A"}));
-        let apr = engine.build_approval("r1", "st1", "save_note", &req1, "Focus.md", "Append?".into(), "Plan A".into(), None, Some(60), true);
+        let apr = engine.build_approval("r1", "st1", &req1, ApprovalPreview {
+            target: "Focus.md".into(),
+            title: "Append?".into(),
+            preview: "Plan A".into(),
+            destination: None,
+            expires_in_secs: Some(60),
+            editable: true,
+        });
         let mut req2 = req1.clone();
         req2.arguments = serde_json::json!({"text": "Plan B"});
         assert!(engine.verify_approval(&apr, ApprovalDecision::AllowOnce, &req2).is_err());
+    }
+
+    #[test]
+    fn live_policy_never_grants_unattended_power_or_hermes_approval() {
+        use ToolPermissionMode::*;
+        let mut engine = PolicyEngine::new(false, BTreeMap::new());
+        for name in ["power_control", "respond_hermes_approval"] {
+            engine.permissions.insert(name.into(), Automatic);
+            assert_eq!(engine.live_mode(name), Ask);
+            engine.permissions.insert(name.into(), Disabled);
+            assert_eq!(engine.live_mode(name), Disabled);
+        }
+        engine.strict_blackout_active = true;
+        assert_eq!(engine.live_mode("world_clock"), Disabled);
     }
 
     #[test]

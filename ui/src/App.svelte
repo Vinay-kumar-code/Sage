@@ -15,6 +15,7 @@
     ChatMessage,
     ControlMode,
     CuaExecutionResult,
+    DictationStatus,
     FocusSnapshot,
     HermesRunRecord,
     KeyStatus,
@@ -90,6 +91,11 @@
 
   // Gemini Live audio & screen-share controllers (owned by main window).
   const pcmPlayer = new PcmPlayer();
+  let dictation = $state<DictationStatus>({ phase: 'idle', preview: '', message: '' });
+  let dictating = $derived(['connecting','listening','processing'].includes(dictation.phase));
+  let dictMic: MicCaptureController | null = null;
+  let acquiring = false;
+  let visionRequest = $state<'once' | 'start' | ''>('');
   let micCtrl: MicCaptureController | null = null;
   let screenCtrl: ScreenShareController | null = null;
   let liveActive = $state(false);
@@ -103,8 +109,8 @@
 
   let settings: AppSettings = $state({
     appearance: { accentColor: '#58B994', themeMode: 'dark', followWindowsAccent: false, reducedMotion: false, recentColors: ['#58B994', '#3B82F6', '#E07A5F', '#A78BFA'] },
-    shortcuts: { summon: 'Ctrl+Alt+Space', voiceToggle: 'Alt+J', pushToTalk: 'Ctrl+Alt+V', screenPicker: 'Ctrl+Alt+G', emergencyStop: 'Ctrl+Alt+End', legacyAltJ: false },
-    voice: { enabled: true, wakeWordEnabled: false, wakeSensitivity: 0.55, noiseCalibration: 0.4, echoSuppression: true, language: 'en-US', voiceName: 'Puck', speechSpeed: 1, chimeEnabled: true, inputDevice: null, muted: false, recognitionMode: 'local' },
+    shortcuts: { summon: 'Ctrl+Alt+Space', voiceToggle: 'Ctrl+Alt+J', pushToTalk: 'Ctrl+Alt+V', screenPicker: 'Ctrl+Alt+G', emergencyStop: 'Ctrl+Alt+End', dictation: 'Ctrl+Alt+D' },
+    voice: { dictationModel: 'gemini-3.5-transcribe-live', translationModel: 'gemini-3.5-live-translate-preview', translateTo: '', dictationLanguages: [], vocabulary: [], verbatim: false, autoInsert: true, silenceMs: 0, speakCompletions: false, enabled: true, wakeWordEnabled: false, wakeSensitivity: 0.55, noiseCalibration: 0.4, echoSuppression: true, language: 'en-US', voiceName: 'Puck', speechSpeed: 1, chimeEnabled: true, inputDevice: null, muted: false, recognitionMode: 'local' },
     providers: { activeRoute: 'gemini_live', localOnly: false, geminiLiveModel: 'gemini-4-live', geminiLiveApiVersion: 'auto', hermesBaseUrl: '', hermesProfile: 'default', hermesModel: null },
     focus: { strictEyeCareEnabled: false, eyeCareIntervalSecs: 1200, eyeCareBreakSecs: 20, eyeCareWarningSecs: 15, pomodoroFocusMins: 25, pomodoroBreakMins: 5, timerPillsHidden: false, healthAlertsEnabled: true, batteryLowPct: 20, batteryFullPct: 95, highRamPct: 90, highCpuPct: 92, quietHoursEnabled: false, quietHoursStart: '22:00', quietHoursEnd: '07:00', timerChimeEnabled: true, spokenAlertsEnabled: false },
     launchAtSignIn: false,
@@ -113,6 +119,7 @@
     approvedFolders: [],
     siteAliases: {},
     toolPermissions: {},
+    memoryLimit: 12,
     auditRetentionDays: 30,
     activeWorkspace: 'Default',
     assistantInstructions: 'Be concise, accurate, and explain what requires permission before acting.',
@@ -155,7 +162,7 @@
 
   let focus: FocusSnapshot = $state({
     timers: [],
-    eyeCare: { enabled: false, phase: 'disabled', intervalSecs: 1200, breakSecs: 20, warningSecs: 15, activeElapsedSecs: 0, blackoutCoveredSecs: 0, coverageVerified: false, lockedOrAsleep: false, pillHidden: false, completedBreaks: 0, interruptedBreaks: 0 },
+    eyeCare: { paused: false, enabled: false, phase: 'disabled', intervalSecs: 1200, breakSecs: 20, warningSecs: 15, activeElapsedSecs: 0, blackoutCoveredSecs: 0, coverageVerified: false, lockedOrAsleep: false, pillHidden: false, completedBreaks: 0, interruptedBreaks: 0 },
     pillsHidden: false
   });
 
@@ -264,7 +271,7 @@
         micCtrl = null;
         pcmPlayer.interrupt();
       }
-      if (!b.runtime.sharingActive && screenCtrl) {
+      if (!b.runtime.sharingActive && screenCtrl && !selectingScreen) {
         screenCtrl.stop();
         screenCtrl = null;
         screenPreviewUrl = '';
@@ -289,6 +296,8 @@
     toolDescriptors = b.toolDescriptors;
     approvals = b.pendingApprovals;
 
+    const requestedPrivate = privateMode;
+    const requestedSession = sessionId;
     const [cat, bTools, mems, msgs] = await Promise.all([
       invokeCmd<{ entries: WindowsSettingEntry[]; report: SettingsCoverageReport }>('get_settings_catalog'),
       invokeCmd<McpToolInfo[]>('list_builtin_mcp_tools'),
@@ -299,7 +308,9 @@
     coverage = cat.report;
     builtinTools = bTools;
     memories = mems;
-    messages = msgs;
+    if (privateMode !== requestedPrivate || sessionId !== requestedSession) return;
+    const transient = messages.filter(m => m.id.startsWith('live_') && m.sessionId === sessionId);
+    messages = [...msgs, ...transient];
   }
 
   async function detectTauriWindowLabel() {
@@ -325,6 +336,84 @@
     }
   }
 
+  function chime(done: boolean) {
+    try {
+      const audio = new AudioContext();
+      for (const [i, frequency] of (done ? [660, 880] : [880, 660]).entries()) {
+        const tone = audio.createOscillator();
+        const gain = audio.createGain();
+        const t = audio.currentTime + i * 0.15;
+        tone.frequency.value = frequency;
+        gain.gain.setValueAtTime(0.001, t);
+        gain.gain.exponentialRampToValueAtTime(0.08, t + 0.015);
+        gain.gain.exponentialRampToValueAtTime(0.001, t + 0.32);
+        tone.connect(gain).connect(audio.destination);
+        tone.start(t);
+        tone.stop(t + 0.34);
+      }
+      window.setTimeout(() => audio.close(), 800);
+    } catch { /* Eye care runs independently of sound availability. */ }
+  }
+
+  async function toggleDictation() {
+    try { await invokeCmd('toggle_dictation'); }
+    catch (e) {
+      dictation = { phase: 'error', message: String(e), preview: '' };
+      flash(String(e));
+    }
+  }
+
+  async function updateDictation(next: DictationStatus) {
+    dictation = next;
+    if (viewMode !== 'main') return;
+    if (next.phase !== 'listening') {
+      dictMic?.stop();
+      dictMic = null;
+      micLevel = 0;
+      if (next.phase === 'error') flash(next.message);
+      return;
+    }
+    if (dictMic || acquiring) return;
+    acquiring = true;
+    try {
+      const ctrl = await startMicCapture(settings.voice.echoSuppression,
+        data => invokeCmd('dictation_audio', { data }).catch(e => flash(String(e))),
+        level => { micLevel = level; }, () => micMuted, settings.voice.inputDevice,
+        () => invokeCmd('cancel_dictation'));
+      if (dictation.phase !== 'listening') ctrl.stop();
+      else dictMic = ctrl;
+    } catch (err) {
+      await invokeCmd('cancel_dictation');
+      flash('Microphone unavailable. ' + String(err));
+    } finally { acquiring = false; }
+  }
+
+  const notified = new Set<string>();
+  function updateHermes(run: HermesRunRecord) {
+    hermesRuns = [run, ...hermesRuns.filter(item => item.localRequestId !== run.localRequestId)].slice(0, 200);
+    if (run.status === 'waiting_for_approval') flash('Hermes needs approval in Tasks.');
+    if (!['completed', 'interrupted', 'cancelled', 'failed', 'stopped'].includes(run.status) || notified.has(run.localRequestId)) return;
+    notified.add(run.localRequestId);
+    const message = 'Hermes task ' + run.status + '.';
+    flash(message);
+    if (settings.voice.speakCompletions && !liveActive && !dictating && 'speechSynthesis' in window) {
+      const voice = speechSynthesis.getVoices().find(v => v.localService && v.lang.startsWith('en'));
+      if (voice) {
+        const line = new SpeechSynthesisUtterance(message);
+        line.voice = voice;
+        speechSynthesis.speak(line);
+      }
+    }
+  }
+
+  async function manageHermes(localRequestId: string, action: string, input = '', approvalId = '') {
+    try {
+      const run = await invokeCmd<HermesRunRecord>('manage_hermes', { localRequestId, action, input, approvalId });
+      if (action !== "steer") updateHermes(run);
+      else flash("Guidance sent.");
+    } catch (e) { flash(String(e)); }
+  }
+
   async function startLive(): Promise<boolean> {
     if (!isTauri()) {
       flash('Gemini Live runs inside the Windows desktop app.');
@@ -348,7 +437,7 @@
       liveOutputDraft = '';
 
       try {
-        micCtrl = await startMicCapture(
+        const microphone = await startMicCapture(
           settings.voice.echoSuppression,
           (base64, rate) => {
             invokeCmd('live_send_audio', { data: base64, sampleRate: rate }).catch(() => {});
@@ -356,13 +445,15 @@
           (rms) => {
             micLevel = rms;
           },
-          () => micMuted
+          () => micMuted, settings.voice.inputDevice, () => stopLive()
         );
+        if (!liveActive) { microphone.stop(); return false; }
+        micCtrl = microphone;
       } catch (micErr) {
         flash(`Connected to ${info.model}, but microphone failed: ${String(micErr)}. Check Windows microphone permissions.`);
       }
 
-      flash(
+      if (micCtrl) flash(
         info.setupMode === 'full'
           ? `Live connected: ${info.model} (${info.apiVersion})`
           : `Live connected: ${info.model} (${info.apiVersion}, minimal setup)`
@@ -417,7 +508,14 @@
     }
   }
 
-  async function toggleScreenShare() {
+  let selectingScreen = false;
+  async function toggleScreenShare(once = false) {
+    if (selectingScreen || dictating || liveConnecting) return;
+    visionRequest = '';
+    if (once && screenCtrl) {
+      await screenCtrl.capture(true).catch(e => flash(String(e)));
+      return;
+    }
     if (sharingActive || screenCtrl) {
       await stopScreenSharingOnly();
       flash('Screen sharing stopped.');
@@ -431,26 +529,28 @@
       flash('Offline mode is enabled. Turn it off in Connections to share your screen.');
       return;
     }
-    if (!liveActive) {
-      const ok = await startLive();
-      if (!ok) return;
-    }
     try {
+      selectingScreen = true;
+      // Ask for display capture inside the click gesture, before any network awaits.
       const ctrl = await startScreenShare(
-        (base64, previewUrl) => {
+        async (base64, previewUrl, force) => {
+          if (!sharingActive || !liveActive) {
+            if (force) throw Error('The sharing session ended.');
+            return;
+          }
+          if (once && !force) return;
           screenPreviewUrl = previewUrl;
-          invokeCmd('live_send_video', { data: base64, mimeType: 'image/jpeg' }).catch(() => {});
+          await invokeCmd('live_send_video', { data: base64, mimeType: 'image/jpeg', force });
         },
         () => {
           screenCtrl = null;
           screenPreviewUrl = '';
           sharingActive = false;
           invokeCmd('stop_sharing').catch(() => {});
-        },
-        1
+        }
       );
+      if (!liveActive && !await startLive()) { ctrl.stop(); return; }
       screenCtrl = ctrl;
-      sharingActive = true;
       await invokeCmd('start_sharing_metadata', {
         source: {
           id: 'display-media',
@@ -463,13 +563,22 @@
           dpiScale: window.devicePixelRatio || 1
         },
         recipientModel: settings.providers.geminiLiveModel
-      }).catch(() => {});
-      flash(`Sharing screen with ${settings.providers.geminiLiveModel} (1 FPS JPEG).`);
+      });
+      if (screenCtrl !== ctrl || !liveActive) throw Error('Screen sharing stopped.');
+      sharingActive = true;
+      await ctrl.capture(true);
+      if (once) {
+        await stopScreenSharingOnly();
+        await invokeCmd('live_send_text', { text: 'Inspect the single image I just shared and briefly describe it.' });
+        flash('One image sent. Screen sharing stopped.');
+      } else flash('Live vision on. Changes are sent every two seconds.');
+
     } catch (e) {
       sharingActive = false;
       screenPreviewUrl = '';
+      await stopScreenSharingOnly();
       flash(`Screen share cancelled or blocked: ${String(e)}`);
-    }
+    } finally { selectingScreen = false; }
   }
 
   function handleLiveEvent(ev: LiveEventPayload) {
@@ -532,9 +641,9 @@
     let cleanups: (() => void)[] = [];
     const onLocalKeydown = (e: KeyboardEvent) => {
       if (viewMode !== 'main') return;
-      const vtStatus = shortcutsStatus['voice_toggle'] ?? '';
-      const globalRegistered = vtStatus.startsWith('Registered');
-      if (!globalRegistered && e.altKey && !e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === 'j') {
+      const keys = [e.ctrlKey && 'ctrl', e.altKey && 'alt', e.shiftKey && 'shift',e.metaKey && 'super', e.code.replace(/^Key/,'').toLowerCase()].filter(Boolean).sort().join('+');
+      const combo = settings.shortcuts.voiceToggle.toLowerCase().split('+').map(k => k.trim()).sort().join('+');
+      if (!e.repeat && !shortcutsStatus.voice_toggle?.startsWith('Registered') && keys === combo) {
         e.preventDefault();
         if (liveActive) stopLive();
         else startLive();
@@ -582,7 +691,20 @@
           }
         })
       );
+      if (viewMode === 'main' || viewMode === 'compact') {
+        cleanups.push(await listenEvent<DictationStatus>('sage:dictation', updateDictation));
+        if (isTauri()) await updateDictation(await invokeCmd<DictationStatus>('dictation_status'));
+      }
       if (viewMode === 'main') {
+        cleanups.push(await listenEvent<string>('sage:notice', flash));
+        cleanups.push(await listenEvent<HermesRunRecord>('sage:hermes', updateHermes));
+        cleanups.push(await listenEvent<string>('sage:chime', value => chime(value === 'done')));
+        cleanups.push(await listenEvent<string>('sage:vision', action => {
+          tab = 'chat';
+          if (action === 'stop' || (action === 'toggle' && screenCtrl)) { visionRequest = ''; stopScreenSharingOnly(); }
+          else if (screenCtrl && action === 'once') toggleScreenShare(true);
+          else if (!screenCtrl) visionRequest = action === 'once' ? 'once' : 'start';
+        }));
         cleanups.push(await listenEvent<LiveEventPayload>('sage:live-event', handleLiveEvent));
         cleanups.push(
           await listenEvent<string>('sage:toggle-live', (action) => {
@@ -604,6 +726,7 @@
       cleanups.forEach((fn) => fn());
       micCtrl?.stop();
       screenCtrl?.stop();
+      dictMic?.stop();
       pcmPlayer.dispose();
     };
   });
@@ -673,6 +796,7 @@
       applyPaletteToDom(palette, next.appearance.reducedMotion);
       flash('Settings saved.');
     } catch (e) {
+      await hydrate();
       flash(String(e));
     }
   }
@@ -683,13 +807,17 @@
   }
 
   let activeTimersCount = $derived(
-    focus.timers.filter((t) => t.state === 'running').length + (focus.eyeCare.enabled ? 1 : 0)
+    focus.timers.filter((t) => t.state === 'running').length + (focus.eyeCare.enabled && !focus.eyeCare.paused ? 1 : 0)
   );
   let activeWidget = $derived(widgets.find((w) => w.id === targetIdParam) ?? null);
 </script>
 
 {#if viewMode === 'compact'}
   <CompactBar
+    shortcuts={settings.shortcuts}
+    {dictation}
+    {dictating}
+    onDictate={toggleDictation}
     {runtime}
     {focus}
     muted={micMuted}
@@ -706,7 +834,8 @@
     {focus}
     onManageTimer={(id, action) => invokeCmd('manage_timer', { id, action }).catch(() => {})}
     onDismissTimer={(id) => invokeCmd('dismiss_timer', { id }).catch(() => {})}
-    onResetEyeCare={() => invokeCmd('reset_eye_care').catch(() => {})}
+    onEyeAction={action => invokeCmd("control_eye_care", {action}).catch(e => flash(String(e)))}
+          onResetEyeCare={() => invokeCmd('reset_eye_care').catch(() => {})}
     onHideEyeCarePill={() => invokeCmd('set_eye_care_pill_hidden', { hidden: true }).catch(() => {})}
     onDisableEyeCare={() => invokeCmd('set_strict_eye_care', { enabled: false }).catch(() => {})}
   />
@@ -732,7 +861,7 @@
   <div class="shell">
     <aside class="nav" aria-label="Sage navigation">
       <div class="brand">
-        <span class="brand-dot" class:live={liveActive}></span>
+        <span class={['brand-dot', { 'live': liveActive }]}></span>
         <div>
           <div class="brand-title">SAGE</div>
           <div class="subtle nav-label" style="font-size:10.5px;">v{runtime.version} · {settings.providers.localOnly ? 'Offline' : liveActive ? 'Live' : 'Default'}</div>
@@ -744,38 +873,36 @@
       </button>
 
       <nav class="nav-links">
-        <button class="nav-item" class:active={tab === 'chat'} onclick={() => (tab = 'chat')}><Icon name="chat" /> <span class="nav-label">Chat</span></button>
-        <button class="nav-item" class:active={tab === 'tasks'} onclick={() => (tab = 'tasks')}><Icon name="tasks" /> <span class="nav-label">Tasks</span> {#if approvals.length > 0}<span class="pill">{approvals.length}</span>{/if}</button>
-        <button class="nav-item" class:active={tab === 'timers'} onclick={() => (tab = 'timers')}><Icon name="timer" /> <span class="nav-label">Timers</span> {#if activeTimersCount > 0}<span class="pill">{activeTimersCount}</span>{/if}</button>
-        <button class="nav-item" class:active={tab === 'widgets'} onclick={() => (tab = 'widgets')}><Icon name="widget" /> <span class="nav-label">Widgets</span></button>
-        <button class="nav-item" class:active={tab === 'memory'} onclick={() => (tab = 'memory')}><Icon name="memory" /> <span class="nav-label">Memory</span></button>
-        <button class="nav-item" class:active={tab === 'connections'} onclick={() => (tab = 'connections')}><Icon name="plug" /> <span class="nav-label">Connections</span></button>
-        <button class="nav-item" class:active={tab === 'settings'} onclick={() => (tab = 'settings')}><Icon name="settings" /> <span class="nav-label">Settings</span></button>
+        <button class={['nav-item', { 'active': tab === 'chat' }]} onclick={() => (tab = 'chat')}><Icon name="chat" /> <span class="nav-label">Chat</span></button>
+        <button class={['nav-item', { 'active': tab === 'tasks' }]} onclick={() => (tab = 'tasks')}><Icon name="tasks" /> <span class="nav-label">Tasks</span> {#if approvals.length > 0}<span class="pill">{approvals.length}</span>{/if}</button>
+        <button class={['nav-item', { 'active': tab === 'timers' }]} onclick={() => (tab = 'timers')}><Icon name="timer" /> <span class="nav-label">Timers</span> {#if activeTimersCount > 0}<span class="pill">{activeTimersCount}</span>{/if}</button>
+        <button class={['nav-item', { 'active': tab === 'widgets' }]} onclick={() => (tab = 'widgets')}><Icon name="widget" /> <span class="nav-label">Widgets</span></button>
+        <button class={['nav-item', { 'active': tab === 'memory' }]} onclick={() => (tab = 'memory')}><Icon name="memory" /> <span class="nav-label">Memory</span></button>
+        <button class={['nav-item', { 'active': tab === 'connections' }]} onclick={() => (tab = 'connections')}><Icon name="plug" /> <span class="nav-label">Connections</span></button>
+        <button class={['nav-item', { 'active': tab === 'settings' }]} onclick={() => (tab = 'settings')}><Icon name="settings" /> <span class="nav-label">Settings</span></button>
       </nav>
 
       <div class="nav-foot">
         <button
-          class="btn btn-sm btn-pill"
-          class:btn-primary={!liveActive}
-          class:btn-danger={liveActive}
+          class={['btn btn-sm btn-pill', { 'btn-primary': !liveActive, 'btn-danger': liveActive }]}
           style="width:100%;"
           onclick={() => (liveActive ? stopLive() : startLive())}
-          disabled={settings.providers.localOnly || liveConnecting}
-          title="Shortcut: Alt+J"
+          disabled={settings.providers.localOnly || liveConnecting || dictating}
+          title={settings.shortcuts.voiceToggle}
         >
           <Icon name={liveActive ? 'stop' : 'mic'} size={13} />
-          <span class="nav-label">{liveActive ? 'End Live' : 'Voice (Alt+J)'}</span>
+          <span class="nav-label">{dictating ? "Dictation active" : liveActive ? 'End Live' : 'Voice · ' + settings.shortcuts.voiceToggle}</span>
         </button>
-        <button class="btn btn-sm btn-pill" style="width:100%;" onclick={() => invokeCmd('show_window', { label: 'compact' }).catch((e) => flash(String(e)))}>
+        <button class="btn btn-sm btn-pill" style="width:100%;" title={settings.shortcuts.summon} onclick={() => invokeCmd('show_window', { label: 'compact' }).catch((e) => flash(String(e)))}>
           <Icon name="sparkles" size={13} /> <span class="nav-label">Compact bar</span>
         </button>
       </div>
     </aside>
 
-    <main class="main">
+    <main class={["main", {chat:tab === "chat"}]}>
       {#if previewBanner}
         <div class="card preview-banner">
-          UI preview mode. All native Win32 CUA control, SQLite, Credential Manager, Alt+J global shortcut, floating timer pills, tray controls, Gemini Live, and blackout features run inside the Windows executable built by GitHub Actions.
+          Preview mode. Open the Windows app to use voice, shortcuts and desktop controls.
         </div>
       {/if}
       {#if toast}
@@ -783,7 +910,22 @@
       {/if}
 
       {#if tab === 'chat'}
+        {#if visionRequest}
+          <div class="card row-wrap">
+            <strong>{visionRequest === 'once' ? 'Share one image' : 'Start live vision'}</strong>
+            <span class="subtle">Choose what Gemini can see. This starts Live if needed.</span>
+            <button class="btn btn-primary" onclick={() => toggleScreenShare(visionRequest === 'once')}>Choose screen</button>
+            <button class="btn" onclick={() => visionRequest = ''}>Cancel</button>
+          </div>
+        {/if}
         <ChatView
+          shortcuts={settings.shortcuts}
+          {dictation}
+          {dictating}
+          memoryLimit={settings.memoryLimit}
+          onDictate={toggleDictation}
+          onCancelDictation={() => invokeCmd('cancel_dictation')}
+          onInspect={() => toggleScreenShare(true)}
           {messages}
           workspace={settings.activeWorkspace}
           {privateMode}
@@ -805,13 +947,13 @@
           {sending}
           onSend={sendChat}
           onClear={async () => { messages = []; liveInputDraft = ''; liveOutputDraft = ''; if (isTauri()) await invokeCmd('clear_session', { sessionId, privateMode }); }}
-          onTogglePrivate={() => { privateMode = !privateMode; messages = []; }}
-          onToggleMemory={(id) => { excludedMemoryIds = excludedMemoryIds.includes(id) ? excludedMemoryIds.filter((x) => x !== id) : [...excludedMemoryIds, id]; }}
+          onTogglePrivate={async () => { if (liveActive) await stopLive(); privateMode = !privateMode; messages = []; liveInputDraft = liveOutputDraft = ""; }}
+          onToggleMemory={async (id) => { if (liveActive) await stopLive(); excludedMemoryIds = excludedMemoryIds.includes(id) ? excludedMemoryIds.filter((x) => x !== id) : [...excludedMemoryIds, id]; }}
           onDecideApproval={decideApproval}
           onSetControlMode={async (mode: ControlMode) => { if (isTauri()) runtime = await invokeCmd<RuntimeSnapshot>('set_control_mode', { mode }); else runtime = { ...runtime, controlMode: mode }; }}
           onToggleLive={() => (liveActive ? stopLive() : startLive())}
           onToggleMute={toggleMute}
-          onToggleScreenShare={toggleScreenShare}
+          onToggleScreenShare={() => toggleScreenShare()}
         />
       {:else if tab === 'tasks'}
         <TasksView
@@ -822,8 +964,7 @@
           onEmergencyStop={async () => { const m = await invokeCmd<string>('emergency_stop'); await stopLive(); flash(m); hydrate(); }}
           onResumeStop={async () => { await invokeCmd('resume_from_stop'); hydrate(); }}
           onDecideApproval={decideApproval}
-          onPollHermes={async (id) => { await invokeCmd('poll_hermes_run', { localRequestId: id }); hydrate(); }}
-          onStopHermes={async (id) => { await invokeCmd('stop_hermes_run', { localRequestId: id }); hydrate(); }}
+          onManageHermes={manageHermes}
         />
       {:else if tab === 'timers'}
         <TimersView
@@ -838,6 +979,7 @@
           onToggleAllPills={async (hidden) => { focus = await invokeCmd<FocusSnapshot>('set_timer_pills_hidden', { hidden }); flash(hidden ? 'Timer pills hidden from screen.' : 'Floating timer pills shown.'); }}
           onStopAll={async () => { const n = await invokeCmd<number>('stop_all_timers'); flash(`Stopped ${n} timer(s). Strict eye breaks excluded.`); hydrate(); }}
           onSetStrictEyeCare={async (enabled) => { focus = await invokeCmd<FocusSnapshot>('set_strict_eye_care', { enabled }); flash(enabled ? '20-20-20 Eye Care started with floating pill.' : 'Future eye breaks disabled.'); }}
+          onEyeAction={action => invokeCmd("control_eye_care", {action}).catch(e => flash(String(e)))}
           onResetEyeCare={async () => { focus = await invokeCmd<FocusSnapshot>('reset_eye_care'); flash('20-20-20 countdown restarted.'); }}
           onToggleEyeCarePill={async (hidden) => { focus = await invokeCmd<FocusSnapshot>('set_eye_care_pill_hidden', { hidden }); }}
         />
@@ -889,8 +1031,11 @@
           workspace={settings.activeWorkspace}
           {memories}
           instructions={settings.assistantInstructions}
-          onChangeWorkspace={async (ws) => { settings = { ...settings, activeWorkspace: ws }; await saveSettings(settings); memories = await invokeCmd<MemoryEntry[]>('list_memories', { workspace: ws, query: null }); }}
+          onChangeWorkspace={async (ws) => { if (liveActive) await stopLive(); settings = { ...settings, activeWorkspace: ws }; await saveSettings(settings); memories = await invokeCmd<MemoryEntry[]>('list_memories', { workspace: ws, query: null }); }}
           onSaveMemory={async (category, content, pinned) => { await invokeCmd('save_memory', { workspace: settings.activeWorkspace, category, content, pinned, privateMode }); memories = await invokeCmd<MemoryEntry[]>('list_memories', { workspace: settings.activeWorkspace, query: null }); }}
+          onPin={async (id,pinned) => {await invokeCmd('pin_memory',{workspace:settings.activeWorkspace,id,pinned}); await hydrate();}}
+          limit={settings.memoryLimit}
+          onLimit={memoryLimit => saveSettings({...settings,memoryLimit})}
           onDeleteMemory={async (id) => { await invokeCmd('delete_memory', { id }); memories = memories.filter((m) => m.id !== id); }}
           onClearWorkspace={async () => { await invokeCmd('clear_memories', { workspace: settings.activeWorkspace }); memories = []; }}
           onSaveInstructions={(text) => saveSettings({ ...settings, assistantInstructions: text })}
@@ -928,12 +1073,18 @@
           onCuaFocusWindow={(query, hwnd) => invokeCmd<CuaExecutionResult>('cua_focus_window', { query, hwnd: hwnd ?? null })}
           onCuaExecute={(action) => invokeCmd<CuaExecutionResult>('cua_execute', { action })}
           onCuaClearGrant={async () => { runtime = await invokeCmd<RuntimeSnapshot>('cua_clear_grant'); cuaStatus = await invokeCmd('cua_self_test'); flash('Cleared app lock; back in Default unified mode.'); }}
-          onSaveMcp={async (srv) => { mcpServers = await invokeCmd('save_mcp_server', { server: srv }); flash('MCP server saved.'); }}
-          onDeleteMcp={async (id) => { mcpServers = await invokeCmd('delete_mcp_server', { id }); }}
-          onProbeMcp={async (srv) => { const r = await invokeCmd<{ connected: boolean; tools: McpToolInfo[]; lastError: string | null }>('probe_mcp', { server: srv }); return r.connected ? `Connected (${r.tools.length} tools)` : `Failed: ${r.lastError}`; }}
+          onSaveMcp={async (srv) => {
+            try {
+              mcpServers = await invokeCmd('save_mcp_server', { server: srv });
+              await hydrate();
+              flash('MCP server saved.');
+            } catch(e) {flash(String(e));}
+          }}
+          onDeleteMcp={async (id) => { mcpServers = await invokeCmd('delete_mcp_server', { id }); await hydrate(); }}
+          onProbeMcp={async (srv) => { const r = await invokeCmd<{ connected: boolean; tools: McpToolInfo[]; lastError: string | null }>('probe_mcp', { server: srv }); await hydrate(); return r.connected ? `Connected (${r.tools.length} tools)` : `Failed: ${r.lastError}`; }}
           onRunBuiltinTool={async (name, args) => { const res = await invokeCmd<unknown>('call_builtin_mcp_tool', { name, args }); return JSON.stringify(res, null, 2); }}
           onHermesCaps={async () => { try { const c = await invokeCmd<{ missingNotes: string[] }>('hermes_capabilities'); return c.missingNotes.length ? `Connected with notes: ${c.missingNotes.join(' ')}` : 'Connected (all capabilities supported).'; } catch (e) { return String(e); } }}
-          onDelegateHermes={async (instruction) => { await invokeCmd('delegate_to_hermes', { instruction, sessionId: null }); hydrate(); }}
+          onDelegateHermes={async (instruction) => { try { await invokeCmd('delegate_to_hermes', { instruction }); tab = 'tasks'; } catch(e) {flash(String(e));} }}
         />
       {:else if tab === 'settings'}
         <SettingsView
@@ -949,7 +1100,12 @@
           onSetAutostart={async (enabled) => { await invokeCmd('set_autostart', { enabled }); settings = { ...settings, launchAtSignIn: enabled }; }}
           onOpenWinSetting={async (uri) => { await invokeCmd('open_windows_setting', { uri }); }}
           onExportProfile={async () => { const p = await invokeCmd<unknown>('export_profile'); return `Export ready (${JSON.stringify(p).length} bytes, credentials excluded).`; }}
-          onRequestPower={async (action) => { const ch = await invokeCmd<{ message: string }>('request_power_action', { action }); return ch.message; }}
+          onRequestPower={async (action) => {
+            try {
+              const ch = await invokeCmd<{ message: string; token:string }>('request_power_action', { action });
+              return await invokeCmd<string>('confirm_power_action', { token: ch.token });
+            } catch (e) { return String(e); }
+          }}
         />
       {/if}
     </main>
@@ -1059,7 +1215,9 @@
     border-top: 1px solid var(--border);
   }
 
+  .main.chat {display:flex;flex-direction:column;}
   .main {
+    min-width:0;
     flex: 1;
     overflow-y: auto;
     padding: 8px 12px 14px;

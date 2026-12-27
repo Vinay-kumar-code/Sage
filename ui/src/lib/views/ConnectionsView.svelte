@@ -146,6 +146,36 @@
     }
   }
 
+  let mcpJson = $state('');
+  let editing = $state(false);
+  function editMcp(srv?: McpServerConfig) {
+    editing = true;
+    mcpJson = JSON.stringify(srv ?? {
+      id:'my-server',name:'My server',transport:'streamable_http',url:'http://localhost:8080/mcp',
+      args:[],envSecretRefs:{},headerSecretRefs:{},autoConnect:false,enabled:false
+    },null,2);
+  }
+
+  async function saveServer(config: McpServerConfig) {
+    if (config.autoConnect && config.enabled &&
+        !(await window.confirm('Trust this server and start it automatically when Sage launches?'))) return;
+    onSaveMcp(config);
+  }
+
+  function applyJson() {
+    try {
+      const config = JSON.parse(mcpJson);
+      if (!config?.id || !config?.name || !config?.transport || config.transport === 'builtin') throw Error('Supply an external server with id, name and transport.');
+      void saveServer(config);
+    } catch (error) { mcpMessage = String(error); }
+  }
+
+  async function testServer(srv:McpServerConfig) {
+    mcpMessage = 'Connecting…';
+    try { mcpMessage = await onProbeMcp(srv); }
+    catch(e) { mcpMessage = String(e); }
+  }
+
   function addMcp() {
     if (!mcpName.trim() || !mcpEndpoint.trim()) return;
     onSaveMcp({
@@ -198,15 +228,14 @@
         <Icon name="mic" size={16} />
         <h3 style="margin:0;">Gemini Live (Voice + Screen Share)</h3>
       </div>
-      <span class="badge badge-accent">Alt+J · BidiGenerateContent</span>
+      <span class="badge badge-accent">{settings.shortcuts.voiceToggle} · Gemini Live</span>
     </div>
 
     <div class="row-wrap">
       {#each liveModels as m}
         <button
           type="button"
-          class="btn btn-sm btn-pill"
-          class:btn-primary={settings.providers.geminiLiveModel === m.id}
+          class={['btn btn-sm btn-pill', { 'btn-primary': settings.providers.geminiLiveModel === m.id }]}
           onclick={() => (settings = { ...settings, providers: { ...settings.providers, geminiLiveModel: m.id } })}
           title={m.description}
         >
@@ -260,7 +289,7 @@
         <Icon name="cursor" size={16} />
         <h3 style="margin:0;">Computer Use Driver (Native Win32 SendInput)</h3>
       </div>
-      <span class="badge" class:badge-accent={cuaStatus.connected}>
+      <span class={['badge', { 'badge-accent': cuaStatus.connected }]}>
         {cuaStatus.mode === 'default' ? 'Default unified' : cuaStatus.mode} · {cuaStatus.connected ? 'Ready' : 'Desktop-only'}
       </span>
     </div>
@@ -317,7 +346,7 @@
           <strong>{ks.label}</strong>
           <div class="subtle mono">{ks.name}</div>
         </div>
-        <span class="badge" class:badge-accent={ks.configured}>
+        <span class={['badge', { 'badge-accent': ks.configured }]}>
           {ks.source === 'vault' ? 'Saved in Vault' : ks.source === 'env' ? 'From .env' : 'Not set'}
         </span>
         <input
@@ -349,12 +378,13 @@
   <div class="grid-2">
     <section class="card stack-sm">
       <h3 style="margin:0;">Hermes Delegation</h3>
-      <div class="row">
+      <div class="row-wrap">
         <input class="input mono" placeholder="https://hermes.example.com" bind:value={settings.providers.hermesBaseUrl} />
+        <input class="input mono" placeholder="Model (optional)" bind:value={settings.providers.hermesModel} style="max-width:220px;" />
         <input class="input mono" placeholder="profile" bind:value={settings.providers.hermesProfile} style="width:110px;" />
       </div>
       <div class="row-wrap">
-        <button class="btn btn-sm btn-pill" onclick={() => onSaveSettings(settings)}>Save URL</button>
+        <button class="btn btn-sm btn-pill" onclick={() => onSaveSettings(settings)}>Save Hermes settings</button>
         <button class="btn btn-sm btn-pill" onclick={async () => (hermesMsg = await onHermesCaps())}>Check capabilities</button>
       </div>
       <div class="row">
@@ -386,6 +416,16 @@
         <input class="input mono" placeholder="Command or URL" bind:value={mcpEndpoint} style="flex:1; min-width:140px;" />
         <button class="btn btn-sm btn-pill btn-primary" onclick={addMcp}>Add</button>
       </div>
+      <div class="row-wrap">
+        <button class="btn btn-sm" onclick={() => editMcp()}>Add with JSON</button>
+        <span class="subtle">Test enabled servers to load their tools for the next Live session.</span>
+      </div>
+      {#if editing}
+        <div class="subtle">One server per entry. Use command with args for stdio or url for HTTP and SSE. Use secret reference names only. Testing stdio starts a program on this PC.</div>
+        <textarea class="textarea mono" aria-label="Server JSON" rows="9" bind:value={mcpJson}></textarea>
+        <div class="row"><button class="btn btn-sm btn-primary" onclick={applyJson}>Save JSON</button>
+          <button class="btn btn-sm" onclick={() => editing=false}>Close editor</button></div>
+      {/if}
       {#each mcpServers as srv}
         <div class="key-row">
           <div>
@@ -393,8 +433,10 @@
             <div class="subtle mono">{srv.transport} · {srv.endpointOrCommand}</div>
           </div>
           <div class="row">
-            <button class="btn btn-sm btn-pill" onclick={async () => (mcpMessage = await onProbeMcp(srv))}>Test</button>
+            <button class="btn btn-sm btn-pill" disabled={!srv.enabled} onclick={() => testServer(srv)}>Test</button>
             {#if srv.transport !== 'builtin'}
+              <button class="btn btn-sm btn-pill" onclick={() => editMcp(srv)}>Edit</button>
+              <button class="btn btn-sm btn-pill" onclick={() => saveServer({...srv,enabled:!srv.enabled})}>{srv.enabled ? 'Disable' : 'Enable'}</button>
               <button class="btn btn-sm btn-pill btn-danger" onclick={() => onDeleteMcp(srv.id)}>Delete</button>
             {/if}
           </div>

@@ -63,6 +63,7 @@ pub struct EyeCareState {
     pub active_elapsed_secs: u64,
     pub blackout_covered_secs: u64,
     pub coverage_verified: bool,
+    pub paused: bool,
     pub locked_or_asleep: bool,
     pub pill_hidden: bool,
     pub completed_breaks: u64,
@@ -80,6 +81,7 @@ impl Default for EyeCareState {
             active_elapsed_secs: 0,
             blackout_covered_secs: 0,
             coverage_verified: false,
+            paused: false,
             locked_or_asleep: false,
             pill_hidden: false,
             completed_breaks: 0,
@@ -136,8 +138,12 @@ impl FocusScheduler {
 
     pub fn reset_eye_care(&mut self) -> Result<(), String> {
         if self.eye_care.phase == EyeCarePhase::Blackout {
-            return Err("Strict 20-20-20 blackout is active and cannot be reset until it completes.".to_string());
+            return Err(
+                "Strict 20-20-20 blackout is active and cannot be reset until it completes."
+                    .to_string(),
+            );
         }
+        self.eye_care.paused = false;
         self.eye_care.active_elapsed_secs = 0;
         self.eye_care.blackout_covered_secs = 0;
         if self.eye_care.enabled {
@@ -384,13 +390,44 @@ impl FocusScheduler {
         count
     }
 
-    /// Enables or disables future strict eye breaks. Refuses disabling during an active blackout.
+    /// Only a direct user gesture can dismiss a rest. Never expose this to model tools.
+    pub fn control_eye_care(&mut self, action: &str) -> Result<(), String> {
+        if !self.eye_care.enabled {
+            return Err("Start eye care first.".into());
+        }
+        match action {
+            "skip"
+                if matches!(
+                    self.eye_care.phase,
+                    EyeCarePhase::Blackout | EyeCarePhase::Preparing
+                ) =>
+            {
+                self.eye_care.phase = EyeCarePhase::Counting;
+                self.eye_care.coverage_verified = false;
+                self.eye_care.interrupted_breaks += 1;
+                self.reset_eye_care()?;
+            }
+            _ if self.eye_care.phase == EyeCarePhase::Blackout => {
+                return Err("Rest in progress.".into())
+            }
+            "pause" => self.eye_care.paused = true,
+            "resume" => self.eye_care.paused = false,
+            "reset" => self.reset_eye_care()?,
+            "skip" => self.eye_care.active_elapsed_secs = self.eye_care.interval_secs,
+            _ => return Err("Unknown eye care control.".into()),
+        }
+        Ok(())
+    }
+
     pub fn set_eye_care_enabled(&mut self, enabled: bool) -> Result<(), String> {
         if !enabled && self.eye_care.phase == EyeCarePhase::Blackout {
             return Err(
-                "Strict 20-20-20 blackout is active and cannot be turned off until the full 20 seconds complete."
+                "Strict 20-20-20 blackout is active and can be skipped with Esc before disabling eye care."
                     .to_string(),
             );
+        }
+        if !enabled {
+            self.eye_care.paused = false;
         }
         self.eye_care.enabled = enabled;
         if enabled {
@@ -498,7 +535,7 @@ impl FocusScheduler {
         }
 
         // Strict 20-20-20 eye-care state machine (monotonic, ignores quiet hours & stop-all).
-        if self.eye_care.enabled && !self.eye_care.locked_or_asleep {
+        if self.eye_care.enabled && !self.eye_care.paused && !self.eye_care.locked_or_asleep {
             match self.eye_care.phase {
                 EyeCarePhase::Disabled => {
                     self.eye_care.phase = EyeCarePhase::Counting;
@@ -652,4 +689,21 @@ mod tests {
         assert_eq!(sched.eye_care.phase, EyeCarePhase::Counting);
         assert_eq!(sched.eye_care.completed_breaks, 1);
     }
+}
+
+#[test]
+fn eye_controls_keep_time_and_distinguish_skip_from_completion() {
+    let mut f = FocusScheduler::new();
+    f.set_eye_care_enabled(true).unwrap();
+    f.tick(23);
+    f.control_eye_care("pause").unwrap();
+    f.tick(57);
+    assert_eq!(f.eye_care.active_elapsed_secs, 23);
+    f.control_eye_care("resume").unwrap();
+    f.tick(1177);
+    assert_eq!(f.eye_care.phase, EyeCarePhase::Blackout);
+    assert!(f.reset_eye_care().is_err());
+    f.control_eye_care("skip").unwrap();
+    assert_eq!(f.eye_care.completed_breaks, 0);
+    assert_eq!(f.eye_care.active_elapsed_secs, 0);
 }

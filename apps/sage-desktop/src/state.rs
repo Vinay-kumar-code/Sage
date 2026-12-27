@@ -26,6 +26,11 @@ pub struct AppState {
     pub widget_history: Mutex<WidgetHistory>,
     pub blackout: Mutex<BlackoutCoordinator>,
     pub live: Mutex<Option<LiveSessionHandle>>,
+    pub dictation: Mutex<Option<crate::dictation::Session>>,
+    pub dictation_status: Mutex<sage_overlay::DictationStatus>,
+    pub hermes_monitors: Mutex<HashMap<String, CancellationToken>>,
+    pub mcp_tools: Mutex<HashMap<String, Vec<sage_mcp::McpToolInfo>>>,
+    pub frame_filter: Mutex<sage_vision::FrameFilter>,
     pub pending_approvals: Mutex<HashMap<String, sage_core::ApprovalRequest>>,
     pub pending_power_tokens: Mutex<HashMap<String, (String, chrono::DateTime<chrono::Utc>)>>,
     pub private_messages: Mutex<HashMap<String, Vec<sage_core::ChatMessage>>>,
@@ -52,10 +57,12 @@ impl AppState {
             settings.providers.local_only,
             settings.tool_permissions.clone(),
         );
-        let mut audio = AudioPipelineStatus::default();
-        audio.muted = settings.voice.muted;
-        audio.wake_enabled = settings.voice.wake_word_enabled;
-        audio.selected_input = settings.voice.input_device.clone();
+        let audio = AudioPipelineStatus {
+            muted: settings.voice.muted,
+            wake_enabled: settings.voice.wake_word_enabled,
+            selected_input: settings.voice.input_device.clone(),
+            ..AudioPipelineStatus::default()
+        };
 
         Ok(Self {
             store,
@@ -70,6 +77,11 @@ impl AppState {
             widget_history: Mutex::new(WidgetHistory::default()),
             blackout: Mutex::new(BlackoutCoordinator::default()),
             live: Mutex::new(None),
+            dictation: Mutex::default(),
+            dictation_status: Mutex::default(),
+            hermes_monitors: Mutex::default(),
+            mcp_tools: Mutex::default(),
+            frame_filter: Mutex::default(),
             pending_approvals: Mutex::new(HashMap::new()),
             pending_power_tokens: Mutex::new(HashMap::new()),
             private_messages: Mutex::new(HashMap::new()),
@@ -83,9 +95,9 @@ impl AppState {
     }
 
     pub fn runtime_snapshot(&self) -> RuntimeSnapshot {
-        let share = self.share.lock().expect("share lock");
+        let share = self.share.lock().expect("share lock").clone();
         let cua = self.cua.lock().expect("cua lock");
-        let live_guard = self.live.lock().expect("live lock");
+        let live_guard = self.live.lock().expect("live lock").clone();
         let voice_state = *self.voice_state.lock().expect("voice lock");
         let last_error = self.last_error.lock().expect("err lock").clone();
         let (active_window_title, active_process_name) =
@@ -110,6 +122,12 @@ impl AppState {
         }
     }
 
+    pub fn cancel_dictation(&self) {
+        if let Some(session) = self.dictation.lock().unwrap().as_ref() {
+            session.cancel.cancel();
+        }
+    }
+
     pub fn emergency_stop_all(&self) -> String {
         // Cancel pending async token and replace with a fresh token for later work.
         {
@@ -117,8 +135,11 @@ impl AppState {
             tok.cancel();
             *tok = CancellationToken::new();
         }
+        self.cancel_dictation();
+        self.pending_power_tokens.lock().unwrap().clear();
         // Stop any active Gemini Live session immediately.
         if let Some(handle) = self.live.lock().expect("live lock").take() {
+            handle.cancel.cancel();
             let _ = handle.tx.try_send(LiveOutgoing::Stop);
         }
         self.cua.lock().expect("cua lock").emergency_stop();

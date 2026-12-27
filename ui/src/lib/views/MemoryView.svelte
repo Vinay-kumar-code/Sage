@@ -7,6 +7,9 @@
     instructions: string;
     onChangeWorkspace: (ws: string) => void;
     onSaveMemory: (category: string, content: string, pinned: boolean) => void;
+    limit: number;
+    onPin: (id:string,pinned:boolean) => void;
+    onLimit: (n:number) => void;
     onDeleteMemory: (id: string) => void;
     onClearWorkspace: () => void;
     onSaveInstructions: (text: string) => void;
@@ -18,6 +21,7 @@
     instructions,
     onChangeWorkspace,
     onSaveMemory,
+    onPin, limit, onLimit,
     onDeleteMemory,
     onClearWorkspace,
     onSaveInstructions
@@ -70,6 +74,11 @@
   </div>
 
   <section class="card stack-sm">
+    <label class="row-wrap">Memories to include when Live starts
+      <input class="input" style="width:86px" type="number" min="0" max="24" value={limit}
+        onchange={e => onLimit(Math.max(0, Math.min(24, Math.floor(Number(e.currentTarget.value)))))} />
+      <span class="subtle">Pinned first. Set to 0 to include none.</span>
+    </label>
     <h3 style="margin:0;">Assistant instructions</h3>
     <textarea class="textarea" rows="2" bind:value={localInstructions} aria-label="Assistant instructions"></textarea>
     <div class="row" style="justify-content:flex-end;">
@@ -113,6 +122,7 @@
             <span class="badge">{mem.category}</span>
             <span>{mem.content}</span>
           </div>
+          <button class="btn btn-sm" onclick={() => onPin(mem.id,!mem.pinned)}>{mem.pinned ? 'Unpin' : 'Pin'}</button>
           <button class="btn btn-sm btn-danger" onclick={() => onDeleteMemory(mem.id)}>Delete</button>
         </div>
       {/each}

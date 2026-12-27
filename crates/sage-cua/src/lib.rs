@@ -790,6 +790,18 @@ fn win32_press_keys(keys: &[String]) -> Result<String, String> {
     Ok(format!("Dry-run press keys: {}", keys.join("+")))
 }
 
+/// A transcript is literal text. Never turn a spoken newline into Enter/Submit.
+pub fn insert_dictation(
+    target: sage_windows::DictationTarget,
+    text: &str,
+) -> Result<String, String> {
+    let literal = text.replace(['\n', '\r', '\t'], " ");
+    if !sage_windows::can_insert(target) {
+        return Err("Focus changed or a modifier is held. Copy the transcript from Sage.".into());
+    }
+    win32_type_text(&literal)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -9,8 +9,7 @@
     onEmergencyStop: () => void;
     onResumeStop: () => void;
     onDecideApproval: (apr: ApprovalRequest, decision: 'allow_once' | 'skip' | 'deny') => void;
-    onPollHermes: (id: string) => void;
-    onStopHermes: (id: string) => void;
+    onManageHermes: (id:string,action:string,input?:string,approvalId?:string) => Promise<void>;
   }
 
   let {
@@ -21,9 +20,10 @@
     onEmergencyStop,
     onResumeStop,
     onDecideApproval,
-    onPollHermes,
-    onStopHermes
+    onManageHermes
   }: Props = $props();
+  let guidance = $state<Record<string,string>>({});
+  const ended = (status:string) => ['completed','failed','cancelled','interrupted','stopped'].includes(status);
 </script>
 
 <div class="stack">
@@ -92,7 +92,7 @@
       <p class="muted" style="margin:0;">No Hermes jobs yet. Configure Hermes under Connections to delegate long-running work.</p>
     {:else}
       <div class="stack-sm">
-        {#each hermesRuns as hr}
+        {#each hermesRuns as hr (hr.localRequestId)}
           <div class="run-box">
             <div class="row" style="justify-content:space-between; flex-wrap:wrap;">
               <div>
@@ -101,10 +101,30 @@
               </div>
               <div class="row">
                 <span class="badge">{hr.status}</span>
-                <button class="btn btn-sm" onclick={() => onPollHermes(hr.localRequestId)}>Refresh</button>
-                <button class="btn btn-sm btn-danger" onclick={() => onStopHermes(hr.localRequestId)}>Stop</button>
+                {#if !ended(hr.status)}
+                  <button class="btn btn-sm" onclick={() => onManageHermes(hr.localRequestId,'check')}>Check</button>
+                  <button class="btn btn-sm btn-danger" onclick={() => onManageHermes(hr.localRequestId,'stop')}>Stop</button>
+                {/if}
               </div>
             </div>
+            {#if hr.approval && !ended(hr.status)}
+              <div class="stack-sm">
+                <strong>Hermes requests approval</strong>
+                <pre class="out-box">{hr.approval.command || hr.approval.description || JSON.stringify(hr.approval,null,2)}</pre>
+                <div class="row-wrap">
+                  <button class="btn btn-sm" onclick={() => onManageHermes(hr.localRequestId,'respond_approval','deny',hr.approval?.request_id)}>Deny</button>
+                  <button class="btn btn-sm btn-primary" onclick={() => onManageHermes(hr.localRequestId,'respond_approval','once',hr.approval?.request_id)}>Allow once</button>
+                </div>
+              </div>
+            {:else if hr.remoteRunId && !ended(hr.status)}
+              <div class="row">
+                <input class="input" placeholder="Add guidance to this task" bind:value={guidance[hr.localRequestId]} />
+                <button class="btn btn-sm" disabled={!guidance[hr.localRequestId]?.trim()} onclick={async () => {
+                  await onManageHermes(hr.localRequestId,'steer',guidance[hr.localRequestId]);
+                  guidance[hr.localRequestId] = '';
+                }}>Steer</button>
+              </div>
+            {/if}
             {#if hr.outputText}
               <pre class="out-box">{hr.outputText}</pre>
             {/if}
