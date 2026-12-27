@@ -179,17 +179,28 @@ fn main() {
                     let delta = last.elapsed().as_secs().max(1);
                     last += Duration::from_secs(delta);
 
-                    let skip = tick_state.blackout.lock().unwrap().skip_requested();
-                    if skip && tick_state.is_eye_care_blackout() {
+                    let (skip, cov_failed) = {
+                        let bo = tick_state.blackout.lock().unwrap();
+                        (bo.skip_requested(), bo.coverage_failed())
+                    };
+                    if cov_failed && tick_state.is_eye_care_blackout() {
+                        tick_state.focus.lock().unwrap().abort_uncovered_blackout();
+                    } else if skip && tick_state.is_eye_care_blackout() {
                         let _ = tick_state.focus.lock().unwrap().control_eye_care("skip");
                     }
-                    let (events, phase, break_secs) = {
+                    let (events, phase, bo_opts) = {
                         let mut focus = tick_state.focus.lock().expect("focus lock");
                         let evs = focus.tick(delta);
-                        (evs, focus.eye_care.phase, focus.eye_care.break_secs)
+                        let opts = blackout::BlackoutOptions {
+                            break_secs: focus.eye_care.break_secs,
+                            blank_screen: focus.eye_care.blank_screen,
+                            strict_mode: focus.eye_care.strict_mode,
+                            allow_media_pause: focus.eye_care.allow_media_pause,
+                        };
+                        (evs, focus.eye_care.phase, opts)
                     };
 
-                    // Transition INTO strict 20-20-20 blackout.
+                    // Transition INTO 20-20-20 blackout.
                     if phase == EyeCarePhase::Blackout && last_phase != EyeCarePhase::Blackout {
                         tick_state
                             .policy
@@ -215,14 +226,14 @@ fn main() {
                             }
                         }
                         *tick_state.windows_hidden_for_blackout.lock().expect("hidden lock") = hidden;
-                        let covered = tick_state.blackout.lock().expect("bo lock").engage(break_secs);
+                        let covered = tick_state.blackout.lock().expect("bo lock").engage(bo_opts);
                         tick_state
                             .focus
                             .lock()
                             .expect("focus lock")
                             .set_eye_care_coverage(covered);
                         if !covered {
-                            let _ = tick_state.focus.lock().unwrap().control_eye_care("skip");
+                            tick_state.focus.lock().unwrap().abort_uncovered_blackout();
                         }
                         let _ = tick_handle.emit("sage:state-changed", ());
                         pills::sync_timer_pills_async(tick_handle.clone(), Arc::clone(&tick_state));

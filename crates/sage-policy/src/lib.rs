@@ -168,12 +168,12 @@ impl PolicyEngine {
         if tool_name == "toggle_eye_care_20_20_20" {
             if self.strict_blackout_active {
                 return PolicyOutcome::Deny {
-                    reason: "Strict 20-20-20 blackout is active. Only the user can skip this rest with Esc.".to_string(),
+                    reason: "Strict 20-20-20 blackout is active and cannot be dismissed by tools.".to_string(),
                 };
             }
             return PolicyOutcome::OpenSettingsRequired {
-                setting: "Settings → Focus → Strict 20-20-20".to_string(),
-                reason: "Eye breaks show a rest countdown on all monitors. Press Esc to skip a rest.".to_string(),
+                setting: "Settings → 20-20-20 Eye Care".to_string(),
+                reason: "Configure blank black screen, strict break locking, and media pause controls in Settings.".to_string(),
             };
         }
 

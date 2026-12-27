@@ -138,8 +138,12 @@ impl OverlayStore {
     }
 }
 
-pub fn rest_caption(remaining: u64) -> String {
-    format!("Look 20 feet away    ·    {remaining} s    ·    Esc to skip")
+pub fn rest_caption(remaining: u64, strict_mode: bool) -> String {
+    if strict_mode {
+        format!("Look 20 feet away    ·    {remaining} s")
+    } else {
+        format!("Look 20 feet away    ·    {remaining} s    ·    Esc to skip")
+    }
 }
 
 /// The main WebView owns capture. Secondary windows see only current display state.

@@ -79,8 +79,15 @@
           title={focus.eyeCare.paused ? 'Resume eye care' : 'Pause eye care'} aria-label="Pause or resume eye care">
           <Icon name={focus.eyeCare.paused ? 'play' : 'pause'} size={11} />
         </button>
-        <button class="pbtn" disabled={focus.eyeCare.paused} onclick={() => onEyeAction('skip')}
-          title={focus.eyeCare.phase === 'preparing' ? 'Skip this rest' : 'Rest now'} aria-label="Skip current phase">
+        <button
+          class="pbtn"
+          disabled={focus.eyeCare.paused || focus.eyeCare.phase === 'blackout' || (focus.eyeCare.strictMode && focus.eyeCare.phase === 'preparing')}
+          onclick={() => onEyeAction('skip')}
+          title={focus.eyeCare.phase === 'preparing'
+            ? focus.eyeCare.strictMode ? 'Strict break starting soon' : 'Skip this rest'
+            : 'Rest now'}
+          aria-label="Rest now or skip current phase"
+        >
           <Icon name="skip" size={11} />
         </button>
         <button

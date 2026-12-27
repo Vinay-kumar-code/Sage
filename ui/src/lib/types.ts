@@ -151,6 +151,9 @@ export interface FocusSettings {
   eyeCareIntervalSecs: number;
   eyeCareBreakSecs: number;
   eyeCareWarningSecs: number;
+  eyeCareBlankScreen: boolean;
+  eyeCareStrictMode: boolean;
+  eyeCareAllowMediaPause: boolean;
   pomodoroFocusMins: number;
   pomodoroBreakMins: number;
   timerPillsHidden: boolean;
@@ -237,6 +240,9 @@ export interface EyeCareState {
   intervalSecs: number;
   breakSecs: number;
   warningSecs: number;
+  blankScreen: boolean;
+  strictMode: boolean;
+  allowMediaPause: boolean;
   activeElapsedSecs: number;
   blackoutCoveredSecs: number;
   coverageVerified: boolean;

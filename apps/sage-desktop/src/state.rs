@@ -54,6 +54,9 @@ impl AppState {
         focus.eye_care.interval_secs = settings.focus.eye_care_interval_secs;
         focus.eye_care.break_secs = settings.focus.eye_care_break_secs;
         focus.eye_care.warning_secs = settings.focus.eye_care_warning_secs;
+        focus.eye_care.blank_screen = settings.focus.eye_care_blank_screen;
+        focus.eye_care.strict_mode = settings.focus.eye_care_strict_mode;
+        focus.eye_care.allow_media_pause = settings.focus.eye_care_allow_media_pause;
         focus.pills_hidden = settings.focus.timer_pills_hidden;
         let _ = focus.set_eye_care_enabled(settings.focus.strict_eye_care_enabled);
 

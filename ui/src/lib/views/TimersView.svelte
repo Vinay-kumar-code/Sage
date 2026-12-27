@@ -18,6 +18,7 @@
     onEyeAction: (action:string) => void;
     onResetEyeCare: () => void;
     onToggleEyeCarePill: (hidden: boolean) => void;
+    onOpenSettings: () => void;
   }
 
   let {
@@ -34,7 +35,8 @@
     onSetStrictEyeCare,
     onEyeAction,
     onResetEyeCare,
-    onToggleEyeCarePill
+    onToggleEyeCarePill,
+    onOpenSettings
   }: Props = $props();
 
   let customLabel = $state('Focus timer');
@@ -134,24 +136,37 @@
         <div class={['progress-fill', { 'warn': focus.eyeCare.phase === 'preparing' }]} style={`width:${eyePct}%;`}></div>
       </div>
       <div class="subtle" style="font-size:11.3px;">
-        Look 20 feet away for 20 seconds. Press Esc to skip a rest. {focus.eyeCare.completedBreaks} completed.
+        {focus.eyeCare.blankScreen ? 'Blank black screen' : 'Guided message'} ·
+        {focus.eyeCare.strictMode ? 'Strict lock' : 'Esc to skip'} ·
+        {focus.eyeCare.allowMediaPause ? 'Video pause allowed' : 'Media locked'}.
+        {focus.eyeCare.completedBreaks} completed.
       </div>
       <div class="row-wrap" style="margin-top:auto;">
         {#if focus.eyeCare.enabled}
           <button class="btn btn-sm btn-pill" onclick={() => onEyeAction(focus.eyeCare.paused ? 'resume' : 'pause')}>{focus.eyeCare.paused ? 'Resume' : 'Pause'}</button>
-          <button class="btn btn-sm btn-pill" disabled={focus.eyeCare.paused} onclick={() => onEyeAction('skip')}>{focus.eyeCare.phase === 'counting' ? 'Rest now' : 'Skip rest'}</button>
+          <button
+            class="btn btn-sm btn-pill"
+            disabled={focus.eyeCare.paused || focus.eyeCare.phase === 'blackout' || (focus.eyeCare.strictMode && focus.eyeCare.phase === 'preparing')}
+            onclick={() => onEyeAction('skip')}
+          >{focus.eyeCare.phase === 'counting' ? 'Rest now' : focus.eyeCare.strictMode ? 'Locked' : 'Skip rest'}</button>
           <button class="btn btn-sm btn-pill" onclick={onResetEyeCare} disabled={focus.eyeCare.phase === 'blackout'} title="Restart">
             <Icon name="reset" size={12} />
           </button>
           <button class="btn btn-sm btn-pill" onclick={() => onToggleEyeCarePill(!focus.eyeCare.pillHidden)} title={focus.eyeCare.pillHidden ? 'Show pill' : 'Hide pill'}>
             <Icon name={focus.eyeCare.pillHidden ? 'eye' : 'eye-off'} size={12} />
           </button>
+          <button class="btn btn-sm btn-pill" onclick={onOpenSettings} title="Configure 20-20-20 settings">
+            <Icon name="settings" size={12} />
+          </button>
           <button class="btn btn-sm btn-pill btn-danger" onclick={() => onSetStrictEyeCare(false)} disabled={focus.eyeCare.phase === 'blackout'}>
             Off
           </button>
         {:else}
-          <button class="btn btn-sm btn-pill btn-primary" onclick={() => onSetStrictEyeCare(true)} style="width:100%;">
+          <button class="btn btn-sm btn-pill btn-primary" onclick={() => onSetStrictEyeCare(true)} style="flex:1;">
             Start 20-20-20
+          </button>
+          <button class="btn btn-sm btn-pill" onclick={onOpenSettings} title="Configure 20-20-20 settings">
+            <Icon name="settings" size={12} />
           </button>
         {/if}
       </div>

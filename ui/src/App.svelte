@@ -125,7 +125,7 @@
     shortcuts: { summon: 'Ctrl+Alt+Space', voiceToggle: 'Ctrl+Alt+J', pushToTalk: 'Ctrl+Alt+V', screenPicker: 'Ctrl+Alt+G', emergencyStop: 'Ctrl+Alt+End', dictation: 'Ctrl+Alt+D', translateDictation: 'Ctrl+Alt+T', dictationBar: 'Ctrl+Alt+Shift+D', translateBar: 'Ctrl+Alt+Shift+T' },
     voice: { dictationModel: 'gemini-3.5-transcribe-live', translationModel: 'gemini-3.5-live-translate-preview', translateTo: '', dictationLanguages: [], vocabulary: [], verbatim: false, autoInsert: true, copyToClipboard: true, pasteMultiline: true, silenceMs: 0, speakCompletions: false, enabled: true, wakeWordEnabled: false, wakeSensitivity: 0.55, noiseCalibration: 0.4, echoSuppression: true, language: 'en-US', voiceName: 'Puck', speechSpeed: 1, chimeEnabled: true, inputDevice: null, muted: false, recognitionMode: 'local' },
     providers: { activeRoute: 'gemini_live', localOnly: false, geminiLiveModel: 'gemini-4-live', geminiLiveApiVersion: 'auto', hermesBaseUrl: '', hermesProfile: 'default', hermesModel: null },
-    focus: { strictEyeCareEnabled: false, eyeCareIntervalSecs: 1200, eyeCareBreakSecs: 20, eyeCareWarningSecs: 15, pomodoroFocusMins: 25, pomodoroBreakMins: 5, timerPillsHidden: false, healthAlertsEnabled: true, batteryLowPct: 20, batteryFullPct: 95, highRamPct: 90, highCpuPct: 92, highTempC: 88, quietHoursEnabled: false, quietHoursStart: '22:00', quietHoursEnd: '07:00', timerChimeEnabled: true, spokenAlertsEnabled: false },
+    focus: { strictEyeCareEnabled: false, eyeCareIntervalSecs: 1200, eyeCareBreakSecs: 20, eyeCareWarningSecs: 15, eyeCareBlankScreen: true, eyeCareStrictMode: true, eyeCareAllowMediaPause: true, pomodoroFocusMins: 25, pomodoroBreakMins: 5, timerPillsHidden: false, healthAlertsEnabled: true, batteryLowPct: 20, batteryFullPct: 95, highRamPct: 90, highCpuPct: 92, highTempC: 88, quietHoursEnabled: false, quietHoursStart: '22:00', quietHoursEnd: '07:00', timerChimeEnabled: true, spokenAlertsEnabled: false },
     launchAtSignIn: false,
     notesDir: 'Documents/Sage/Notes',
     outputDir: 'Outputs',
@@ -176,7 +176,7 @@
 
   let focus: FocusSnapshot = $state({
     timers: [],
-    eyeCare: { paused: false, enabled: false, phase: 'disabled', intervalSecs: 1200, breakSecs: 20, warningSecs: 15, activeElapsedSecs: 0, blackoutCoveredSecs: 0, coverageVerified: false, lockedOrAsleep: false, pillHidden: false, completedBreaks: 0, interruptedBreaks: 0 },
+    eyeCare: { paused: false, enabled: false, phase: 'disabled', intervalSecs: 1200, breakSecs: 20, warningSecs: 15, blankScreen: true, strictMode: true, allowMediaPause: true, activeElapsedSecs: 0, blackoutCoveredSecs: 0, coverageVerified: false, lockedOrAsleep: false, pillHidden: false, completedBreaks: 0, interruptedBreaks: 0 },
     pillsHidden: false
   });
 
@@ -1098,10 +1098,15 @@
           onResumeAll={async () => { await invokeCmd('resume_all_timers'); hydrate(); }}
           onToggleAllPills={async (hidden) => { focus = await invokeCmd<FocusSnapshot>('set_timer_pills_hidden', { hidden }); flash(hidden ? 'Timer pills hidden from screen.' : 'Floating timer pills shown.'); }}
           onStopAll={async () => { const n = await invokeCmd<number>('stop_all_timers'); flash(`Stopped ${n} timer(s). Strict eye breaks excluded.`); hydrate(); }}
-          onSetStrictEyeCare={async (enabled) => { focus = await invokeCmd<FocusSnapshot>('set_strict_eye_care', { enabled }); flash(enabled ? '20-20-20 Eye Care started with floating pill.' : 'Future eye breaks disabled.'); }}
+          onSetStrictEyeCare={async (enabled) => {
+            focus = await invokeCmd<FocusSnapshot>('set_strict_eye_care', { enabled });
+            settings = { ...settings, focus: { ...settings.focus, strictEyeCareEnabled: enabled } };
+            flash(enabled ? '20-20-20 Eye Care started with floating pill.' : 'Future eye breaks disabled.');
+          }}
           onEyeAction={action => invokeCmd("control_eye_care", {action}).catch(e => flash(String(e)))}
           onResetEyeCare={async () => { focus = await invokeCmd<FocusSnapshot>('reset_eye_care'); flash('20-20-20 countdown restarted.'); }}
           onToggleEyeCarePill={async (hidden) => { focus = await invokeCmd<FocusSnapshot>('set_eye_care_pill_hidden', { hidden }); }}
+          onOpenSettings={() => (tab = 'settings')}
         />
       {:else if tab === 'widgets'}
         <WidgetsView
@@ -1209,6 +1214,7 @@
       {:else if tab === 'settings'}
         <SettingsView
           {settings}
+          {focus}
           {palette}
           {shortcutsStatus}
           {audioAssets}
@@ -1219,6 +1225,17 @@
           onPreviewAccent={previewAccent}
           onSaveSettings={saveSettings}
           onSetToolMode={setToolMode}
+          onStartEyeBreakNow={async (next) => {
+            if (!isTauri()) { flash('Break preview runs in the Windows desktop app.'); return; }
+            try {
+              const enabledNext = { ...next, focus: { ...next.focus, strictEyeCareEnabled: true } };
+              await saveSettings(enabledNext);
+              await invokeCmd('control_eye_care', { action: 'skip' });
+              flash(`Starting ${enabledNext.focus.eyeCareBreakSecs}s eye break…`);
+            } catch (e) {
+              flash(String(e));
+            }
+          }}
           onTestSystemAlert={async () => {
             if (!isTauri()) { flash('Test alert runs in the Windows desktop app.'); return; }
             await invokeCmd('test_system_alert').catch((e) => flash(String(e)));

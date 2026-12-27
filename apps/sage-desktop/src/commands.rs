@@ -178,7 +178,13 @@ pub async fn save_settings(
     new_settings: AppSettings,
 ) -> Result<ThemePalette, String> {
     if state.is_eye_care_blackout() && !new_settings.focus.strict_eye_care_enabled {
-        return Err("Cannot disable Strict 20-20-20 during an active blackout.".into());
+        return Err("Cannot disable 20-20-20 Eye Care during an active break.".into());
+    }
+    if state.is_eye_care_blackout()
+        && state.focus.lock().unwrap().eye_care.strict_mode
+        && !new_settings.focus.eye_care_strict_mode
+    {
+        return Err("Cannot disable Strict mode during an active 20-20-20 break.".into());
     }
     let old = state.settings.lock().unwrap().clone();
     crate::validate_shortcuts(&new_settings.shortcuts)?;
@@ -218,6 +224,9 @@ pub async fn save_settings(
         focus.eye_care.interval_secs = new_settings.focus.eye_care_interval_secs.max(60);
         focus.eye_care.break_secs = new_settings.focus.eye_care_break_secs.max(5);
         focus.eye_care.warning_secs = new_settings.focus.eye_care_warning_secs;
+        focus.eye_care.blank_screen = new_settings.focus.eye_care_blank_screen;
+        focus.eye_care.strict_mode = new_settings.focus.eye_care_strict_mode;
+        focus.eye_care.allow_media_pause = new_settings.focus.eye_care_allow_media_pause;
         focus.pills_hidden = new_settings.focus.timer_pills_hidden;
         focus.set_eye_care_enabled(new_settings.focus.strict_eye_care_enabled)?;
     }

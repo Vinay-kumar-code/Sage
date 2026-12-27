@@ -32,8 +32,14 @@ pub fn tray_menu_signature(state: &Arc<AppState>) -> String {
     let tool_mode = state.settings.lock().unwrap().tool_execution_mode;
 
     let mut sig = format!(
-        "l={live_active}|m={muted}|s={sharing}|tm={tool_mode:?}|ph={}|ec={}:{:?}:{}",
-        snap.pills_hidden, snap.eye_care.enabled, snap.eye_care.phase, snap.eye_care.pill_hidden
+        "l={live_active}|m={muted}|s={sharing}|tm={tool_mode:?}|ph={}|ec={}:{:?}:{}:{}:{}:{}",
+        snap.pills_hidden,
+        snap.eye_care.enabled,
+        snap.eye_care.phase,
+        snap.eye_care.pill_hidden,
+        snap.eye_care.blank_screen,
+        snap.eye_care.strict_mode,
+        snap.eye_care.allow_media_pause
     );
     sig.push_str(&format!(
         "|dict={}|pause={}",
@@ -197,12 +203,21 @@ fn build_tray_menu(app: &AppHandle, state: &Arc<AppState>) -> tauri::Result<Menu
     let ec_skip = MenuItemBuilder::with_id(
         "ec_skip",
         if snap.eye_care.phase == EyeCarePhase::Preparing {
-            "Skip next rest"
+            if snap.eye_care.strict_mode {
+                "Strict break starting soon"
+            } else {
+                "Skip next rest"
+            }
         } else {
             "Rest now"
         },
     )
-    .enabled(snap.eye_care.enabled && !snap.eye_care.paused)
+    .enabled(
+        snap.eye_care.enabled
+            && !snap.eye_care.paused
+            && !in_blackout
+            && !(snap.eye_care.phase == EyeCarePhase::Preparing && snap.eye_care.strict_mode),
+    )
     .build(app)?;
     let ec_sub = SubmenuBuilder::new(app, "20-20-20 Eye Care")
         .items(&[&ec_toggle, &ec_pause, &ec_skip, &ec_reset, &ec_pill])

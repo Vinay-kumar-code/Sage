@@ -60,6 +60,9 @@ pub struct EyeCareState {
     pub interval_secs: u64,
     pub break_secs: u64,
     pub warning_secs: u64,
+    pub blank_screen: bool,
+    pub strict_mode: bool,
+    pub allow_media_pause: bool,
     pub active_elapsed_secs: u64,
     pub blackout_covered_secs: u64,
     pub coverage_verified: bool,
@@ -78,6 +81,9 @@ impl Default for EyeCareState {
             interval_secs: 20 * 60,
             break_secs: 20,
             warning_secs: 15,
+            blank_screen: true,
+            strict_mode: true,
+            allow_media_pause: true,
             active_elapsed_secs: 0,
             blackout_covered_secs: 0,
             coverage_verified: false,
@@ -139,8 +145,7 @@ impl FocusScheduler {
     pub fn reset_eye_care(&mut self) -> Result<(), String> {
         if self.eye_care.phase == EyeCarePhase::Blackout {
             return Err(
-                "Strict 20-20-20 blackout is active and cannot be reset until it completes."
-                    .to_string(),
+                "20-20-20 break is active and cannot be reset until it completes.".to_string(),
             );
         }
         self.eye_care.paused = false;
@@ -150,6 +155,22 @@ impl FocusScheduler {
             self.eye_care.phase = EyeCarePhase::Counting;
         }
         Ok(())
+    }
+
+    /// Infrastructure fallback when the OS fails to create blackout windows.
+    /// Never expose to user gestures or model tools.
+    pub fn abort_uncovered_blackout(&mut self) {
+        if self.eye_care.phase == EyeCarePhase::Blackout {
+            self.eye_care.phase = if self.eye_care.enabled {
+                EyeCarePhase::Counting
+            } else {
+                EyeCarePhase::Disabled
+            };
+            self.eye_care.active_elapsed_secs = 0;
+            self.eye_care.blackout_covered_secs = 0;
+            self.eye_care.coverage_verified = false;
+            self.eye_care.interrupted_breaks += 1;
+        }
     }
 
     pub fn start_countdown(
@@ -390,7 +411,8 @@ impl FocusScheduler {
         count
     }
 
-    /// Only a direct user gesture can dismiss a rest. Never expose this to model tools.
+    /// Only a direct user gesture can dismiss a rest when strict mode is off.
+    /// Never expose this to model tools.
     pub fn control_eye_care(&mut self, action: &str) -> Result<(), String> {
         if !self.eye_care.enabled {
             return Err("Start eye care first.".into());
@@ -402,6 +424,12 @@ impl FocusScheduler {
                     EyeCarePhase::Blackout | EyeCarePhase::Preparing
                 ) =>
             {
+                if self.eye_care.strict_mode {
+                    return Err(
+                        "Strict 20-20-20 mode is active. Wait for the full break to finish."
+                            .into(),
+                    );
+                }
                 self.eye_care.phase = EyeCarePhase::Counting;
                 self.eye_care.coverage_verified = false;
                 self.eye_care.interrupted_breaks += 1;
@@ -421,10 +449,12 @@ impl FocusScheduler {
 
     pub fn set_eye_care_enabled(&mut self, enabled: bool) -> Result<(), String> {
         if !enabled && self.eye_care.phase == EyeCarePhase::Blackout {
-            return Err(
-                "Strict 20-20-20 blackout is active and can be skipped with Esc before disabling eye care."
-                    .to_string(),
-            );
+            let msg = if self.eye_care.strict_mode {
+                "Strict 20-20-20 blackout is active. Wait for the full break to finish."
+            } else {
+                "20-20-20 blackout is active. Press Esc to skip before disabling eye care."
+            };
+            return Err(msg.to_string());
         }
         if !enabled {
             self.eye_care.paused = false;
@@ -703,7 +733,29 @@ fn eye_controls_keep_time_and_distinguish_skip_from_completion() {
     f.tick(1177);
     assert_eq!(f.eye_care.phase, EyeCarePhase::Blackout);
     assert!(f.reset_eye_care().is_err());
+    // Default strict mode locks out skipping during the break.
+    assert!(f.control_eye_care("skip").is_err());
+    assert_eq!(f.eye_care.phase, EyeCarePhase::Blackout);
+    // Turning off strict mode permits skipping, recording an interrupted break.
+    f.eye_care.strict_mode = false;
     f.control_eye_care("skip").unwrap();
     assert_eq!(f.eye_care.completed_breaks, 0);
+    assert_eq!(f.eye_care.interrupted_breaks, 1);
     assert_eq!(f.eye_care.active_elapsed_secs, 0);
+}
+
+#[test]
+fn strict_mode_blocks_preparing_skip_and_abort_recovers_failed_overlay() {
+    let mut f = FocusScheduler::new();
+    f.set_eye_care_enabled(true).unwrap();
+    f.tick(1190);
+    assert_eq!(f.eye_care.phase, EyeCarePhase::Preparing);
+    assert!(f.control_eye_care("skip").is_err());
+    f.tick(10);
+    assert_eq!(f.eye_care.phase, EyeCarePhase::Blackout);
+    assert!(f.control_eye_care("skip").is_err());
+    assert!(f.set_eye_care_enabled(false).is_err());
+    f.abort_uncovered_blackout();
+    assert_eq!(f.eye_care.phase, EyeCarePhase::Counting);
+    assert_eq!(f.eye_care.interrupted_breaks, 1);
 }

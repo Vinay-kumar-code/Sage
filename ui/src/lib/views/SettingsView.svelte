@@ -2,14 +2,14 @@
   import type {
     AppSettings,
     DictationStats,
+    FocusSnapshot,
     SettingsCoverageReport,
     ThemeMode,
     ThemePalette,
     ToolPermissionMode,
     WindowsSettingEntry
   } from '../types';
-
-  import { invokeCmd } from '../api';
+  import { formatDuration, invokeCmd } from '../api';
   type AuditEntry = {timestamp:string; action:string; decision:string; status:string};
   let audit = $state<AuditEntry[]>([]);
   let auditError = $state('');
@@ -83,6 +83,7 @@
   ];
   interface Props {
     settings: AppSettings;
+    focus: FocusSnapshot;
     palette: ThemePalette;
     shortcutsStatus: Record<string, string>;
     audioAssets: { id: string; label: string; kind: string; installed: boolean; local: boolean; sizeMb: number; note: string }[];
@@ -93,6 +94,7 @@
     onPreviewAccent: (hex: string, mode: ThemeMode) => void;
     onSaveSettings: (next: AppSettings) => void;
     onSetToolMode: (mode: import('../types').ToolExecutionMode) => void;
+    onStartEyeBreakNow: (next: AppSettings) => Promise<void>;
     onTestSystemAlert: () => Promise<void>;
     onSetAutostart: (enabled: boolean) => void;
     onOpenWinSetting: (uri: string) => void;
@@ -102,6 +104,7 @@
 
   let {
     settings,
+    focus,
     palette,
     shortcutsStatus,
     audioAssets,
@@ -112,12 +115,17 @@
     onPreviewAccent,
     onSaveSettings,
     onSetToolMode,
+    onStartEyeBreakNow,
     onTestSystemAlert,
     onSetAutostart,
     onOpenWinSetting,
     onExportProfile,
     onRequestPower
   }: Props = $props();
+
+  let eyeRemaining = $derived(
+    Math.max(0, focus.eyeCare.intervalSecs - focus.eyeCare.activeElapsedSecs)
+  );
 
   let draftAccent = $state('#58B994');
   let draftMode: ThemeMode = $state('dark');
@@ -372,6 +380,101 @@
         <label class="field">Translation<input class="input mono" bind:value={settings.voice.translationModel}/></label>
       </div>
     </details>
+  </section>
+
+  <section class="card stack-sm" style={settings.focus.strictEyeCareEnabled ? 'border-color: var(--sage-accent-border);' : ''}>
+    <div class="row-wrap" style="justify-content:space-between">
+      <div>
+        <div class="row-wrap" style="gap:8px;">
+          <h3 style="margin:0;">20-20-20 Eye Care</h3>
+          <span class={['badge', { 'badge-accent': focus.eyeCare.enabled }]}>
+            {focus.eyeCare.enabled ? `On · ${formatDuration(eyeRemaining)}` : 'Off'}
+          </span>
+          <span class="badge">{settings.focus.eyeCareBlankScreen ? 'Blank black' : 'Guided message'}</span>
+          <span class={['badge', { 'badge-warn': settings.focus.eyeCareStrictMode }]}>
+            {settings.focus.eyeCareStrictMode ? 'Strict lock' : 'Esc can skip'}
+          </span>
+        </div>
+        <div class="subtle">Control screen appearance, strict break locking, and video pause controls independently of normal timers.</div>
+      </div>
+      <div class="row-wrap">
+        <button
+          class="btn btn-sm"
+          disabled={focus.eyeCare.phase === 'blackout' || (focus.eyeCare.strictMode && focus.eyeCare.phase === 'preparing')}
+          onclick={() => onStartEyeBreakNow(settings)}
+        >
+          Start break now
+        </button>
+        <button
+          class="btn btn-sm btn-primary"
+          disabled={focus.eyeCare.phase === 'blackout'}
+          onclick={() => onSaveSettings(settings)}
+        >
+          Save eye-care settings
+        </button>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      <label class="row">
+        <input type="checkbox" bind:checked={settings.focus.strictEyeCareEnabled} disabled={focus.eyeCare.phase === 'blackout'}/>
+        Enable 20-20-20 Eye Care timer
+      </label>
+      <label class="row">
+        <input type="checkbox" bind:checked={settings.focus.eyeCareBlankScreen}/>
+        Blank black screen (hide countdown text)
+      </label>
+      <label class="row">
+        <input type="checkbox" bind:checked={settings.focus.eyeCareStrictMode} disabled={focus.eyeCare.phase === 'blackout' && focus.eyeCare.strictMode}/>
+        Strict mode (no stopping the break early)
+      </label>
+      <label class="row">
+        <input type="checkbox" bind:checked={settings.focus.eyeCareAllowMediaPause}/>
+        Allow video pause &amp; mute buttons/keys during break
+      </label>
+      <label class="row">
+        <input type="checkbox" bind:checked={settings.focus.timerChimeEnabled}/>
+        Play chime when break starts and ends
+      </label>
+      <div></div>
+      <label class="field">Work interval (minutes)
+        <input
+          class="input"
+          type="number"
+          min="1"
+          max="180"
+          value={Math.max(1, Math.round(settings.focus.eyeCareIntervalSecs / 60))}
+          onchange={(e) => {
+            const mins = Math.min(180, Math.max(1, Number((e.currentTarget as HTMLInputElement).value) || 20));
+            settings.focus.eyeCareIntervalSecs = mins * 60;
+          }}
+        />
+      </label>
+      <label class="field">Break duration (seconds)
+        <input class="input" type="number" min="5" max="300" bind:value={settings.focus.eyeCareBreakSecs}/>
+      </label>
+      <label class="field">Warning before break (seconds, 0 = off)
+        <input class="input" type="number" min="0" max="120" bind:value={settings.focus.eyeCareWarningSecs}/>
+      </label>
+      <div class="subcard subtle" style="display:flex;align-items:center;font-size:12px;">
+        Completed: {focus.eyeCare.completedBreaks} · Interrupted: {focus.eyeCare.interruptedBreaks}
+      </div>
+    </div>
+
+    {#if settings.focus.eyeCareStrictMode}
+      <div class="subcard" style="border-color: rgba(244,190,88,0.55); color: var(--warn); font-size:12.5px;">
+        <strong>Strict mode is on:</strong> Once the break starts, Esc, Skip, Reset, and window close are locked until all {settings.focus.eyeCareBreakSecs} seconds complete.
+        {#if settings.focus.eyeCareAllowMediaPause}
+          Media Play/Pause, Volume keys, Space, and subtle hover Pause/Play &amp; Mute buttons still work so you can pause a playing video without ending the black screen.
+        {:else}
+          Media buttons and keys are also locked during the break.
+        {/if}
+      </div>
+    {:else}
+      <div class="subtle" style="font-size:12.5px;">
+        Flexible mode: Press Esc during the break if you need to return to your screen early.
+      </div>
+    {/if}
   </section>
 
   <section class="card stack-sm">
