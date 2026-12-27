@@ -279,6 +279,7 @@ impl SageStore {
 
             CREATE TABLE IF NOT EXISTS tool_audit_log (
                 id TEXT PRIMARY KEY,
+                session_id TEXT,
                 timestamp TEXT NOT NULL,
                 source TEXT NOT NULL,
                 action TEXT NOT NULL,
@@ -311,6 +312,21 @@ impl SageStore {
             END;
             "#,
         )?;
+        // Upgrade existing installations by adding session_id to tool_audit_log if missing.
+        let has_session_id: bool = {
+            let mut stmt = conn.prepare("PRAGMA table_info(tool_audit_log)")?;
+            let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            #[allow(clippy::let_and_return)]
+            let found = cols.filter_map(Result::ok).any(|c| c == "session_id");
+            found
+        };
+        if !has_session_id {
+            conn.execute("ALTER TABLE tool_audit_log ADD COLUMN session_id TEXT", [])?;
+        }
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_audit_session ON tool_audit_log(session_id, timestamp DESC)",
+            [],
+        )?;
         // Preserve old installations' logs and migrate the most recent rows once.
         if conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='audit_log')",
@@ -318,7 +334,9 @@ impl SageStore {
             |r| r.get::<_, bool>(0),
         )? {
             conn.execute_batch("BEGIN IMMEDIATE;
-                INSERT OR IGNORE INTO tool_audit_log SELECT * FROM (SELECT * FROM audit_log ORDER BY timestamp DESC LIMIT 500) ORDER BY timestamp;
+                INSERT OR IGNORE INTO tool_audit_log (id, timestamp, source, action, decision, duration_ms, status, summary)
+                SELECT id, timestamp, source, action, decision, duration_ms, status, summary
+                FROM (SELECT * FROM audit_log ORDER BY timestamp DESC LIMIT 500) ORDER BY timestamp;
                 ALTER TABLE audit_log RENAME TO legacy_audit_log;
                 COMMIT;")?;
         }
@@ -552,6 +570,14 @@ impl SageStore {
     pub fn clear_messages(&self, session_id: &str) -> Result<(), StoreError> {
         let conn = self.conn.lock().expect("store lock");
         conn.execute("DELETE FROM chat_messages WHERE session_id = ?1", params![session_id])?;
+        conn.execute("DELETE FROM tool_audit_log WHERE session_id = ?1", params![session_id])?;
+        Ok(())
+    }
+
+    pub fn delete_session(&self, session_id: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock().expect("store lock");
+        conn.execute("DELETE FROM tool_audit_log WHERE session_id = ?1", params![session_id])?;
+        conn.execute("DELETE FROM chat_sessions WHERE id = ?1", params![session_id])?;
         Ok(())
     }
 
@@ -852,10 +878,11 @@ impl SageStore {
     pub fn append_audit(&self, entry: &AuditEntry) -> Result<(), StoreError> {
         let conn = self.conn.lock().expect("store lock");
         conn.execute(
-            "INSERT INTO tool_audit_log (id, timestamp, source, action, decision, duration_ms, status, summary)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO tool_audit_log (id, session_id, timestamp, source, action, decision, duration_ms, status, summary)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 entry.id,
+                entry.session_id,
                 entry.timestamp.to_rfc3339(),
                 entry.source,
                 entry.action,
@@ -973,20 +1000,48 @@ impl SageStore {
     pub fn list_audit(&self, limit: usize) -> Result<Vec<AuditEntry>, StoreError> {
         let conn = self.conn.lock().expect("store lock");
         let mut stmt = conn.prepare(
-            "SELECT id, timestamp, source, action, decision, duration_ms, status, summary
+            "SELECT id, session_id, timestamp, source, action, decision, duration_ms, status, summary
              FROM tool_audit_log ORDER BY timestamp DESC, rowid DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit as i64], |r| {
-            let ts: String = r.get(1)?;
+            let ts: String = r.get(2)?;
             Ok(AuditEntry {
                 id: r.get(0)?,
+                session_id: r.get(1)?,
                 timestamp: DateTime::parse_from_rfc3339(&ts).map(|d| d.with_timezone(&Utc)).unwrap_or_else(|_| Utc::now()),
-                source: r.get(2)?,
-                action: r.get(3)?,
-                decision: r.get(4)?,
-                duration_ms: r.get::<_, i64>(5)? as u64,
-                status: r.get(6)?,
-                summary: r.get(7)?,
+                source: r.get(3)?,
+                action: r.get(4)?,
+                decision: r.get(5)?,
+                duration_ms: r.get::<_, i64>(6)? as u64,
+                status: r.get(7)?,
+                summary: r.get(8)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    pub fn list_audit_for_session(
+        &self,
+        session_id: &str,
+        limit: usize,
+    ) -> Result<Vec<AuditEntry>, StoreError> {
+        let conn = self.conn.lock().expect("store lock");
+        let mut stmt = conn.prepare(
+            "SELECT id, session_id, timestamp, source, action, decision, duration_ms, status, summary
+             FROM tool_audit_log WHERE session_id = ?1 ORDER BY timestamp DESC, rowid DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![session_id, limit.clamp(1, 500) as i64], |r| {
+            let ts: String = r.get(2)?;
+            Ok(AuditEntry {
+                id: r.get(0)?,
+                session_id: r.get(1)?,
+                timestamp: DateTime::parse_from_rfc3339(&ts).map(|d| d.with_timezone(&Utc)).unwrap_or_else(|_| Utc::now()),
+                source: r.get(3)?,
+                action: r.get(4)?,
+                decision: r.get(5)?,
+                duration_ms: r.get::<_, i64>(6)? as u64,
+                status: r.get(7)?,
+                summary: r.get(8)?,
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -1178,6 +1233,7 @@ mod tests {
             store
                 .append_audit(&AuditEntry {
                     id: i.to_string(),
+                    session_id: Some(if i % 2 == 0 { "s1".into() } else { "s2".into() }),
                     timestamp,
                     source: "test".into(),
                     action: "task".into(),
@@ -1192,6 +1248,9 @@ mod tests {
         assert_eq!(all.len(), 500);
         assert_eq!(all[0].id, "509");
         assert_eq!(all[499].id, "10");
+        let s1 = store.list_audit_for_session("s1", 500).unwrap();
+        assert_eq!(s1.len(), 250);
+        assert!(s1.iter().all(|e| e.session_id.as_deref() == Some("s1")));
     }
 
     #[test]

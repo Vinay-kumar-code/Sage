@@ -26,14 +26,18 @@ pub struct AppState {
     pub widget_history: Mutex<WidgetHistory>,
     pub blackout: Mutex<BlackoutCoordinator>,
     pub live: Mutex<Option<LiveSessionHandle>>,
+    pub native_share_cancel: Mutex<Option<Arc<CancellationToken>>>,
     pub dictation: Mutex<Option<crate::dictation::Session>>,
     pub dictation_status: Mutex<sage_overlay::DictationStatus>,
+    pub active_toasts: Mutex<Vec<sage_overlay::SystemToast>>,
     pub hermes_monitors: Mutex<HashMap<String, CancellationToken>>,
     pub mcp_tools: Mutex<HashMap<String, Vec<sage_mcp::McpToolInfo>>>,
     pub frame_filter: Mutex<sage_vision::FrameFilter>,
     pub pending_approvals: Mutex<HashMap<String, sage_core::ApprovalRequest>>,
     pub pending_power_tokens: Mutex<HashMap<String, (String, chrono::DateTime<chrono::Utc>)>>,
     pub private_messages: Mutex<HashMap<String, Vec<sage_core::ChatMessage>>>,
+    pub private_audit: Mutex<HashMap<String, Vec<sage_core::AuditEntry>>>,
+    pub active_session_id: Mutex<String>,
     pub voice_state: Mutex<VoiceState>,
     pub last_error: Mutex<Option<String>>,
     pub cancel_token: Mutex<CancellationToken>,
@@ -53,10 +57,11 @@ impl AppState {
         focus.pills_hidden = settings.focus.timer_pills_hidden;
         let _ = focus.set_eye_care_enabled(settings.focus.strict_eye_care_enabled);
 
-        let policy = PolicyEngine::new(
+        let mut policy = PolicyEngine::new(
             settings.providers.local_only,
             settings.tool_permissions.clone(),
         );
+        policy.execution_mode = settings.tool_execution_mode;
         let audio = AudioPipelineStatus {
             muted: settings.voice.muted,
             wake_enabled: settings.voice.wake_word_enabled,
@@ -77,14 +82,18 @@ impl AppState {
             widget_history: Mutex::new(WidgetHistory::default()),
             blackout: Mutex::new(BlackoutCoordinator::default()),
             live: Mutex::new(None),
+            native_share_cancel: Mutex::new(None),
             dictation: Mutex::default(),
             dictation_status: Mutex::default(),
+            active_toasts: Mutex::default(),
             hermes_monitors: Mutex::default(),
             mcp_tools: Mutex::default(),
             frame_filter: Mutex::default(),
             pending_approvals: Mutex::new(HashMap::new()),
             pending_power_tokens: Mutex::new(HashMap::new()),
             private_messages: Mutex::new(HashMap::new()),
+            private_audit: Mutex::new(HashMap::new()),
+            active_session_id: Mutex::new("sess_default".to_string()),
             voice_state: Mutex::new(VoiceState::Ready),
             last_error: Mutex::new(None),
             cancel_token: Mutex::new(CancellationToken::new()),
@@ -122,6 +131,19 @@ impl AppState {
         }
     }
 
+    pub fn record_audit(&self, entry: sage_core::AuditEntry, private_mode: bool) {
+        if private_mode {
+            if let Some(sid) = entry.session_id.clone() {
+                let mut map = self.private_audit.lock().unwrap();
+                let list = map.entry(sid).or_default();
+                list.insert(0, entry);
+                list.truncate(200);
+            }
+            return;
+        }
+        let _ = self.store.append_audit(&entry);
+    }
+
     pub fn cancel_dictation(&self) {
         if let Some(session) = self.dictation.lock().unwrap().as_ref() {
             session.cancel.cancel();
@@ -136,6 +158,7 @@ impl AppState {
             *tok = CancellationToken::new();
         }
         self.cancel_dictation();
+        crate::vision::stop_native_screen_share(self);
         self.pending_power_tokens.lock().unwrap().clear();
         // Stop any active Gemini Live session immediately.
         if let Some(handle) = self.live.lock().expect("live lock").take() {
@@ -157,6 +180,7 @@ impl AppState {
         *self.voice_state.lock().expect("voice lock") = VoiceState::Ready;
         let _ = self.store.append_audit(&sage_core::AuditEntry {
             id: sage_core::new_id("aud"),
+            session_id: Some(self.active_session_id.lock().unwrap().clone()),
             timestamp: chrono::Utc::now(),
             source: "emergency_stop".to_string(),
             action: "stop_all".to_string(),

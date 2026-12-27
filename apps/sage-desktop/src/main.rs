@@ -5,10 +5,12 @@ mod commands;
 mod dictation;
 mod integrations;
 mod live;
+mod notifications;
 mod pills;
 mod state;
 mod tools;
 mod tray;
+mod vision;
 
 use sage_focus::EyeCarePhase;
 use state::AppState;
@@ -25,9 +27,11 @@ fn matches_combo(pressed: &Shortcut, combo: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn bindings(sc: &sage_core::ShortcutBindings) -> [(&'static str, &str); 7] {
+pub fn bindings(sc: &sage_core::ShortcutBindings) -> [(&'static str, &str); 9] {
     [
         ("summon", &sc.summon),
+        ("dictation_bar", &sc.dictation_bar),
+        ("translate_bar", &sc.translate_bar),
         ("voice_toggle", &sc.voice_toggle),
         ("dictation", &sc.dictation),
         ("translate_dictation", &sc.translate_dictation),
@@ -121,13 +125,17 @@ fn main() {
                     } else if matches_combo(shortcut, &sc.voice_toggle) {
                         tray::trigger_voice_toggle(app, &state);
                     } else if matches_combo(shortcut, &sc.summon) {
-                        tray::toggle_bar(app);
+                        tray::toggle_bar(app, "ai");
+                    } else if matches_combo(shortcut, &sc.dictation_bar) {
+                        tray::toggle_bar(app, "dictation");
+                    } else if matches_combo(shortcut, &sc.translate_bar) {
+                        tray::toggle_bar(app, "translate");
                     } else if matches_combo(shortcut, &sc.dictation) {
                         tray::dictate(app, &state);
                     } else if matches_combo(shortcut, &sc.translate_dictation) {
                         tray::translate(app, &state);
                     } else if matches_combo(shortcut, &sc.screen_picker) {
-                        tray::request_vision(app, "toggle");
+                        tray::toggle_native_vision(app, &state, "toggle");
                     } else if matches_combo(shortcut, &sc.push_to_talk) {
                         let _ = state.audio.lock().expect("audio lock").start_ptt();
                         let _ = app.emit("sage:state-changed", ());
@@ -269,7 +277,7 @@ fn main() {
                         tray::refresh_tray_menu(&tick_handle, &tick_state);
                     }
 
-                    // Periodic 60s system health monitor (battery, RAM, sustained CPU).
+                    // Periodic 60s system health monitor (battery, RAM, sustained CPU, thermal).
                     if last_health_check.elapsed() >= Duration::from_secs(60) {
                         last_health_check = Instant::now();
                         let focus_cfg = tick_state.settings.lock().unwrap().focus.clone();
@@ -282,21 +290,33 @@ fn main() {
                                     chrono::Local::now(),
                                 ))
                         {
-                            let snap = sage_windows::sample_system_status();
-                            let mut alerts: Vec<(&'static str, String, u64)> = Vec::new();
+                            let Ok(snap) =
+                                tokio::task::spawn_blocking(sage_windows::sample_system_status)
+                                    .await
+                            else {
+                                continue;
+                            };
+                            let mut alerts: Vec<(&'static str, &'static str, &'static str, String, String, u64)> =
+                                Vec::new();
                             if let (Some(pct), Some(charging)) =
                                 (snap.battery_pct, snap.battery_charging)
                             {
                                 if !charging && pct <= focus_cfg.battery_low_pct {
                                     alerts.push((
                                         "low_battery",
-                                        format!("Low battery: {pct}% remaining. Plug in your charger."),
+                                        "warning",
+                                        "Low Battery",
+                                        format!("Battery is at {pct}%. Plug in your charger."),
+                                        format!("{pct}%"),
                                         900,
                                     ));
                                 } else if charging && pct >= focus_cfg.battery_full_pct {
                                     alerts.push((
                                         "full_battery",
-                                        format!("Battery charged to {pct}%. You can unplug."),
+                                        "info",
+                                        "Battery Charged",
+                                        format!("Battery reached {pct}%. You can unplug your charger."),
+                                        format!("{pct}%"),
                                         1800,
                                     ));
                                 }
@@ -304,7 +324,13 @@ fn main() {
                             if snap.ram_usage_pct >= focus_cfg.high_ram_pct as f32 {
                                 alerts.push((
                                     "high_ram",
-                                    format!("High RAM usage: {:.0}%.", snap.ram_usage_pct),
+                                    "warning",
+                                    "High RAM Usage",
+                                    format!(
+                                        "Memory is at {:.0}% ({:.1}/{:.1} GB).",
+                                        snap.ram_usage_pct, snap.ram_used_gb, snap.ram_total_gb
+                                    ),
+                                    format!("RAM {:.0}%", snap.ram_usage_pct),
                                     900,
                                 ));
                             }
@@ -313,22 +339,47 @@ fn main() {
                                 if high_cpu_streak >= 3 {
                                     alerts.push((
                                         "high_cpu",
-                                        format!("Sustained high CPU usage: {:.0}%.", snap.cpu_usage_pct),
+                                        "warning",
+                                        "Sustained High CPU",
+                                        format!(
+                                            "CPU stayed near {:.0}% across the last 3 checks.",
+                                            snap.cpu_usage_pct
+                                        ),
+                                        format!("CPU {:.0}%", snap.cpu_usage_pct),
                                         900,
                                     ));
                                 }
                             } else {
                                 high_cpu_streak = 0;
                             }
-                            for (key, msg, cd) in alerts {
+                            if let Some(temp) = snap.temp_c {
+                                if temp >= focus_cfg.high_temp_c as f32 {
+                                    alerts.push((
+                                        "high_temp",
+                                        "warning",
+                                        "High System Temperature",
+                                        format!("Thermal sensor reached {temp:.0}°C."),
+                                        format!("{temp:.0}°C"),
+                                        900,
+                                    ));
+                                }
+                            }
+                            for (key, severity, title, msg, metric, cd) in alerts {
                                 let ready = health_cooldowns
                                     .get(key)
                                     .map(|t| t.elapsed() >= Duration::from_secs(cd))
                                     .unwrap_or(true);
                                 if ready {
                                     health_cooldowns.insert(key, Instant::now());
-                                    let _ = tick_handle.emit_to("main", "sage:notice", &msg);
-                                    let _ = sage_windows::notify_message("Sage · System Health", &msg);
+                                    notifications::push_toast(
+                                        &tick_handle,
+                                        &tick_state,
+                                        severity,
+                                        key,
+                                        title,
+                                        &msg,
+                                        Some(metric),
+                                    );
                                 }
                             }
                         }
@@ -365,6 +416,15 @@ fn main() {
             commands::undo_note,
             commands::list_tasks,
             commands::list_audit,
+            commands::list_session_audit,
+            commands::delete_session,
+            commands::set_active_session,
+            commands::set_tool_execution_mode,
+            commands::start_native_screen_share,
+            commands::toggle_compact_bar_cmd,
+            commands::test_system_alert,
+            notifications::get_system_toasts,
+            notifications::dismiss_system_toast,
             commands::emergency_stop,
             commands::resume_from_stop,
             commands::get_focus_snapshot,

@@ -437,6 +437,7 @@ pub(crate) fn execute_live_tool(
 pub async fn start_live_session(
     app: AppHandle,
     state: Arc<AppState>,
+    session_id: Option<String>,
     workspace: String,
     private_mode: bool,
     excluded_memory_ids: Vec<String>,
@@ -469,7 +470,12 @@ pub async fn start_live_session(
                 .map_err(|e| e.to_string())?,
         );
     }
+    let resolved_session = session_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| state.active_session_id.lock().unwrap().clone());
+    *state.active_session_id.lock().unwrap() = resolved_session.clone();
     let context = crate::tools::Context {
+        session_id: resolved_session,
         workspace,
         private: private_mode,
         excluded: excluded_memory_ids,
@@ -479,7 +485,12 @@ pub async fn start_live_session(
     if private_mode {
         extra.retain(|v| !v["name"].as_str().unwrap_or_default().contains("memor"));
     }
-    sys_prompt.push_str("\n\nYou are Sage, a concise real-time Windows 11 desktop voice assistant running in Default unified mode (Observe, Guide, and Execute tools are all available together). You can start normal timers, stopwatches, Pomodoro timers, and 20-20-20 eye-care timers, control floating timer pills, inspect open windows, highlight regions, focus apps, click, drag, scroll, type text (never passwords), press keyboard shortcuts, search the web, fetch webpages, check weather and Wikipedia, read/write the clipboard, inspect approved folders, save notes, take screenshots, generate images, run local utilities, remember facts, delegate to Hermes, and request power actions (always confirmed locally). When the user shares their screen, analyze the live JPEG frames clearly and concisely. Keep spoken answers natural and brief unless asked for detail.");
+    let tool_mode_note = if settings.tool_execution_mode == sage_core::ToolExecutionMode::Turbo {
+        "Tool mode is TURBO: execute needed tools directly without asking for consent prompts."
+    } else {
+        "Tool mode is NORMAL: sensitive actions (like power control, file writes, clipboard edits, screen capture) will ask the user for consent."
+    };
+    sys_prompt.push_str(&format!("\n\nYou are Sage, a concise real-time Windows 11 desktop voice assistant running in Default unified mode (Observe, Guide, and Execute tools are all available together). {tool_mode_note} You can start normal timers, stopwatches, Pomodoro timers, and 20-20-20 eye-care timers, control floating timer pills, inspect open windows, highlight regions, focus apps, click, drag, scroll, type text (never passwords), press keyboard shortcuts, search the web, fetch webpages, check weather and Wikipedia, read/write the clipboard, inspect approved folders, save notes, take screenshots, generate images, run local utilities, remember facts, delegate to Hermes, and request power actions. Calling inspect_screen captures and sends a fresh full-screen frame directly with no button click; calling toggle_live_screen_vision(enabled=true) starts continuous full-screen live vision automatically every 2 seconds (pass monitor='all' for multi-monitor). When the user shares their screen, analyze the live JPEG frames clearly and concisely. Keep spoken answers natural and brief unless asked for detail."));
 
     *state.voice_state.lock().expect("voice lock") = VoiceState::Thinking;
     *state.last_error.lock().expect("err lock") = None;
@@ -626,6 +637,7 @@ pub async fn start_live_session(
         }
 
         context.cancel.cancel();
+        crate::vision::stop_native_screen_share(&task_state);
         // Only clear global state if this task is still the active handle.
         {
             let mut slot = task_state.live.lock().expect("live lock");
@@ -766,9 +778,33 @@ fn handle_server_json(
                     &app,
                     LiveEventPayload::ToolCall {
                         name: name.clone(),
-                        summary,
+                        summary: summary.clone(),
                     },
                 );
+                if !ctx.private {
+                    let now = Utc::now();
+                    let _ = state.store.upsert_session(&sage_core::ChatSession {
+                        id: ctx.session_id.clone(),
+                        title: format!("Voice · {}", name.replace('_', " ")),
+                        workspace: ctx.workspace.clone(),
+                        private_mode: false,
+                        created_at: now,
+                        updated_at: now,
+                    });
+                    let _ = state.store.save_message(
+                        &sage_core::ChatMessage {
+                            id: sage_core::new_id("msg"),
+                            session_id: ctx.session_id.clone(),
+                            role: "tool".into(),
+                            content: format!("Tool `{name}`: {summary}"),
+                            route: Some("Gemini Live".into()),
+                            attachments: vec![],
+                            included_context: vec![],
+                            created_at: now,
+                        },
+                        false,
+                    );
+                }
                 responses.push((id, name, output));
             }
             if !responses.is_empty() {
@@ -781,6 +817,7 @@ fn handle_server_json(
 }
 
 pub fn stop_live_session(app: &AppHandle, state: &Arc<AppState>) {
+    crate::vision::stop_native_screen_share(state);
     let maybe_handle = state.live.lock().expect("live lock").take();
     if let Some(handle) = maybe_handle {
         handle.cancel.cancel();

@@ -1,5 +1,5 @@
 use crate::live::{start_live_session, stop_live_session, LiveOutgoing};
-use crate::pills::{open_compact_window, sync_timer_pills_async};
+use crate::pills::{open_compact_bar, sync_timer_pills_async};
 use crate::state::AppState;
 use crate::tray::refresh_tray_menu;
 use chrono::{Duration, Utc};
@@ -198,6 +198,7 @@ pub async fn save_settings(
     {
         let mut policy = state.policy.lock().expect("policy lock");
         policy.local_only = new_settings.providers.local_only;
+        policy.execution_mode = new_settings.tool_execution_mode;
         policy.permissions = new_settings.tool_permissions.clone();
     }
     if new_settings.providers.local_only
@@ -266,6 +267,7 @@ pub fn save_secret(
         .map_err(|e| e.to_string())?;
     let _ = state.store.append_audit(&AuditEntry {
         id: sage_core::new_id("aud"),
+        session_id: None,
         timestamp: Utc::now(),
         source: "settings".into(),
         action: "save_secret".into(),
@@ -438,9 +440,18 @@ pub async fn send_chat_message(
     let mut route_label = "Local".to_string();
 
     let action = crate::tools::chat_action(&intent);
+    *state.active_session_id.lock().unwrap() = payload.session_id.clone();
     let note_mode = state.policy.lock().unwrap().mode("save_note");
     let authorization = if let Some(name) = action {
-        crate::tools::authorize_chat(&app, &state, name, &payload.text).await
+        crate::tools::authorize_chat(
+            &app,
+            &state,
+            &payload.session_id,
+            payload.private_mode,
+            name,
+            &payload.text,
+        )
+        .await
     } else {
         Ok(())
     };
@@ -846,6 +857,7 @@ pub fn decide_approval(
     if decision == ApprovalDecision::Skip || decision == ApprovalDecision::Deny {
         let _ = state.store.append_audit(&AuditEntry {
             id: sage_core::new_id("aud"),
+            session_id: Some(state.active_session_id.lock().unwrap().clone()),
             timestamp: Utc::now(),
             source: "approval".into(),
             action: apr.tool_name,
@@ -887,6 +899,7 @@ pub fn decide_approval(
         .map_err(|e| e.to_string())?;
         let _ = state.store.append_audit(&AuditEntry {
             id: sage_core::new_id("aud"),
+            session_id: Some(state.active_session_id.lock().unwrap().clone()),
             timestamp: Utc::now(),
             source: "approval".into(),
             action: "save_note".into(),
@@ -920,6 +933,145 @@ pub fn list_tasks(state: State<'_, Arc<AppState>>) -> Result<Vec<TaskRun>, Strin
 #[tauri::command]
 pub fn list_audit(state: State<'_, Arc<AppState>>) -> Result<Vec<AuditEntry>, String> {
     state.store.list_audit(100).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn list_session_audit(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    private_mode: Option<bool>,
+    limit: Option<usize>,
+) -> Result<Vec<AuditEntry>, String> {
+    let cap = limit.unwrap_or(200);
+    if private_mode.unwrap_or(false) {
+        return Ok(state
+            .private_audit
+            .lock()
+            .unwrap()
+            .get(&session_id)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .take(cap)
+            .collect());
+    }
+    state
+        .store
+        .list_audit_for_session(&session_id, cap)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn delete_session(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+) -> Result<(), String> {
+    state.private_messages.lock().unwrap().remove(&session_id);
+    state.private_audit.lock().unwrap().remove(&session_id);
+    state
+        .store
+        .delete_session(&session_id)
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit("sage:state-changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_active_session(state: State<'_, Arc<AppState>>, session_id: String) {
+    if !session_id.trim().is_empty() {
+        *state.active_session_id.lock().unwrap() = session_id;
+    }
+}
+
+#[tauri::command]
+pub fn set_tool_execution_mode(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    mode: sage_core::ToolExecutionMode,
+) -> Result<AppSettings, String> {
+    let updated = {
+        let mut s = state.settings.lock().unwrap();
+        s.tool_execution_mode = mode;
+        state.store.save_settings(&s).map_err(|e| e.to_string())?;
+        s.clone()
+    };
+    state.policy.lock().unwrap().execution_mode = mode;
+    let _ = state.store.append_audit(&AuditEntry {
+        id: sage_core::new_id("aud"),
+        session_id: Some(state.active_session_id.lock().unwrap().clone()),
+        timestamp: Utc::now(),
+        source: "settings".into(),
+        action: "tool_execution_mode".into(),
+        decision: format!("{mode:?}"),
+        duration_ms: 0,
+        status: "ok".into(),
+        summary: format!("Switched tool execution mode to {mode:?}."),
+    });
+    refresh_tray_menu(&app, state.inner());
+    let _ = app.emit("sage:state-changed", ());
+    Ok(updated)
+}
+
+#[tauri::command]
+pub async fn start_native_screen_share(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    all_monitors: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    if state.live.lock().unwrap().is_none() {
+        let s = state.settings.lock().unwrap().clone();
+        let sid = state.active_session_id.lock().unwrap().clone();
+        start_live_session(
+            app.clone(),
+            state.inner().clone(),
+            Some(sid),
+            s.active_workspace,
+            false,
+            vec![],
+        )
+        .await?;
+    }
+    crate::vision::start_native_screen_share(&app, state.inner(), all_monitors.unwrap_or(false))
+        .await
+}
+
+#[tauri::command]
+pub fn toggle_compact_bar_cmd(app: AppHandle, mode: String) {
+    crate::pills::toggle_compact_bar(&app, &mode);
+}
+
+#[tauri::command]
+pub fn test_system_alert(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let snap = sage_windows::sample_system_status();
+    let metric = if let Some(pct) = snap.battery_pct {
+        format!("BAT {pct}% · RAM {:.0}%", snap.ram_usage_pct)
+    } else {
+        format!("CPU {:.0}% · RAM {:.0}%", snap.cpu_usage_pct, snap.ram_usage_pct)
+    };
+    let msg = match snap.temp_c {
+        Some(t) => format!(
+            "CPU {:.0}% · RAM {:.0}% ({:.1}/{:.1} GB) · Temp {:.0}°C. Closes in 10 seconds.",
+            snap.cpu_usage_pct, snap.ram_usage_pct, snap.ram_used_gb, snap.ram_total_gb, t
+        ),
+        None => format!(
+            "CPU {:.0}% · RAM {:.0}% ({:.1}/{:.1} GB). Closes in 10 seconds.",
+            snap.cpu_usage_pct, snap.ram_usage_pct, snap.ram_used_gb, snap.ram_total_gb
+        ),
+    };
+    crate::notifications::push_toast(
+        &app,
+        state.inner(),
+        "warning",
+        "test_health",
+        "System Health Preview",
+        &msg,
+        Some(metric),
+    );
+    Ok(())
 }
 
 #[tauri::command]
@@ -1391,8 +1543,11 @@ pub async fn open_widget_window(app: AppHandle, widget: WidgetRecord) -> Result<
 
 #[tauri::command]
 pub async fn show_window(app: AppHandle, label: String) -> Result<(), String> {
-    if label == "compact" {
-        return open_compact_window(&app, true);
+    match label.as_str() {
+        "compact" | "compact-ai" => return open_compact_bar(&app, "ai", false),
+        "compact-dictation" => return open_compact_bar(&app, "dictation", false),
+        "compact-translate" => return open_compact_bar(&app, "translate", false),
+        _ => {}
     }
     if let Some(win) = app.get_webview_window(&label) {
         let _ = win.show();
@@ -1511,24 +1666,29 @@ pub async fn confirm_power_action(
     }
     sage_tools::validate_power_action(&action)?;
     let cancelled = state.cancel_token.lock().unwrap().clone();
-    let allowed = || {
-        !cancelled.is_cancelled()
-            && !state.is_eye_care_blackout()
-            && !state.cua.lock().unwrap().emergency_stopped
-            && state.policy.lock().unwrap().mode("power_control")
-                == sage_core::ToolPermissionMode::Ask
+    let check_mode = || {
+        if cancelled.is_cancelled()
+            || state.is_eye_care_blackout()
+            || state.cua.lock().unwrap().emergency_stopped
+        {
+            return None;
+        }
+        let m = state.policy.lock().unwrap().mode("power_control");
+        (m != sage_core::ToolPermissionMode::Disabled).then_some(m)
     };
-    if !allowed() {
+    let Some(mode) = check_mode() else {
         return Err("Power control disabled.".into());
+    };
+    // In Normal mode, a WebView token alone is never consent; Turbo executes immediately.
+    if mode == sage_core::ToolPermissionMode::Ask {
+        crate::tools::confirm(
+            &app,
+            &action,
+            "Save your work before proceeding. This affects your Windows session.",
+        )
+        .await?;
     }
-    // A token from the WebView alone is never consent to a power operation.
-    crate::tools::confirm(
-        &app,
-        &action,
-        "Save your work before proceeding. This affects your Windows session.",
-    )
-    .await?;
-    if Utc::now() > exp || !allowed() {
+    if Utc::now() > exp || check_mode().is_none() {
         return Err("Confirmation expired or cancelled.".into());
     }
     execute_power_action(&action)
@@ -1645,12 +1805,18 @@ pub fn cua_execute(
             let _ = app.emit("sage:annotations", &list);
         }
     }
+    let decision_label = if state.policy.lock().unwrap().execution_mode == sage_core::ToolExecutionMode::Turbo {
+        "Turbo (auto)"
+    } else {
+        "default_mode"
+    };
     let _ = state.store.append_audit(&AuditEntry {
         id: sage_core::new_id("aud"),
+        session_id: Some(state.active_session_id.lock().unwrap().clone()),
         timestamp: Utc::now(),
         source: "cua".into(),
         action: format!("{action:?}").chars().take(40).collect(),
-        decision: "default_mode".into(),
+        decision: decision_label.into(),
         duration_ms: 0,
         status: if res.ok { "ok".into() } else { res.outcome.clone() },
         summary: res.summary.clone(),
@@ -1722,6 +1888,7 @@ pub fn start_sharing_metadata(
 
 #[tauri::command]
 pub fn stop_sharing(app: AppHandle, state: State<'_, Arc<AppState>>) -> RuntimeSnapshot {
+    crate::vision::stop_native_screen_share(&state);
     {
         let mut share = state.share.lock().expect("share lock");
         let mut q = state.frame_queue.lock().expect("q lock");
@@ -1769,13 +1936,20 @@ pub fn set_audio_muted(
 pub async fn live_start(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
+    session_id: Option<String>,
     workspace: String,
     private_mode: bool,
     excluded_memory_ids: Vec<String>,
 ) -> Result<serde_json::Value, String> {
-    let (model, api_version, setup_mode) =
-        start_live_session(app, state.inner().clone(), workspace, private_mode, excluded_memory_ids)
-            .await?;
+    let (model, api_version, setup_mode) = start_live_session(
+        app,
+        state.inner().clone(),
+        session_id,
+        workspace,
+        private_mode,
+        excluded_memory_ids,
+    )
+    .await?;
     Ok(serde_json::json!({
         "model": model,
         "apiVersion": api_version,

@@ -147,8 +147,24 @@ pub fn rest_caption(remaining: u64) -> String {
 #[serde(rename_all = "camelCase")]
 pub struct DictationStatus {
     pub phase: String,
+    pub mode: String, // "" | "dictation" | "translate"
     pub preview: String,
     pub message: String,
+}
+
+/// Floating top-right system health or status notification (auto-closes after 10s).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemToast {
+    pub id: String,
+    pub severity: String, // "warning" | "info" | "error"
+    pub category: String,
+    pub title: String,
+    pub message: String,
+    pub metric_label: Option<String>,
+    pub created_at_ms: i64,
+    pub expires_at_ms: i64,
+    pub duration_ms: u64,
 }
 
 #[cfg(test)]

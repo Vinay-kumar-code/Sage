@@ -92,6 +92,8 @@
     dictationStats: DictationStats;
     onPreviewAccent: (hex: string, mode: ThemeMode) => void;
     onSaveSettings: (next: AppSettings) => void;
+    onSetToolMode: (mode: import('../types').ToolExecutionMode) => void;
+    onTestSystemAlert: () => Promise<void>;
     onSetAutostart: (enabled: boolean) => void;
     onOpenWinSetting: (uri: string) => void;
     onExportProfile: () => Promise<string>;
@@ -109,6 +111,8 @@
     dictationStats,
     onPreviewAccent,
     onSaveSettings,
+    onSetToolMode,
+    onTestSystemAlert,
     onSetAutostart,
     onOpenWinSetting,
     onExportProfile,
@@ -236,11 +240,18 @@
   <div class="grid-2">
     <section class="card stack-sm">
       <h3 style="margin:0;">Keyboard Shortcuts</h3>
-      <div class="subtle">Voice opens the bar. Dictation uses the focused app when you start it.</div>
-      <label class="field">Show or hide bar<input class="input mono" bind:value={settings.shortcuts.summon}/></label>
-      <label class="field">Voice assistant<input class="input mono" bind:value={settings.shortcuts.voiceToggle}/></label>
-      <label class="field">Dictate speech<input class="input mono" bind:value={settings.shortcuts.dictation}/></label>
-      <label class="field">Translate speech<input class="input mono" bind:value={settings.shortcuts.translateDictation}/></label>
+      <div class="subtle">Each section has its own floating bar shortcut (no chat button, fast access) plus its start/stop action shortcut.</div>
+      <div class="subtle" style="font-weight:600;margin-top:4px;">Floating Bar Toggles</div>
+      <label class="field">Sage AI bar<input class="input mono" bind:value={settings.shortcuts.summon}/></label>
+      <label class="field">Sage Dictation bar<input class="input mono" bind:value={settings.shortcuts.dictationBar}/></label>
+      <label class="field">Sage Translate bar<input class="input mono" bind:value={settings.shortcuts.translateBar}/></label>
+      <div class="subtle" style="font-weight:600;margin-top:4px;">Quick Actions</div>
+      <label class="field">Start / End Sage AI voice<input class="input mono" bind:value={settings.shortcuts.voiceToggle}/></label>
+      <label class="field">Start / Finish dictation<input class="input mono" bind:value={settings.shortcuts.dictation}/></label>
+      <label class="field">Start / Finish translate<input class="input mono" bind:value={settings.shortcuts.translateDictation}/></label>
+      <label class="field">Toggle full-screen share<input class="input mono" bind:value={settings.shortcuts.screenPicker}/></label>
+      <label class="field">Push to talk<input class="input mono" bind:value={settings.shortcuts.pushToTalk}/></label>
+      <label class="field">Emergency stop<input class="input mono" bind:value={settings.shortcuts.emergencyStop}/></label>
       <button class="btn btn-sm btn-primary" onclick={() => onSaveSettings(settings)}>Apply shortcuts</button>
       {#each Object.entries(shortcutsStatus) as [k, v]}
         <div class="row" style="justify-content:space-between;">
@@ -365,27 +376,60 @@
 
   <section class="card stack-sm">
     <div class="row-wrap" style="justify-content:space-between">
-      <h3 style="margin:0;">System health alerts</h3>
-      <button class="btn btn-sm btn-primary" onclick={() => onSaveSettings(settings)}>Save alerts</button>
+      <div>
+        <h3 style="margin:0;">System health alerts</h3>
+        <div class="subtle">Alerts float in the top-right corner, auto-close after 10 seconds, and play a notification sound.</div>
+      </div>
+      <div class="row-wrap">
+        <button class="btn btn-sm" onclick={onTestSystemAlert}>Test alert (10s)</button>
+        <button class="btn btn-sm btn-primary" onclick={() => onSaveSettings(settings)}>Save alerts</button>
+      </div>
     </div>
     <div class="grid-2">
-      <label class="row"><input type="checkbox" bind:checked={settings.focus.healthAlertsEnabled}/>Enable battery, RAM and CPU alerts</label>
+      <label class="row"><input type="checkbox" bind:checked={settings.focus.healthAlertsEnabled}/>Enable battery, RAM, CPU & thermal alerts</label>
       <label class="row"><input type="checkbox" bind:checked={settings.focus.quietHoursEnabled}/>Silence alerts during quiet hours</label>
       <label class="field">Low battery (%)<input class="input" type="number" min="5" max="50" bind:value={settings.focus.batteryLowPct}/></label>
       <label class="field">Full battery (%)<input class="input" type="number" min="60" max="100" bind:value={settings.focus.batteryFullPct}/></label>
       <label class="field">High RAM (%)<input class="input" type="number" min="50" max="99" bind:value={settings.focus.highRamPct}/></label>
       <label class="field">High CPU sustained (%)<input class="input" type="number" min="50" max="100" bind:value={settings.focus.highCpuPct}/></label>
+      <label class="field">High temperature (°C)<input class="input" type="number" min="60" max="110" bind:value={settings.focus.highTempC}/></label>
       <label class="field">Quiet hours start<input class="input mono" placeholder="22:00" bind:value={settings.focus.quietHoursStart}/></label>
       <label class="field">Quiet hours end<input class="input mono" placeholder="07:00" bind:value={settings.focus.quietHoursEnd}/></label>
     </div>
   </section>
 
-  <section class="card stack-sm">
+  <section class="card stack-sm" style={settings.toolExecutionMode === 'turbo' ? 'border-color: rgba(244,190,88,0.65);' : ''}>
     <div class="row-wrap" style="justify-content:space-between">
-      <h3 style="margin:0;">Tool permissions</h3>
+      <div>
+        <h3 style="margin:0;">Tool execution mode & permissions</h3>
+        <div class="subtle">Choose whether Sage asks for safety consent or runs every tool call immediately.</div>
+      </div>
+      <div class="row" style="gap:6px;">
+        <button
+          class={['btn btn-sm btn-pill', { 'btn-primary': settings.toolExecutionMode === 'normal' }]}
+          onclick={() => onSetToolMode('normal')}
+        >
+          Normal
+        </button>
+        <button
+          class={['btn btn-sm btn-pill', { 'btn-danger': settings.toolExecutionMode === 'turbo' }]}
+          onclick={() => onSetToolMode('turbo')}
+        >
+          Turbo
+        </button>
+      </div>
+    </div>
+    {#if settings.toolExecutionMode === 'turbo'}
+      <div class="subcard" style="border-color: rgba(244,190,88,0.6); color: var(--warn);">
+        <strong>Turbo mode is active:</strong> Sage runs all tool calls (including power actions, file writes, clipboard, screen sharing, and MCP tools) immediately with zero approval prompts. Offline mode and 20-20-20 eye-care blackout still apply.
+      </div>
+    {:else}
+      <div class="subtle"><strong>Normal mode is active:</strong> Sage asks before sensitive actions. Power actions and Hermes approvals always require confirmation when enabled.</div>
+    {/if}
+    <div class="row-wrap" style="justify-content:space-between">
+      <span class="subtle">Per-tool rules (used in Normal mode)</span>
       <input class="input" style="max-width:230px" placeholder="Find a tool" bind:value={toolFilter}/>
     </div>
-    <div class="subtle">Power actions and Hermes approvals always need confirmation when enabled.</div>
     <details>
       <summary>Recent activity</summary>
       <button class="btn btn-sm" onclick={async () => {try { audit=await invokeCmd('list_audit'); auditError=''; }catch(e){auditError=String(e)}}}>Load last 100</button>

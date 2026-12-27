@@ -4,15 +4,16 @@
   import {
     PcmPlayer,
     startMicCapture,
-    startScreenShare,
-    type MicCaptureController,
-    type ScreenShareController
+    type MicCaptureController
   } from './lib/liveClient';
   import type {
     AppSettings,
     ApprovalRequest,
+    AuditEntry,
     BootstrapPayload,
     ChatMessage,
+    ChatSession,
+    CompactBarMode,
     ControlMode,
     CuaExecutionResult,
     DictationStatus,
@@ -28,9 +29,11 @@
     MemoryEntry,
     RuntimeSnapshot,
     SettingsCoverageReport,
+    SystemToast as SystemToastItem,
     TaskRun,
     ThemeMode,
     ThemePalette,
+    ToolExecutionMode,
     WidgetRecord,
     WindowInfo,
     WindowsSettingEntry
@@ -46,40 +49,46 @@
   import CompactBar from './lib/views/CompactBar.svelte';
   import TimerPill from './lib/views/TimerPill.svelte';
   import FloatingWidget from './lib/views/FloatingWidget.svelte';
+  import SystemToast from './lib/views/SystemToast.svelte';
 
   type Tab = 'chat' | 'tasks' | 'timers' | 'widgets' | 'memory' | 'connections' | 'settings';
-  type ViewMode = 'main' | 'compact' | 'widget' | 'timer_pill' | 'blackout';
+  type ViewMode = 'main' | 'compact' | 'widget' | 'timer_pill' | 'blackout' | 'system_toast';
 
-  function detectInitialView(): { mode: ViewMode; targetId: string | null } {
+  function detectInitialView(): { mode: ViewMode; barMode: CompactBarMode; targetId: string | null } {
     if (typeof window === 'undefined') {
-      return { mode: 'main', targetId: null };
+      return { mode: 'main', barMode: 'ai', targetId: null };
     }
     if (window.__SAGE_VIEW__) {
       const id = window.__SAGE_VIEW__ === 'timer_pill' ? window.__SAGE_TIMER_ID__ ?? null : window.__SAGE_WIDGET_ID__ ?? null;
-      return { mode: window.__SAGE_VIEW__, targetId: id };
+      return { mode: window.__SAGE_VIEW__, barMode: window.__SAGE_BAR_MODE__ ?? 'ai', targetId: id };
     }
     const searchParams = new URLSearchParams(window.location.search);
     const viewQ = searchParams.get('view');
-    if (viewQ === 'compact' || viewQ === 'widget' || viewQ === 'timer_pill' || viewQ === 'blackout') {
-      return { mode: viewQ, targetId: searchParams.get('id') };
+    const barQ = searchParams.get('mode');
+    const barMode: CompactBarMode = barQ === 'dictation' || barQ === 'translate' ? barQ : 'ai';
+    if (viewQ === 'compact' || viewQ === 'widget' || viewQ === 'timer_pill' || viewQ === 'blackout' || viewQ === 'system_toast') {
+      return { mode: viewQ, barMode, targetId: searchParams.get('id') };
     }
-    return { mode: 'main', targetId: null };
+    return { mode: 'main', barMode: 'ai', targetId: null };
   }
 
   const initial = detectInitialView();
   let viewMode: ViewMode = $state(initial.mode);
+  let barMode: CompactBarMode = $state(initial.barMode);
   let targetIdParam: string | null = $state(initial.targetId);
   let currentWindowLabel = $state(
     initial.mode === 'compact'
-      ? 'compact'
-      : initial.mode === 'widget' && initial.targetId
-        ? `widget-${initial.targetId}`
-        : initial.mode === 'timer_pill' && initial.targetId
-          ? `timer-${initial.targetId}`
-          : 'main'
+      ? `compact-${initial.barMode}`
+      : initial.mode === 'system_toast'
+        ? 'system-toast'
+        : initial.mode === 'widget' && initial.targetId
+          ? `widget-${initial.targetId}`
+          : initial.mode === 'timer_pill' && initial.targetId
+            ? `timer-${initial.targetId}`
+            : 'main'
   );
 
-  if (initial.mode === 'compact' || initial.mode === 'widget' || initial.mode === 'timer_pill') {
+  if (initial.mode === 'compact' || initial.mode === 'widget' || initial.mode === 'timer_pill' || initial.mode === 'system_toast') {
     document.documentElement.classList.add('transparent-window');
   }
 
@@ -93,13 +102,15 @@
 
   // Gemini Live audio & screen-share controllers (owned by main window).
   const pcmPlayer = new PcmPlayer();
-  let dictation = $state<DictationStatus>({ phase: 'idle', preview: '', message: '' });
+  let dictation = $state<DictationStatus>({ phase: 'idle', mode: '', preview: '', message: '' });
   let dictating = $derived(['connecting','listening','processing'].includes(dictation.phase));
+  let systemToasts: SystemToastItem[] = $state([]);
+  let sessions: ChatSession[] = $state([]);
+  let sessionAudit: AuditEntry[] = $state([]);
   let dictMic: MicCaptureController | null = null;
   let acquiring = false;
   let visionRequest = $state<'once' | 'start' | ''>('');
   let micCtrl: MicCaptureController | null = null;
-  let screenCtrl: ScreenShareController | null = null;
   let liveActive = $state(false);
   let liveConnecting = $state(false);
   let micMuted = $state(false);
@@ -111,15 +122,16 @@
 
   let settings: AppSettings = $state({
     appearance: { accentColor: '#58B994', themeMode: 'dark', followWindowsAccent: false, reducedMotion: false, recentColors: ['#58B994', '#3B82F6', '#E07A5F', '#A78BFA'] },
-    shortcuts: { summon: 'Ctrl+Alt+Space', voiceToggle: 'Ctrl+Alt+J', pushToTalk: 'Ctrl+Alt+V', screenPicker: 'Ctrl+Alt+G', emergencyStop: 'Ctrl+Alt+End', dictation: 'Ctrl+Alt+D', translateDictation: 'Ctrl+Alt+T' },
+    shortcuts: { summon: 'Ctrl+Alt+Space', voiceToggle: 'Ctrl+Alt+J', pushToTalk: 'Ctrl+Alt+V', screenPicker: 'Ctrl+Alt+G', emergencyStop: 'Ctrl+Alt+End', dictation: 'Ctrl+Alt+D', translateDictation: 'Ctrl+Alt+T', dictationBar: 'Ctrl+Alt+Shift+D', translateBar: 'Ctrl+Alt+Shift+T' },
     voice: { dictationModel: 'gemini-3.5-transcribe-live', translationModel: 'gemini-3.5-live-translate-preview', translateTo: '', dictationLanguages: [], vocabulary: [], verbatim: false, autoInsert: true, copyToClipboard: true, pasteMultiline: true, silenceMs: 0, speakCompletions: false, enabled: true, wakeWordEnabled: false, wakeSensitivity: 0.55, noiseCalibration: 0.4, echoSuppression: true, language: 'en-US', voiceName: 'Puck', speechSpeed: 1, chimeEnabled: true, inputDevice: null, muted: false, recognitionMode: 'local' },
     providers: { activeRoute: 'gemini_live', localOnly: false, geminiLiveModel: 'gemini-4-live', geminiLiveApiVersion: 'auto', hermesBaseUrl: '', hermesProfile: 'default', hermesModel: null },
-    focus: { strictEyeCareEnabled: false, eyeCareIntervalSecs: 1200, eyeCareBreakSecs: 20, eyeCareWarningSecs: 15, pomodoroFocusMins: 25, pomodoroBreakMins: 5, timerPillsHidden: false, healthAlertsEnabled: true, batteryLowPct: 20, batteryFullPct: 95, highRamPct: 90, highCpuPct: 92, quietHoursEnabled: false, quietHoursStart: '22:00', quietHoursEnd: '07:00', timerChimeEnabled: true, spokenAlertsEnabled: false },
+    focus: { strictEyeCareEnabled: false, eyeCareIntervalSecs: 1200, eyeCareBreakSecs: 20, eyeCareWarningSecs: 15, pomodoroFocusMins: 25, pomodoroBreakMins: 5, timerPillsHidden: false, healthAlertsEnabled: true, batteryLowPct: 20, batteryFullPct: 95, highRamPct: 90, highCpuPct: 92, highTempC: 88, quietHoursEnabled: false, quietHoursStart: '22:00', quietHoursEnd: '07:00', timerChimeEnabled: true, spokenAlertsEnabled: false },
     launchAtSignIn: false,
     notesDir: 'Documents/Sage/Notes',
     outputDir: 'Outputs',
     approvedFolders: [],
     siteAliases: {},
+    toolExecutionMode: 'normal',
     toolPermissions: {},
     memoryLimit: 12,
     auditRetentionDays: 30,
@@ -275,14 +287,17 @@
         micCtrl = null;
         pcmPlayer.interrupt();
       }
-      if (!b.runtime.sharingActive && screenCtrl && !selectingScreen) {
-        screenCtrl.stop();
-        screenCtrl = null;
+      if (!b.runtime.sharingActive && sharingActive) {
+        sharingActive = false;
         screenPreviewUrl = '';
       }
     }
 
     if (viewMode === 'compact' || viewMode === 'timer_pill') {
+      return;
+    }
+    if (viewMode === 'system_toast') {
+      systemToasts = await invokeCmd<SystemToastItem[]>('get_system_toasts').catch(() => []);
       return;
     }
     if (viewMode === 'widget') {
@@ -291,6 +306,7 @@
     }
 
     keyStatuses = b.keyStatuses;
+    sessions = b.sessions;
     tasks = b.tasks;
     mcpServers = b.mcpServers;
     hermesRuns = b.hermesRuns;
@@ -302,13 +318,14 @@
 
     const requestedPrivate = privateMode;
     const requestedSession = sessionId;
-    const [cat, bTools, mems, msgs, dicts, dStats] = await Promise.all([
+    const [cat, bTools, mems, msgs, dicts, dStats, sAudit] = await Promise.all([
       invokeCmd<{ entries: WindowsSettingEntry[]; report: SettingsCoverageReport }>('get_settings_catalog'),
       invokeCmd<McpToolInfo[]>('list_builtin_mcp_tools'),
       invokeCmd<MemoryEntry[]>('list_memories', { workspace: settings.activeWorkspace, query: null }),
       invokeCmd<ChatMessage[]>('get_messages', { sessionId, privateMode }),
       invokeCmd<DictationRecord[]>('list_dictations', { query: null, limit: 200 }),
-      invokeCmd<DictationStats>('dictation_stats')
+      invokeCmd<DictationStats>('dictation_stats'),
+      invokeCmd<AuditEntry[]>('list_session_audit', { sessionId, privateMode, limit: 200 })
     ]);
     settingsCatalog = cat.entries;
     coverage = cat.report;
@@ -317,6 +334,7 @@
     dictations = dicts;
     dictationStats = dStats;
     if (privateMode !== requestedPrivate || sessionId !== requestedSession) return;
+    sessionAudit = sAudit;
     const transient = messages.filter(m => m.id.startsWith('live_') && m.sessionId === sessionId);
     messages = [...msgs, ...transient];
   }
@@ -327,8 +345,12 @@
       const { getCurrentWebviewWindow } = await import('@tauri-apps/api/webviewWindow');
       const win = getCurrentWebviewWindow();
       currentWindowLabel = win.label;
-      if (win.label === 'compact') {
+      if (win.label === 'compact' || win.label.startsWith('compact-')) {
         viewMode = 'compact';
+        barMode = win.label === 'compact-dictation' ? 'dictation' : win.label === 'compact-translate' ? 'translate' : 'ai';
+        document.documentElement.classList.add('transparent-window');
+      } else if (win.label === 'system-toast') {
+        viewMode = 'system_toast';
         document.documentElement.classList.add('transparent-window');
       } else if (win.label.startsWith('widget-')) {
         viewMode = 'widget';
@@ -348,28 +370,112 @@
     try {
       const audio = new AudioContext();
       const seq: number[] =
-        kind === 'dict_start' ? [520, 780]
+        kind === 'alert_warning' ? [587, 784, 587]
+        : kind === 'alert_info' ? [523, 659, 784]
+        : kind === 'dict_start' ? [520, 780]
         : kind === 'dict_stop' ? [780, 520]
         : kind === 'dict_done' ? [600, 900]
         : kind === 'dict_error' ? [340, 250]
         : kind === 'done' ? [660, 880]
         : [880, 660];
-      const step = kind.startsWith('dict_') ? 0.08 : 0.15;
-      const dur = kind.startsWith('dict_') ? 0.11 : 0.34;
+      const step = kind.startsWith('alert_') ? 0.11 : kind.startsWith('dict_') ? 0.08 : 0.15;
+      const dur = kind.startsWith('alert_') ? 0.20 : kind.startsWith('dict_') ? 0.11 : 0.34;
       for (const [i, frequency] of seq.entries()) {
         const tone = audio.createOscillator();
         const gain = audio.createGain();
         const t = audio.currentTime + i * step;
+        tone.type = kind.startsWith('alert_') ? 'triangle' : 'sine';
         tone.frequency.value = frequency;
         gain.gain.setValueAtTime(0.001, t);
-        gain.gain.exponentialRampToValueAtTime(0.075, t + 0.015);
+        gain.gain.exponentialRampToValueAtTime(kind.startsWith('alert_') ? 0.10 : 0.075, t + 0.015);
         gain.gain.exponentialRampToValueAtTime(0.001, t + Math.max(0.04, dur - 0.02));
         tone.connect(gain).connect(audio.destination);
         tone.start(t);
         tone.stop(t + dur);
       }
-      window.setTimeout(() => audio.close(), 800);
+      window.setTimeout(() => audio.close(), 1200);
     } catch { /* Core flows run independently of sound availability. */ }
+  }
+
+  async function refreshSessionAudit() {
+    if (!isTauri()) return;
+    sessionAudit = await invokeCmd<AuditEntry[]>('list_session_audit', {
+      sessionId,
+      privateMode,
+      limit: 200
+    }).catch(() => sessionAudit);
+  }
+
+  async function selectSession(id: string) {
+    if (liveActive) await stopLive();
+    privateMode = false;
+    sessionId = id;
+    messages = [];
+    liveInputDraft = '';
+    liveOutputDraft = '';
+    if (isTauri()) {
+      await invokeCmd('set_active_session', { sessionId: id }).catch(() => {});
+      await hydrate();
+    }
+  }
+
+  async function newSession() {
+    if (liveActive) await stopLive();
+    const id = `sess_${Date.now()}`;
+    sessionId = id;
+    messages = [];
+    sessionAudit = [];
+    liveInputDraft = '';
+    liveOutputDraft = '';
+    if (isTauri()) {
+      await invokeCmd('set_active_session', { sessionId: id }).catch(() => {});
+    }
+  }
+
+  async function deleteSession(id: string) {
+    if (!isTauri()) return;
+    await invokeCmd('delete_session', { sessionId: id });
+    if (id === sessionId) await newSession();
+    await hydrate();
+    flash('Conversation deleted.');
+  }
+
+  async function setToolMode(mode: ToolExecutionMode) {
+    if (!isTauri()) {
+      settings = { ...settings, toolExecutionMode: mode };
+      return;
+    }
+    try {
+      settings = await invokeCmd<AppSettings>('set_tool_execution_mode', { mode });
+      flash(mode === 'turbo' ? 'TURBO mode ON: tool calls execute with no prompts.' : 'Normal mode ON: sensitive tools ask consent.');
+    } catch (e) {
+      flash(String(e));
+    }
+  }
+
+  function toggleToolMode() {
+    return setToolMode(settings.toolExecutionMode === 'turbo' ? 'normal' : 'turbo');
+  }
+
+  async function toggleNativeScreenShare() {
+    if (!isTauri()) {
+      flash('Screen sharing runs inside the Windows desktop app.');
+      return;
+    }
+    if (runtime.sharingActive || sharingActive) {
+      await invokeCmd('stop_sharing').catch(() => {});
+      sharingActive = false;
+      screenPreviewUrl = '';
+      flash('Screen sharing stopped.');
+      return;
+    }
+    try {
+      await invokeCmd('start_native_screen_share', { allMonitors: false });
+      sharingActive = true;
+      flash('Full-screen share started automatically.');
+    } catch (e) {
+      flash(String(e));
+    }
   }
 
   async function refreshDictations(query = '') {
@@ -385,7 +491,7 @@
   async function toggleDictation() {
     try { await invokeCmd('toggle_dictation'); }
     catch (e) {
-      dictation = { phase: 'error', message: String(e), preview: '' };
+      dictation = { phase: 'error', mode: 'dictation', message: String(e), preview: '' };
       flash(String(e));
     }
   }
@@ -393,7 +499,7 @@
   async function toggleTranslate() {
     try { await invokeCmd('toggle_translate'); }
     catch (e) {
-      dictation = { phase: 'error', message: String(e), preview: '' };
+      dictation = { phase: 'error', mode: 'translate', message: String(e), preview: '' };
       flash(String(e));
     }
   }
@@ -463,6 +569,7 @@
     liveConnecting = true;
     try {
       const info = await invokeCmd<{ model: string; apiVersion: string; setupMode: string }>('live_start', {
+        sessionId,
         workspace: settings.activeWorkspace,
         privateMode,
         excludedMemoryIds
@@ -509,10 +616,6 @@
     micCtrl?.stop();
     micCtrl = null;
     micLevel = 0;
-    if (screenCtrl) {
-      screenCtrl.stop();
-      screenCtrl = null;
-    }
     screenPreviewUrl = '';
     sharingActive = false;
     pcmPlayer.interrupt();
@@ -530,90 +633,24 @@
     }
   }
 
-  async function stopScreenSharingOnly() {
-    if (screenCtrl) {
-      const ctrl = screenCtrl;
-      screenCtrl = null;
-      ctrl.stop();
-    }
-    screenPreviewUrl = '';
-    sharingActive = false;
-    if (isTauri()) {
-      await invokeCmd('stop_sharing').catch(() => {});
-    }
-  }
-
-  let selectingScreen = false;
   async function toggleScreenShare(once = false) {
-    if (selectingScreen || dictating || liveConnecting) return;
+    if (dictating || liveConnecting) return;
     visionRequest = '';
-    if (once && screenCtrl) {
-      await screenCtrl.capture(true).catch(e => flash(String(e)));
+    if (once) {
+      if (!isTauri()) {
+        flash('Screen capture runs inside the Windows desktop app.');
+        return;
+      }
+      try {
+        if (!liveActive && !(await startLive())) return;
+        await invokeCmd('live_send_text', { text: 'Please inspect my current full screen right now using inspect_screen.' });
+        flash('Requested fresh full-screen capture.');
+      } catch (e) {
+        flash(String(e));
+      }
       return;
     }
-    if (sharingActive || screenCtrl) {
-      await stopScreenSharingOnly();
-      flash('Screen sharing stopped.');
-      return;
-    }
-    if (!isTauri()) {
-      flash('Screen sharing runs inside the Windows desktop app.');
-      return;
-    }
-    if (settings.providers.localOnly) {
-      flash('Offline mode is enabled. Turn it off in Connections to share your screen.');
-      return;
-    }
-    try {
-      selectingScreen = true;
-      // Ask for display capture inside the click gesture, before any network awaits.
-      const ctrl = await startScreenShare(
-        async (base64, previewUrl, force) => {
-          if (!sharingActive || !liveActive) {
-            if (force) throw Error('The sharing session ended.');
-            return;
-          }
-          if (once && !force) return;
-          screenPreviewUrl = previewUrl;
-          await invokeCmd('live_send_video', { data: base64, mimeType: 'image/jpeg', force });
-        },
-        () => {
-          screenCtrl = null;
-          screenPreviewUrl = '';
-          sharingActive = false;
-          invokeCmd('stop_sharing').catch(() => {});
-        }
-      );
-      if (!liveActive && !await startLive()) { ctrl.stop(); return; }
-      screenCtrl = ctrl;
-      await invokeCmd('start_sharing_metadata', {
-        source: {
-          id: 'display-media',
-          kind: 'display',
-          title: ctrl.label,
-          x: 0,
-          y: 0,
-          width: ctrl.width,
-          height: ctrl.height,
-          dpiScale: window.devicePixelRatio || 1
-        },
-        recipientModel: settings.providers.geminiLiveModel
-      });
-      if (screenCtrl !== ctrl || !liveActive) throw Error('Screen sharing stopped.');
-      sharingActive = true;
-      await ctrl.capture(true);
-      if (once) {
-        await stopScreenSharingOnly();
-        await invokeCmd('live_send_text', { text: 'Inspect the single image I just shared and briefly describe it.' });
-        flash('One image sent. Screen sharing stopped.');
-      } else flash('Live vision on. Changes are sent every two seconds.');
-
-    } catch (e) {
-      sharingActive = false;
-      screenPreviewUrl = '';
-      await stopScreenSharingOnly();
-      flash(`Screen share cancelled or blocked: ${String(e)}`);
-    } finally { selectingScreen = false; }
+    await toggleNativeScreenShare();
   }
 
   function handleLiveEvent(ev: LiveEventPayload) {
@@ -642,7 +679,9 @@
         flushLiveDrafts();
         break;
       case 'tool_call':
-        pushLiveChatMessage('system', `Tool ${ev.name}: ${ev.summary}`);
+        if (privateMode) {
+          pushLiveChatMessage('system', `Tool ${ev.name}: ${ev.summary}`);
+        }
         hydrate().catch(() => {});
         break;
       case 'go_away':
@@ -656,11 +695,6 @@
         micCtrl?.stop();
         micCtrl = null;
         micLevel = 0;
-        if (screenCtrl) {
-          const ctrl = screenCtrl;
-          screenCtrl = null;
-          ctrl.stop();
-        }
         screenPreviewUrl = '';
         sharingActive = false;
         pcmPlayer.interrupt();
@@ -726,6 +760,10 @@
           }
         })
       );
+      if (viewMode === 'system_toast') {
+        cleanups.push(await listenEvent<SystemToastItem[]>('sage:toasts', (list) => { systemToasts = list; }));
+        cleanups.push(await listenEvent<string>('sage:toast-sound', (kind) => chime(kind)));
+      }
       if (viewMode === 'main' || viewMode === 'compact') {
         cleanups.push(await listenEvent<DictationStatus>('sage:dictation', updateDictation));
         if (isTauri()) await updateDictation(await invokeCmd<DictationStatus>('dictation_status'));
@@ -734,12 +772,18 @@
         cleanups.push(await listenEvent<string>('sage:notice', flash));
         cleanups.push(await listenEvent<HermesRunRecord>('sage:hermes', updateHermes));
         cleanups.push(await listenEvent<string>('sage:chime', value => chime(value)));
+        cleanups.push(await listenEvent<string>('sage:screen-frame', (url) => { screenPreviewUrl = url; sharingActive = true; }));
+        cleanups.push(await listenEvent<string>('sage:audit-changed', (sid) => { if (!sid || sid === sessionId) refreshSessionAudit().catch(() => {}); }));
         cleanups.push(await listenEvent<void>('sage:dictations-changed', () => { refreshDictations().catch(() => {}); }));
         cleanups.push(await listenEvent<string>('sage:vision', action => {
           tab = 'chat';
-          if (action === 'stop' || (action === 'toggle' && screenCtrl)) { visionRequest = ''; stopScreenSharingOnly(); }
-          else if (screenCtrl && action === 'once') toggleScreenShare(true);
-          else if (!screenCtrl) visionRequest = action === 'once' ? 'once' : 'start';
+          if (action === 'stop') {
+            invokeCmd('stop_sharing').catch(() => {});
+            sharingActive = false;
+            screenPreviewUrl = '';
+          } else {
+            toggleScreenShare(action === 'once');
+          }
         }));
         cleanups.push(await listenEvent<LiveEventPayload>('sage:live-event', handleLiveEvent));
         cleanups.push(
@@ -761,7 +805,6 @@
       window.removeEventListener('keydown', onLocalKeydown);
       cleanups.forEach((fn) => fn());
       micCtrl?.stop();
-      screenCtrl?.stop();
       dictMic?.stop();
       pcmPlayer.dispose();
     };
@@ -793,6 +836,7 @@
       if (res.taskRun) tasks = [res.taskRun, ...tasks];
       if (res.approval) approvals = [...approvals, res.approval];
       if (res.navigateTo) tab = res.navigateTo as Tab;
+      await refreshSessionAudit().catch(() => {});
     } catch (e) {
       flash(String(e));
     } finally {
@@ -850,20 +894,32 @@
 
 {#if viewMode === 'compact'}
   <CompactBar
+    {barMode}
     shortcuts={settings.shortcuts}
+    voice={settings.voice}
+    toolMode={settings.toolExecutionMode}
     {dictation}
     {dictating}
-    onDictate={toggleDictation}
-    onTranslate={toggleTranslate}
     {runtime}
     {focus}
     muted={micMuted}
+    onDictate={toggleDictation}
+    onTranslate={toggleTranslate}
+    onCancelDictation={() => invokeCmd('cancel_dictation').catch(() => {})}
+    onCopyText={(text) => invokeCmd('copy_text_clipboard', { text }).catch(() => {})}
+    onToggleAutoInsert={() => saveSettings({ ...settings, voice: { ...settings.voice, autoInsert: !settings.voice.autoInsert } })}
+    onCycleTranslateLang={(lang) => saveSettings({ ...settings, voice: { ...settings.voice, translateTo: lang } })}
     onToggleLive={() => invokeCmd('trigger_voice_toggle').catch(() => {})}
     onToggleMute={toggleMute}
-    onStopSharing={() => invokeCmd('stop_sharing').catch(() => {})}
+    onToggleScreenShare={toggleNativeScreenShare}
+    onToggleToolMode={toggleToolMode}
     onTogglePills={() => invokeCmd('set_timer_pills_hidden', { hidden: !focus.pillsHidden }).catch(() => {})}
-    onOpenMain={() => invokeCmd('show_window', { label: 'main' }).catch(() => {})}
     onClose={closeSelf}
+  />
+{:else if viewMode === 'system_toast'}
+  <SystemToast
+    toasts={systemToasts}
+    onDismiss={(id) => invokeCmd('dismiss_system_toast', { id }).catch(() => {})}
   />
 {:else if viewMode === 'timer_pill'}
   <TimerPill
@@ -905,12 +961,12 @@
         </div>
       </div>
 
-      <button class="btn btn-sm btn-pill" style="width:100%;" onclick={() => { sessionId = `sess_${Date.now()}`; messages = []; tab = 'chat'; }}>
-        <Icon name="plus" size={14} /> <span class="nav-label">New chat</span>
+      <button class="btn btn-sm btn-pill" style="width:100%;" onclick={newSession}>
+        <Icon name="plus" size={14} /> <span class="nav-label">New conversation</span>
       </button>
 
       <nav class="nav-links">
-        <button class={['nav-item', { 'active': tab === 'chat' }]} onclick={() => (tab = 'chat')}><Icon name="chat" /> <span class="nav-label">Chat</span></button>
+        <button class={['nav-item', { 'active': tab === 'chat' }]} onclick={() => (tab = 'chat')}><Icon name="chat" /> <span class="nav-label">Conversations</span></button>
         <button class={['nav-item', { 'active': tab === 'tasks' }]} onclick={() => (tab = 'tasks')}><Icon name="tasks" /> <span class="nav-label">Tasks</span> {#if approvals.length > 0}<span class="pill">{approvals.length}</span>{/if}</button>
         <button class={['nav-item', { 'active': tab === 'timers' }]} onclick={() => (tab = 'timers')}><Icon name="timer" /> <span class="nav-label">Timers</span> {#if activeTimersCount > 0}<span class="pill">{activeTimersCount}</span>{/if}</button>
         <button class={['nav-item', { 'active': tab === 'widgets' }]} onclick={() => (tab = 'widgets')}><Icon name="widget" /> <span class="nav-label">Widgets</span></button>
@@ -930,9 +986,17 @@
           <Icon name={liveActive ? 'stop' : 'mic'} size={13} />
           <span class="nav-label">{dictating ? "Dictation active" : liveActive ? 'End Live' : 'Voice · ' + settings.shortcuts.voiceToggle}</span>
         </button>
-        <button class="btn btn-sm btn-pill" style="width:100%;" title={settings.shortcuts.summon} onclick={() => invokeCmd('show_window', { label: 'compact' }).catch((e) => flash(String(e)))}>
-          <Icon name="sparkles" size={13} /> <span class="nav-label">Compact bar</span>
-        </button>
+        <div class="row" style="gap:4px;">
+          <button class="btn btn-sm btn-pill" style="flex:1;padding:5px 7px;" title={`Sage AI bar (${settings.shortcuts.summon})`} onclick={() => invokeCmd('toggle_compact_bar_cmd', { mode: 'ai' }).catch((e) => flash(String(e)))}>
+            <span class="nav-label">AI</span>
+          </button>
+          <button class="btn btn-sm btn-pill" style="flex:1;padding:5px 7px;" title={`Sage Dictation bar (${settings.shortcuts.dictationBar})`} onclick={() => invokeCmd('toggle_compact_bar_cmd', { mode: 'dictation' }).catch((e) => flash(String(e)))}>
+            <span class="nav-label">Dict</span>
+          </button>
+          <button class="btn btn-sm btn-pill" style="flex:1;padding:5px 7px;" title={`Sage Translate bar (${settings.shortcuts.translateBar})`} onclick={() => invokeCmd('toggle_compact_bar_cmd', { mode: 'translate' }).catch((e) => flash(String(e)))}>
+            <span class="nav-label">Tr</span>
+          </button>
+        </div>
       </div>
     </aside>
 
@@ -957,10 +1021,19 @@
         {/if}
         <ChatView
           shortcuts={settings.shortcuts}
+          toolMode={settings.toolExecutionMode}
           {dictation}
           {dictating}
           {dictations}
           {dictationStats}
+          {sessions}
+          activeSessionId={sessionId}
+          {sessionAudit}
+          onSelectSession={selectSession}
+          onNewSession={newSession}
+          onDeleteSession={deleteSession}
+          onRefreshSessionAudit={refreshSessionAudit}
+          onToggleToolMode={toggleToolMode}
           memoryLimit={settings.memoryLimit}
           onDictate={toggleDictation}
           onTranslate={toggleTranslate}
@@ -993,8 +1066,8 @@
           tools={toolDescriptors}
           {sending}
           onSend={sendChat}
-          onClear={async () => { messages = []; liveInputDraft = ''; liveOutputDraft = ''; if (isTauri()) await invokeCmd('clear_session', { sessionId, privateMode }); }}
-          onTogglePrivate={async () => { if (liveActive) await stopLive(); privateMode = !privateMode; messages = []; liveInputDraft = liveOutputDraft = ""; }}
+          onClear={async () => { messages = []; sessionAudit = []; liveInputDraft = ''; liveOutputDraft = ''; if (isTauri()) await invokeCmd('clear_session', { sessionId, privateMode }); }}
+          onTogglePrivate={async () => { if (liveActive) await stopLive(); privateMode = !privateMode; messages = []; sessionAudit = []; liveInputDraft = liveOutputDraft = ""; }}
           onToggleMemory={async (id) => { if (liveActive) await stopLive(); excludedMemoryIds = excludedMemoryIds.includes(id) ? excludedMemoryIds.filter((x) => x !== id) : [...excludedMemoryIds, id]; }}
           onDecideApproval={decideApproval}
           onSetControlMode={async (mode: ControlMode) => { if (isTauri()) runtime = await invokeCmd<RuntimeSnapshot>('set_control_mode', { mode }); else runtime = { ...runtime, controlMode: mode }; }}
@@ -1145,6 +1218,11 @@
           {dictationStats}
           onPreviewAccent={previewAccent}
           onSaveSettings={saveSettings}
+          onSetToolMode={setToolMode}
+          onTestSystemAlert={async () => {
+            if (!isTauri()) { flash('Test alert runs in the Windows desktop app.'); return; }
+            await invokeCmd('test_system_alert').catch((e) => flash(String(e)));
+          }}
           onSetAutostart={async (enabled) => { await invokeCmd('set_autostart', { enabled }); settings = { ...settings, launchAtSignIn: enabled }; }}
           onOpenWinSetting={async (uri) => { await invokeCmd('open_windows_setting', { uri }); }}
           onExportProfile={async () => { const p = await invokeCmd<unknown>('export_profile'); return `Export ready (${JSON.stringify(p).length} bytes, credentials excluded).`; }}

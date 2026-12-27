@@ -3,7 +3,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 #[cfg(windows)]
 use std::path::{Path, PathBuf};
-use sysinfo::{Disks, Networks, System};
+use std::sync::{Mutex, OnceLock};
+use sysinfo::{Components, Disks, Networks, System};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -73,6 +74,7 @@ pub struct SystemStatusSnapshot {
     pub battery_pct: Option<u8>,
     pub battery_charging: Option<bool>,
     pub battery_note: String,
+    pub temp_c: Option<f32>,
     pub active_interfaces: Vec<String>,
     pub os_name: String,
 }
@@ -395,16 +397,31 @@ pub fn execute_power_action(action: &str) -> Result<String, String> {
     }
 }
 
+fn shared_system() -> &'static Mutex<System> {
+    static SYS: OnceLock<Mutex<System>> = OnceLock::new();
+    SYS.get_or_init(|| {
+        let mut sys = System::new_all();
+        sys.refresh_cpu_usage();
+        std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
+        sys.refresh_cpu_usage();
+        Mutex::new(sys)
+    })
+}
+
 pub fn sample_system_status() -> SystemStatusSnapshot {
-    let mut sys = System::new_all();
-    sys.refresh_cpu_all();
-    let cpu = sys.global_cpu_usage();
-    let ram_total = sys.total_memory() as f64 / 1_073_741_824.0;
-    let ram_used = sys.used_memory() as f64 / 1_073_741_824.0;
-    let ram_pct = if ram_total > 0.0 {
-        ((ram_used / ram_total) * 100.0) as f32
-    } else {
-        0.0
+    let (cpu, ram_used, ram_total, ram_pct) = {
+        let mut sys = shared_system().lock().unwrap_or_else(|e| e.into_inner());
+        sys.refresh_cpu_usage();
+        sys.refresh_memory();
+        let cpu = sys.global_cpu_usage();
+        let ram_total = sys.total_memory() as f64 / 1_073_741_824.0;
+        let ram_used = sys.used_memory() as f64 / 1_073_741_824.0;
+        let ram_pct = if ram_total > 0.0 {
+            ((ram_used / ram_total) * 100.0) as f32
+        } else {
+            0.0
+        };
+        (cpu, ram_used, ram_total, ram_pct)
     };
 
     let disks = Disks::new_with_refreshed_list();
@@ -425,6 +442,16 @@ pub fn sample_system_status() -> SystemStatusSnapshot {
 
     let (battery_pct, battery_charging, battery_note) = read_battery();
 
+    let temp_c = {
+        let components = Components::new_with_refreshed_list();
+        components
+            .iter()
+            .filter_map(|c| c.temperature())
+            .filter(|t| t.is_finite() && *t > 0.0 && *t < 130.0)
+            .reduce(f32::max)
+            .map(|t| (t * 10.0).round() / 10.0)
+    };
+
     SystemStatusSnapshot {
         sampled_at: Utc::now().to_rfc3339(),
         cpu_usage_pct: (cpu * 10.0).round() / 10.0,
@@ -436,6 +463,7 @@ pub fn sample_system_status() -> SystemStatusSnapshot {
         battery_pct,
         battery_charging,
         battery_note,
+        temp_c,
         active_interfaces,
         os_name: System::long_os_version().unwrap_or_else(|| std::env::consts::OS.to_string()),
     }
@@ -870,6 +898,131 @@ fn sanitize_screenshot_stem(raw: Option<&str>) -> String {
     }
 }
 
+#[cfg(windows)]
+fn capture_region_bgra(x: i32, y: i32, w: i32, h: i32) -> Result<(u32, u32, Vec<u8>), String> {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Graphics::Gdi::{
+        BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
+        GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+        SRCCOPY,
+    };
+
+    let w = w.max(1);
+    let h = h.max(1);
+    unsafe {
+        let screen_dc = GetDC(null_mut());
+        if screen_dc.is_null() {
+            return Err("Could not acquire screen device context.".into());
+        }
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        if mem_dc.is_null() {
+            ReleaseDC(null_mut(), screen_dc);
+            return Err("Could not create memory device context.".into());
+        }
+        let bmp = CreateCompatibleBitmap(screen_dc, w, h);
+        if bmp.is_null() {
+            DeleteDC(mem_dc);
+            ReleaseDC(null_mut(), screen_dc);
+            return Err("Could not create screenshot bitmap.".into());
+        }
+        let old = SelectObject(mem_dc, bmp);
+        let ok = BitBlt(mem_dc, 0, 0, w, h, screen_dc, x, y, SRCCOPY);
+        let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut bmi: BITMAPINFO = std::mem::zeroed();
+        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = w;
+        bmi.bmiHeader.biHeight = -h; // Top-down rows.
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        let copied = if ok != 0 {
+            GetDIBits(
+                mem_dc,
+                bmp,
+                0,
+                h as u32,
+                buf.as_mut_ptr() as *mut _,
+                &mut bmi,
+                DIB_RGB_COLORS,
+            )
+        } else {
+            0
+        };
+        SelectObject(mem_dc, old);
+        DeleteObject(bmp);
+        DeleteDC(mem_dc);
+        ReleaseDC(null_mut(), screen_dc);
+        if ok == 0 || copied == 0 {
+            return Err("Windows screen capture failed (display may be locked).".into());
+        }
+        Ok((w as u32, h as u32, buf))
+    }
+}
+
+#[cfg(any(windows, test))]
+fn downscale_bgra_to_rgb(bgra: &[u8], src_w: u32, src_h: u32, max_width: u32) -> (u32, u32, Vec<u8>) {
+    let sw = src_w.max(1);
+    let sh = src_h.max(1);
+    let (dst_w, dst_h) = if max_width > 0 && sw > max_width {
+        let dh = ((sh as f64) * (max_width as f64 / sw as f64)).round().max(1.0) as u32;
+        (max_width, dh)
+    } else {
+        (sw, sh)
+    };
+    let mut rgb = Vec::with_capacity((dst_w as usize) * (dst_h as usize) * 3);
+    if dst_w == sw && dst_h == sh {
+        #[allow(clippy::chunks_exact_to_as_chunks)]
+        for px in bgra.chunks_exact(4) {
+            rgb.push(px[2]);
+            rgb.push(px[1]);
+            rgb.push(px[0]);
+        }
+        return (dst_w, dst_h, rgb);
+    }
+    for dy in 0..dst_h {
+        let sy = ((dy as u64 * sh as u64) / dst_h as u64).min(sh as u64 - 1) as usize;
+        for dx in 0..dst_w {
+            let sx = ((dx as u64 * sw as u64) / dst_w as u64).min(sw as u64 - 1) as usize;
+            let idx = (sy * sw as usize + sx) * 4;
+            rgb.push(bgra[idx + 2]);
+            rgb.push(bgra[idx + 1]);
+            rgb.push(bgra[idx]);
+        }
+    }
+    (dst_w, dst_h, rgb)
+}
+
+/// Captures the full primary monitor (or virtual desktop spanning all monitors) as compressed JPEG bytes.
+pub fn capture_screen_jpeg_bytes(
+    max_width: u32,
+    quality: u8,
+    all_monitors: bool,
+) -> Result<(Vec<u8>, u32, u32, i32, i32), String> {
+    #[cfg(windows)]
+    {
+        let m = get_screen_metrics();
+        let (ox, oy, w, h) = if all_monitors {
+            (m.virtual_x, m.virtual_y, m.virtual_width, m.virtual_height)
+        } else {
+            (0, 0, m.primary_width, m.primary_height)
+        };
+        let (sw, sh, bgra) = capture_region_bgra(ox, oy, w, h)?;
+        let (dw, dh, rgb) = downscale_bgra_to_rgb(&bgra, sw, sh, max_width);
+        let mut out = Vec::with_capacity(64 * 1024);
+        let mut encoder =
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality.clamp(30, 95));
+        encoder
+            .encode(&rgb, dw, dh, image::ExtendedColorType::Rgb8)
+            .map_err(|e| format!("JPEG encode failed: {e}"))?;
+        Ok((out, dw, dh, ox, oy))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (max_width, quality, all_monitors);
+        Err("Native full-screen capture requires Windows.".into())
+    }
+}
+
 /// Captures the primary display directly to a PNG file using native Win32 GDI + pure-Rust PNG.
 pub fn capture_primary_screen_png(
     out_dir: &std::path::Path,
@@ -879,12 +1032,6 @@ pub fn capture_primary_screen_png(
     {
         use std::fs::{self, File};
         use std::io::BufWriter;
-        use std::ptr::null_mut;
-        use windows_sys::Win32::Graphics::Gdi::{
-            BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
-            GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-            DIB_RGB_COLORS, SRCCOPY,
-        };
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN,
         };
@@ -892,57 +1039,13 @@ pub fn capture_primary_screen_png(
         fs::create_dir_all(out_dir).map_err(|e| format!("Could not create screenshot folder: {e}"))?;
         let out_path = out_dir.join(format!("{}.png", sanitize_screenshot_stem(filename)));
 
-        let (width, height, mut pixels) = unsafe {
-            let w = GetSystemMetrics(SM_CXSCREEN).max(1);
-            let h = GetSystemMetrics(SM_CYSCREEN).max(1);
-            let screen_dc = GetDC(null_mut());
-            if screen_dc.is_null() {
-                return Err("Could not acquire screen device context.".into());
-            }
-            let mem_dc = CreateCompatibleDC(screen_dc);
-            if mem_dc.is_null() {
-                ReleaseDC(null_mut(), screen_dc);
-                return Err("Could not create memory device context.".into());
-            }
-            let bmp = CreateCompatibleBitmap(screen_dc, w, h);
-            if bmp.is_null() {
-                DeleteDC(mem_dc);
-                ReleaseDC(null_mut(), screen_dc);
-                return Err("Could not create screenshot bitmap.".into());
-            }
-            let old = SelectObject(mem_dc, bmp);
-            let ok = BitBlt(mem_dc, 0, 0, w, h, screen_dc, 0, 0, SRCCOPY);
-            let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
-            let mut bmi: BITMAPINFO = std::mem::zeroed();
-            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-            bmi.bmiHeader.biWidth = w;
-            bmi.bmiHeader.biHeight = -h; // Top-down rows.
-            bmi.bmiHeader.biPlanes = 1;
-            bmi.bmiHeader.biBitCount = 32;
-            bmi.bmiHeader.biCompression = BI_RGB;
-            let copied = if ok != 0 {
-                GetDIBits(
-                    mem_dc,
-                    bmp,
-                    0,
-                    h as u32,
-                    buf.as_mut_ptr() as *mut _,
-                    &mut bmi,
-                    DIB_RGB_COLORS,
-                )
-            } else {
-                0
-            };
-            SelectObject(mem_dc, old);
-            DeleteObject(bmp);
-            DeleteDC(mem_dc);
-            ReleaseDC(null_mut(), screen_dc);
-            if ok == 0 || copied == 0 {
-                return Err("Windows screen capture failed (display may be locked).".into());
-            }
-            (w as u32, h as u32, buf)
+        let (w, h) = unsafe {
+            (
+                GetSystemMetrics(SM_CXSCREEN).max(1),
+                GetSystemMetrics(SM_CYSCREEN).max(1),
+            )
         };
-
+        let (width, height, mut pixels) = capture_region_bgra(0, 0, w, h)?;
         for i in (0..pixels.len()).step_by(4) {
             pixels.swap(i, i + 2); // BGRA -> RGBA
             pixels[i + 3] = 255;
@@ -1045,5 +1148,17 @@ mod tests {
         assert_eq!(sanitize_screenshot_stem(Some("../evil:name!.png")), "evilname");
         assert!(sanitize_screenshot_stem(None).starts_with("screenshot_"));
         assert!(sanitize_screenshot_stem(Some("   ")).starts_with("screenshot_"));
+    }
+
+    #[test]
+    fn downscale_converts_bgra_to_rgb_and_preserves_aspect() {
+        let mut bgra = Vec::with_capacity(4 * 2 * 4);
+        for _ in 0..8 {
+            bgra.extend_from_slice(&[10, 20, 30, 255]); // B, G, R, A
+        }
+        let (w, h, rgb) = downscale_bgra_to_rgb(&bgra, 4, 2, 2);
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(rgb.len(), 6);
+        assert_eq!(&rgb[0..3], &[30, 20, 10]); // R, G, B
     }
 }

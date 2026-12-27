@@ -10,6 +10,7 @@ serde_json.workspace = true
 sysinfo.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+image.workspace = true
 png.workspace = true
 windows-sys.workspace = true
 windows = { version = "0.62", features = ["Data_Xml_Dom", "UI_Notifications"] }

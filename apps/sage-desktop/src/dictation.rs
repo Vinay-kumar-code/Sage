@@ -22,15 +22,17 @@ pub struct Session {
     pub cancel: CancellationToken,
 }
 
-fn status(app: &AppHandle, state: &AppState, phase: &str, preview: &str, message: &str) {
+fn status(app: &AppHandle, state: &AppState, mode: &str, phase: &str, preview: &str, message: &str) {
     let value = DictationStatus {
         phase: phase.into(),
+        mode: mode.into(),
         preview: preview.into(),
         message: message.into(),
     };
     *state.dictation_status.lock().unwrap() = value.clone();
     let _ = app.emit_to("main", "sage:dictation", &value);
-    let _ = app.emit_to("compact", "sage:dictation", &value);
+    let _ = app.emit_to("compact-dictation", "sage:dictation", &value);
+    let _ = app.emit_to("compact-translate", "sage:dictation", &value);
 }
 
 fn emit_chime(app: &AppHandle, enabled: bool, kind: &str) {
@@ -123,6 +125,11 @@ pub fn toggle_mode(
         None => !effective_voice.translate_to.trim().is_empty(),
     };
     let target_lang = translate_mode.then(|| effective_voice.translate_to.trim().to_string());
+    let bar_mode = if translate_mode {
+        "translate"
+    } else {
+        "dictation"
+    };
     let mode_label = if translate_mode {
         "translate"
     } else if effective_voice.verbatim {
@@ -152,6 +159,7 @@ pub fn toggle_mode(
     status(
         &app,
         &state,
+        bar_mode,
         "connecting",
         "",
         if translate_mode {
@@ -161,12 +169,12 @@ pub fn toggle_mode(
         },
     );
     tauri::async_runtime::spawn(async move {
-        let _ = crate::pills::open_compact_window(&app, false);
+        let _ = crate::pills::open_compact_bar(&app, bar_mode, false);
         let started_at = Instant::now();
         let result = tokio::select! {
             biased;
             _ = cancel.cancelled() => Err("Dictation cancelled".to_string()),
-            res = record(&app, &state, &key, &effective_voice, rx, finish) => res,
+            res = record(&app, &state, bar_mode, &key, &effective_voice, rx, finish) => res,
         };
         let duration_ms = started_at.elapsed().as_millis() as u64;
         let mut slot = state.dictation.lock().unwrap();
@@ -203,6 +211,7 @@ pub fn toggle_mode(
                 status(
                     &app,
                     &state,
+                    bar_mode,
                     "done",
                     &text,
                     if inserted {
@@ -210,17 +219,17 @@ pub fn toggle_mode(
                     } else if copied {
                         "Copied to clipboard"
                     } else {
-                        "Ready to copy in Chat"
+                        "Saved to history"
                     },
                 );
             }
             Err(e) => {
                 emit_chime(&app, chimes, "dict_error");
-                status(&app, &state, "error", "", &e);
+                status(&app, &state, bar_mode, "error", "", &e);
             }
             _ => {
                 emit_chime(&app, chimes, "dict_stop");
-                status(&app, &state, "idle", "", "Cancelled");
+                status(&app, &state, bar_mode, "idle", "", "Cancelled");
             }
         }
         *slot = None;
@@ -235,6 +244,7 @@ pub fn toggle_mode(
 async fn record(
     app: &AppHandle,
     state: &AppState,
+    bar_mode: &str,
     key: &str,
     voice: &sage_core::VoiceSettings,
     mut rx: mpsc::Receiver<String>,
@@ -257,6 +267,7 @@ async fn record(
     status(
         app,
         state,
+        bar_mode,
         "listening",
         "",
         if translate {
@@ -275,7 +286,7 @@ async fn record(
                 finishing = true;
                 if !gate.heard() { return Err("No speech detected".into()) }
                 emit_chime(app, voice.chime_enabled, "dict_stop");
-                status(app, state, "processing", &preview, "Finishing…");
+                status(app, state, bar_mode, "processing", &preview, "Finishing…");
                 tail = if translate { 11 } else { 1 };
                 deadline = Instant::now() + Duration::from_millis(if translate { 7100 } else { 2500 });
                 continue;
@@ -315,6 +326,7 @@ async fn record(
                     status(
                         app,
                         state,
+                        bar_mode,
                         if finishing { "processing" } else { "listening" },
                         &preview,
                         if translate { "Translating" } else { "Dictating" },

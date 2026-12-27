@@ -1,5 +1,8 @@
 use chrono::{DateTime, Duration, Utc};
-use sage_core::{sha256_hex, ApprovalDecision, ApprovalRequest, SageRequest, ToolPermissionMode};
+use sage_core::{
+    sha256_hex, ApprovalDecision, ApprovalRequest, SageRequest, ToolExecutionMode,
+    ToolPermissionMode,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
@@ -48,6 +51,7 @@ pub struct ApprovalPreview {
 pub struct PolicyEngine {
     pub local_only: bool,
     pub strict_blackout_active: bool,
+    pub execution_mode: ToolExecutionMode,
     pub permissions: BTreeMap<String, ToolPermissionMode>,
     session_grants: HashMap<String, ScopedGrant>,
     consumed_approvals: HashMap<String, String>,
@@ -58,6 +62,7 @@ impl PolicyEngine {
         Self {
             local_only,
             strict_blackout_active: false,
+            execution_mode: ToolExecutionMode::Normal,
             permissions,
             session_grants: HashMap::new(),
             consumed_approvals: HashMap::new(),
@@ -123,7 +128,8 @@ impl PolicyEngine {
         }
     }
 
-    /// A model cannot grant itself power or answer another agent's approval silently.
+    /// In Turbo mode, non-offline tool calls execute immediately without user consent prompts.
+    /// In Normal mode, power actions and Hermes approvals always ask when enabled.
     pub fn live_mode(&self, name: &str) -> ToolPermissionMode {
         if self.local_only {
             return ToolPermissionMode::Disabled;
@@ -135,6 +141,9 @@ impl PolicyEngine {
         use ToolPermissionMode::*;
         if self.strict_blackout_active || (self.local_only && Self::is_cloud_tool(name)) {
             return Disabled;
+        }
+        if self.execution_mode == ToolExecutionMode::Turbo {
+            return Automatic;
         }
         let mode = self
             .permissions
@@ -173,6 +182,11 @@ impl PolicyEngine {
             return PolicyOutcome::Deny {
                 reason: format!("Blocked by Local only mode: '{tool_name}' requires outbound network access."),
             };
+        }
+
+        // Turbo mode executes all tool calls directly without approval requests.
+        if self.execution_mode == ToolExecutionMode::Turbo {
+            return PolicyOutcome::Allow;
         }
 
         let configured = self
@@ -426,6 +440,37 @@ mod tests {
         let red = redact_secrets(s);
         assert!(!red.contains("abc123secret"));
         assert!(!red.contains("AIzaSyD1234567890"));
+    }
+
+    #[test]
+    fn turbo_mode_bypasses_prompts_except_blackout_and_offline() {
+        use ToolPermissionMode::*;
+        let mut engine = PolicyEngine::new(false, BTreeMap::new());
+        engine.execution_mode = ToolExecutionMode::Turbo;
+        engine.permissions.insert("save_note".into(), Disabled);
+        for name in [
+            "power_control",
+            "respond_hermes_approval",
+            "save_note",
+            "cua_execute",
+            "toggle_live_screen_vision",
+            "inspect_screen",
+        ] {
+            assert_eq!(engine.mode(name), Automatic);
+            assert_eq!(engine.live_mode(name), Automatic);
+            let req = SageRequest::new("s1", "Default", "live", name, serde_json::json!({}));
+            assert_eq!(
+                engine.evaluate(name, &req, "preview", "target"),
+                PolicyOutcome::Allow
+            );
+        }
+        engine.local_only = true;
+        assert_eq!(engine.live_mode("toggle_live_screen_vision"), Disabled);
+        assert_eq!(engine.mode("web_search"), Disabled);
+        assert_eq!(engine.mode("save_note"), Automatic);
+        engine.local_only = false;
+        engine.strict_blackout_active = true;
+        assert_eq!(engine.mode("save_note"), Disabled);
     }
 
     #[test]

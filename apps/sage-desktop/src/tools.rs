@@ -6,11 +6,12 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tauri::AppHandle;
+use tauri::{AppHandle, Emitter};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 
 #[derive(Clone)]
 pub struct Context {
+    pub session_id: String,
     pub workspace: String,
     pub private: bool,
     pub excluded: Vec<String>,
@@ -37,14 +38,14 @@ pub fn extra(state: &AppState) -> Vec<Value> {
         ),
         declaration(
             "inspect_screen",
-            "Request one fresh image. Wait for the user to select a screen before describing it.",
-            json!({}),
+            "Capture and send one fresh full-screen image immediately to Gemini Live without requiring the user to click a button.",
+            json!({"monitor":{"type":"STRING","enum":["primary","all"]}}),
             &[],
         ),
         declaration(
             "toggle_live_screen_vision",
-            "Start or stop continuous sharing with user-selected source.",
-            json!({"enabled":b}),
+            "Start or stop continuous full-screen live vision sharing immediately without requiring the user to click a button. Captures every 2 seconds with change deduplication.",
+            json!({"enabled":b,"monitor":{"type":"STRING","enum":["primary","all"]}}),
             &["enabled"],
         ),
         declaration(
@@ -263,10 +264,15 @@ pub fn chat_action(intent: &sage_core::LocalIntent) -> Option<&'static str> {
 pub async fn authorize_chat(
     app: &AppHandle,
     state: &AppState,
+    session_id: &str,
+    private_mode: bool,
     name: &str,
     preview: &str,
 ) -> Result<(), String> {
-    let mode = state.policy.lock().unwrap().mode(name);
+    let (mode, exec_mode) = {
+        let p = state.policy.lock().unwrap();
+        (p.mode(name), p.execution_mode)
+    };
     let start = Instant::now();
     let token = state.cancel_token.lock().unwrap().clone();
     let mut decision = match mode {
@@ -278,23 +284,37 @@ pub async fn authorize_chat(
     if token.is_cancelled() || state.policy.lock().unwrap().mode(name) != mode {
         decision = Err("Request cancelled because permissions changed or Sage was stopped.".into());
     }
-    let _ = state.store.append_audit(&AuditEntry {
-        id: sage_core::new_id("aud"),
-        timestamp: Utc::now(),
-        source: "chat".into(),
-        action: name.into(),
-        decision: format!("{mode:?}"),
-        duration_ms: start.elapsed().as_millis() as u64,
-        status: if decision.is_err() {
-            "blocked"
-        } else if mode == Mode::Ask && name == "save_note" {
-            "pending"
-        } else {
-            "allowed"
-        }
-        .into(),
-        summary: format!("Chat permission for {name}"),
-    });
+    let decision_label = if exec_mode == sage_core::ToolExecutionMode::Turbo && mode == Mode::Automatic {
+        "Turbo (auto)".to_string()
+    } else {
+        format!("{mode:?}")
+    };
+    let safe_preview: String = sage_policy::redact_secrets(preview)
+        .chars()
+        .take(240)
+        .collect();
+    state.record_audit(
+        AuditEntry {
+            id: sage_core::new_id("aud"),
+            session_id: Some(session_id.to_string()),
+            timestamp: Utc::now(),
+            source: "chat".into(),
+            action: name.into(),
+            decision: decision_label,
+            duration_ms: start.elapsed().as_millis() as u64,
+            status: if decision.is_err() {
+                "blocked"
+            } else if mode == Mode::Ask && name == "save_note" {
+                "pending"
+            } else {
+                "allowed"
+            }
+            .into(),
+            summary: format!("Input: {safe_preview}"),
+        },
+        private_mode,
+    );
+    let _ = app.emit_to("main", "sage:audit-changed", session_id);
     decision
 }
 
@@ -334,7 +354,10 @@ pub async fn execute(
     args: &Value,
 ) -> (Value, String) {
     let start = Instant::now();
-    let mode = state.policy.lock().unwrap().live_mode(name);
+    let (mode, exec_mode) = {
+        let p = state.policy.lock().unwrap();
+        (p.live_mode(name), p.execution_mode)
+    };
     let result = async {
         if mode == Mode::Disabled {
             return Err("Tool disabled.".into());
@@ -368,21 +391,39 @@ pub async fn execute(
     }
     .await;
     let (output, summary) = result.unwrap_or_else(|e: String| (json!({"error":e}), e));
-    let _ = state.store.append_audit(&AuditEntry {
-        id: sage_core::new_id("audit"),
-        timestamp: Utc::now(),
-        source: "live".into(),
-        action: name.into(),
-        decision: format!("{mode:?}"),
-        duration_ms: start.elapsed().as_millis() as u64,
-        status: if output.get("error").is_some() {
-            "blocked_or_failed"
-        } else {
-            "ok"
-        }
-        .into(),
-        summary: format!("Live tool {name}"),
-    });
+    let decision_label = if exec_mode == sage_core::ToolExecutionMode::Turbo && mode == Mode::Automatic {
+        "Turbo (auto)".to_string()
+    } else {
+        format!("{mode:?}")
+    };
+    let safe_args: String = sage_policy::redact_secrets(&args.to_string())
+        .chars()
+        .take(220)
+        .collect();
+    let safe_summary: String = sage_policy::redact_secrets(&summary)
+        .chars()
+        .take(200)
+        .collect();
+    state.record_audit(
+        AuditEntry {
+            id: sage_core::new_id("audit"),
+            session_id: Some(ctx.session_id.clone()),
+            timestamp: Utc::now(),
+            source: "live".into(),
+            action: name.into(),
+            decision: decision_label,
+            duration_ms: start.elapsed().as_millis() as u64,
+            status: if output.get("error").is_some() {
+                "blocked_or_failed"
+            } else {
+                "ok"
+            }
+            .into(),
+            summary: format!("{safe_summary} | args: {safe_args}"),
+        },
+        ctx.private,
+    );
+    let _ = tauri::Emitter::emit_to(app, "main", "sage:audit-changed", &ctx.session_id);
     (output, summary)
 }
 
@@ -408,16 +449,26 @@ async fn dispatch(
             sage_tools::validate_power_action(action)?;
             json!(sage_windows::execute_power_action(action)?)
         }
-        "inspect_screen" | "toggle_live_screen_vision" => {
-            let action = if name == "inspect_screen" {
-                "once"
-            } else if args["enabled"] == true {
-                "start"
+        "inspect_screen" => {
+            let all_monitors = arg("monitor").eq_ignore_ascii_case("all");
+            crate::vision::capture_and_send_once(app, state, all_monitors).await?
+        }
+        "toggle_live_screen_vision" => {
+            let enabled = args["enabled"] == true;
+            if enabled {
+                let all_monitors = arg("monitor").eq_ignore_ascii_case("all");
+                crate::vision::start_native_screen_share(app, state, all_monitors).await?
             } else {
-                "stop"
-            };
-            crate::tray::request_vision(app, action);
-            json!({"requested":action,"note":"The user selects the source. Do not claim to see a frame until it arrives."})
+                crate::vision::stop_native_screen_share(state);
+                {
+                    let mut share = state.share.lock().unwrap();
+                    let mut q = state.frame_queue.lock().unwrap();
+                    share.stop("tool_stopped", &mut q);
+                }
+                crate::tray::refresh_tray_menu(app, state);
+                let _ = tauri::Emitter::emit(app, "sage:state-changed", ());
+                json!({"ok": true, "mode": "none", "note": "Live full-screen sharing stopped."})
+            }
         }
         "recall_memories" => json!(state
             .store

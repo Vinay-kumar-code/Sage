@@ -1,7 +1,9 @@
 export type ThemeMode = 'dark' | 'light' | 'high_contrast';
 export type ControlMode = 'default' | 'observe' | 'guide' | 'execute';
 export type ProviderRoute = 'gemini_live';
+export type ToolExecutionMode = 'normal' | 'turbo';
 export type ToolPermissionMode = 'automatic' | 'ask' | 'disabled';
+export type CompactBarMode = 'ai' | 'dictation' | 'translate';
 
 export interface ThemePalette {
   version: number;
@@ -25,6 +27,8 @@ export interface ShortcutBindings {
   emergencyStop: string;
   dictation: string;
   translateDictation: string;
+  dictationBar: string;
+  translateBar: string;
 }
 
 export interface DictationRecord {
@@ -56,8 +60,33 @@ export interface AppearanceSettings {
 
 export interface DictationStatus {
   phase: string;
+  mode: string;
   preview: string;
   message: string;
+}
+
+export interface SystemToast {
+  id: string;
+  severity: 'warning' | 'info' | 'error' | string;
+  category: string;
+  title: string;
+  message: string;
+  metricLabel: string | null;
+  createdAtMs: number;
+  expiresAtMs: number;
+  durationMs: number;
+}
+
+export interface AuditEntry {
+  id: string;
+  sessionId: string | null;
+  timestamp: string;
+  source: string;
+  action: string;
+  decision: string;
+  durationMs: number;
+  status: string;
+  summary: string;
 }
 
 export interface VoiceSettings {
@@ -130,6 +159,7 @@ export interface FocusSettings {
   batteryFullPct: number;
   highRamPct: number;
   highCpuPct: number;
+  highTempC: number;
   quietHoursEnabled: boolean;
   quietHoursStart: string;
   quietHoursEnd: string;
@@ -148,6 +178,7 @@ export interface AppSettings {
   outputDir: string;
   approvedFolders: string[];
   siteAliases: Record<string, string>;
+  toolExecutionMode: ToolExecutionMode;
   toolPermissions: Record<string, ToolPermissionMode>;
   memoryLimit: number;
   auditRetentionDays: number;
@@ -432,6 +463,7 @@ export interface SystemStatusSnapshot {
   batteryPct: number | null;
   batteryCharging: boolean | null;
   batteryNote: string;
+  tempC: number | null;
   activeInterfaces: string[];
   osName: string;
 }

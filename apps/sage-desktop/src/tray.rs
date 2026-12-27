@@ -1,5 +1,5 @@
 use crate::live;
-use crate::pills::{open_compact_window, sync_timer_pills_async};
+use crate::pills::{open_compact_bar, sync_timer_pills_async, toggle_compact_bar};
 use crate::state::AppState;
 use sage_focus::{EyeCarePhase, TimerKind, TimerState};
 use std::sync::Arc;
@@ -29,9 +29,10 @@ pub fn tray_menu_signature(state: &Arc<AppState>) -> String {
     let live_active = state.live.lock().expect("live lock").is_some();
     let muted = state.audio.lock().expect("audio lock").muted;
     let sharing = state.share.lock().expect("share lock").active;
+    let tool_mode = state.settings.lock().unwrap().tool_execution_mode;
 
     let mut sig = format!(
-        "l={live_active}|m={muted}|s={sharing}|ph={}|ec={}:{:?}:{}",
+        "l={live_active}|m={muted}|s={sharing}|tm={tool_mode:?}|ph={}|ec={}:{:?}:{}",
         snap.pills_hidden, snap.eye_care.enabled, snap.eye_care.phase, snap.eye_care.pill_hidden
     );
     sig.push_str(&format!(
@@ -53,11 +54,28 @@ fn build_tray_menu(app: &AppHandle, state: &Arc<AppState>) -> tauri::Result<Menu
     let muted = state.audio.lock().expect("audio lock").muted;
     let sharing = state.share.lock().expect("share lock").active;
 
-    let sc = state.settings.lock().unwrap().shortcuts.clone();
-    let show_item = MenuItemBuilder::with_id("show", "Open Chat").build(app)?;
-    let compact_item =
-        MenuItemBuilder::with_id("compact", format!("Show / Hide Bar ({})", sc.summon))
+    let settings_snapshot = state.settings.lock().unwrap().clone();
+    let sc = settings_snapshot.shortcuts;
+    let tool_mode = settings_snapshot.tool_execution_mode;
+    let show_item = MenuItemBuilder::with_id("show", "Open Sage (History & Tool Calls)").build(app)?;
+    let ai_bar_item =
+        MenuItemBuilder::with_id("bar_ai", format!("Show / Hide AI Bar ({})", sc.summon))
             .build(app)?;
+    let dict_bar_item =
+        MenuItemBuilder::with_id("bar_dictation", format!("Show / Hide Dictation Bar ({})", sc.dictation_bar))
+            .build(app)?;
+    let trans_bar_item =
+        MenuItemBuilder::with_id("bar_translate", format!("Show / Hide Translate Bar ({})", sc.translate_bar))
+            .build(app)?;
+    let tool_mode_item = MenuItemBuilder::with_id(
+        "toggle_tool_mode",
+        if tool_mode == sage_core::ToolExecutionMode::Turbo {
+            "Tool Mode: TURBO (Switch to Normal)"
+        } else {
+            "Tool Mode: Normal (Switch to Turbo)"
+        },
+    )
+    .build(app)?;
     let dictating = state.dictation.lock().unwrap().is_some();
     let dictate_item = MenuItemBuilder::with_id(
         "dictation",
@@ -83,9 +101,9 @@ fn build_tray_menu(app: &AppHandle, state: &Arc<AppState>) -> tauri::Result<Menu
     let vision_item = MenuItemBuilder::with_id(
         "vision",
         if sharing {
-            "Stop Live Vision"
+            "Stop Full-Screen Share"
         } else {
-            "Start Live Vision…"
+            "Start Full-Screen Share"
         },
     )
     .enabled(!dictating)
@@ -271,8 +289,10 @@ fn build_tray_menu(app: &AppHandle, state: &Arc<AppState>) -> tauri::Result<Menu
         .build()?;
 
     let root = MenuBuilder::new(app)
-        .item(&show_item)
-        .item(&compact_item)
+        .item(&ai_bar_item)
+        .item(&dict_bar_item)
+        .item(&trans_bar_item)
+        .separator()
         .item(&voice_item)
         .item(&dictate_item)
         .item(&translate_item)
@@ -280,18 +300,23 @@ fn build_tray_menu(app: &AppHandle, state: &Arc<AppState>) -> tauri::Result<Menu
         .item(&screenshot_item)
         .item(&mute_item)
         .separator()
+        .item(&tool_mode_item)
+        .separator()
         .item(&timers_submenu)
         .separator();
 
     let stop_ctrl = MenuItemBuilder::with_id("stop_control", "Stop Control (Emergency Stop)").build(app)?;
     let widgets_item = MenuItemBuilder::with_id("widgets", "Widgets").build(app)?;
     let unlock_item = MenuItemBuilder::with_id("unlock_panels", "Unlock Panels").build(app)?;
+    let connections_item = MenuItemBuilder::with_id("connections", "Connections & MCP").build(app)?;
     let settings_item = MenuItemBuilder::with_id("settings", "Settings").build(app)?;
     let quit_item = MenuItemBuilder::with_id("quit", "Quit Sage").build(app)?;
 
     root.item(&stop_ctrl)
+        .item(&show_item)
         .item(&widgets_item)
         .item(&unlock_item)
+        .item(&connections_item)
         .item(&settings_item)
         .separator()
         .item(&quit_item)
@@ -386,44 +411,93 @@ pub fn update_tray_tooltip(app: &AppHandle, state: &Arc<AppState>) {
     let _ = tray.set_tooltip(Some(parts.join(" · ")));
 }
 
-pub fn toggle_bar(app: &AppHandle) {
-    if let Some(w) = app.get_webview_window("compact") {
-        if w.is_visible().unwrap_or(false) {
-            let _ = w.hide();
-            return;
+pub fn toggle_bar(app: &AppHandle, mode: &str) {
+    toggle_compact_bar(app, mode);
+}
+
+pub fn toggle_native_vision(app: &AppHandle, state: &Arc<AppState>, action: &str) {
+    let is_sharing = state.share.lock().unwrap().active;
+    let should_stop = action == "stop" || (action == "toggle" && is_sharing);
+    if should_stop {
+        crate::vision::stop_native_screen_share(state);
+        {
+            let mut share = state.share.lock().unwrap();
+            let mut q = state.frame_queue.lock().unwrap();
+            share.stop("user_stopped", &mut q);
         }
+        refresh_tray_menu(app, state);
+        let _ = app.emit("sage:state-changed", ());
+        return;
     }
     let app = app.clone();
+    let state = Arc::clone(state);
     tauri::async_runtime::spawn(async move {
-        let _ = open_compact_window(&app, false);
+        if state.live.lock().unwrap().is_none() {
+            let s = state.settings.lock().unwrap().clone();
+            let sid = state.active_session_id.lock().unwrap().clone();
+            if let Err(e) = live::start_live_session(
+                app.clone(),
+                Arc::clone(&state),
+                Some(sid),
+                s.active_workspace,
+                false,
+                vec![],
+            )
+            .await
+            {
+                crate::notifications::push_toast(
+                    &app,
+                    &state,
+                    "error",
+                    "screen_share",
+                    "Screen Share",
+                    &e,
+                    None,
+                );
+                return;
+            }
+            let _ = open_compact_bar(&app, "ai", false);
+        }
+        if let Err(e) = crate::vision::start_native_screen_share(&app, &state, false).await {
+            crate::notifications::push_toast(
+                &app,
+                &state,
+                "error",
+                "screen_share",
+                "Screen Share",
+                &e,
+                None,
+            );
+        }
     });
 }
-pub fn request_vision(app: &AppHandle, action: &str) {
-    if action != "stop" {
-        if let Some(w) = app.get_webview_window("main") {
-            let _ = w.show();
-            let _ = w.unminimize();
-            let _ = w.set_focus();
-        }
-    }
-    let _ = app.emit_to("main", "sage:vision", action);
-}
+
 pub fn dictate(app: &AppHandle, state: &Arc<AppState>) {
     if let Err(message) = crate::dictation::toggle_mode(app, state, Some(false)) {
-        if let Some(w) = app.get_webview_window("main") {
-            let _ = w.show();
-            let _ = w.unminimize();
-        }
+        crate::notifications::push_toast(
+            app,
+            state,
+            "error",
+            "dictation",
+            "Sage Dictation",
+            &message,
+            None,
+        );
         let _ = app.emit_to("main", "sage:notice", message);
     }
 }
 
 pub fn translate(app: &AppHandle, state: &Arc<AppState>) {
     if let Err(message) = crate::dictation::toggle_mode(app, state, Some(true)) {
-        if let Some(w) = app.get_webview_window("main") {
-            let _ = w.show();
-            let _ = w.unminimize();
-        }
+        crate::notifications::push_toast(
+            app,
+            state,
+            "error",
+            "translate",
+            "Sage Translate",
+            &message,
+            None,
+        );
         let _ = app.emit_to("main", "sage:notice", message);
     }
 }
@@ -439,7 +513,7 @@ pub fn trigger_voice_toggle(app: &AppHandle, state: &Arc<AppState>) {
     } else {
         let handle = app.clone();
         tauri::async_runtime::spawn(async move {
-            let _ = open_compact_window(&handle, false);
+            let _ = open_compact_bar(&handle, "ai", false);
         });
         let _ = app.emit("sage:toggle-live", "start");
     }
@@ -489,25 +563,69 @@ fn handle_tray_menu_event(app: &AppHandle, id: &str) {
                 let _ = win.set_focus();
             }
         }
-        "compact" => toggle_bar(app),
+        "bar_ai" => toggle_bar(app, "ai"),
+        "bar_dictation" => toggle_bar(app, "dictation"),
+        "bar_translate" => toggle_bar(app, "translate"),
+        "toggle_tool_mode" => {
+            let next = {
+                let mut s = state.settings.lock().unwrap();
+                let target = if s.tool_execution_mode == sage_core::ToolExecutionMode::Turbo {
+                    sage_core::ToolExecutionMode::Normal
+                } else {
+                    sage_core::ToolExecutionMode::Turbo
+                };
+                s.tool_execution_mode = target;
+                let _ = state.store.save_settings(&s);
+                target
+            };
+            state.policy.lock().unwrap().execution_mode = next;
+            let (sev, label) = if next == sage_core::ToolExecutionMode::Turbo {
+                ("warning", "TURBO mode active: tool calls run immediately without prompts.")
+            } else {
+                ("info", "Normal mode active: sensitive tool calls ask for consent.")
+            };
+            crate::notifications::push_toast(
+                app,
+                &state,
+                sev,
+                "tool_mode",
+                "Tool Mode",
+                label,
+                Some(if next == sage_core::ToolExecutionMode::Turbo { "TURBO".into() } else { "NORMAL".into() }),
+            );
+            let _ = app.emit("sage:state-changed", ());
+            refresh_tray_menu(app, &state);
+        }
         "dictation" => dictate(app, &state),
         "translate" => translate(app, &state),
         "screenshot" => {
             let dir = crate::tools::resolved_output_dir(&state).join("Screenshots");
-            let msg = match sage_windows::capture_primary_screen_png(&dir, None) {
-                Ok(v) => format!("Screenshot saved: {}", v["path"].as_str().unwrap_or("")),
-                Err(e) => e,
-            };
-            let _ = app.emit_to("main", "sage:notice", msg);
+            match sage_windows::capture_primary_screen_png(&dir, None) {
+                Ok(v) => {
+                    crate::notifications::push_toast(
+                        app,
+                        &state,
+                        "info",
+                        "screenshot",
+                        "Screenshot Saved",
+                        v["path"].as_str().unwrap_or("Saved to Screenshots"),
+                        None,
+                    );
+                }
+                Err(e) => {
+                    crate::notifications::push_toast(
+                        app,
+                        &state,
+                        "error",
+                        "screenshot",
+                        "Screenshot Failed",
+                        &e,
+                        None,
+                    );
+                }
+            }
         }
-        "vision" => request_vision(
-            app,
-            if state.share.lock().unwrap().active {
-                "stop"
-            } else {
-                "start"
-            },
-        ),
+        "vision" => toggle_native_vision(app, &state, "toggle"),
         "ec_pause" | "ec_skip" => {
             let mut f = state.focus.lock().unwrap();
             let action = if id == "ec_skip" {
@@ -642,7 +760,7 @@ fn handle_tray_menu_event(app: &AppHandle, id: &str) {
             let _ = app.emit("sage:state-changed", ());
             refresh_tray_menu(app, &state);
         }
-        "timers" | "widgets" | "settings" => {
+        "timers" | "widgets" | "connections" | "settings" => {
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.show();
                 let _ = win.unminimize();

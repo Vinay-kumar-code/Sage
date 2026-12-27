@@ -36,6 +36,14 @@ pub enum ProviderRoute {
     GeminiLive,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolExecutionMode {
+    #[default]
+    Normal,
+    Turbo,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolPermissionMode {
@@ -92,6 +100,8 @@ pub struct ShortcutBindings {
     pub emergency_stop: String,
     pub dictation: String,
     pub translate_dictation: String,
+    pub dictation_bar: String,
+    pub translate_bar: String,
 }
 
 impl Default for ShortcutBindings {
@@ -104,6 +114,8 @@ impl Default for ShortcutBindings {
             emergency_stop: "Ctrl+Alt+End".to_string(),
             dictation: "Ctrl+Alt+D".into(),
             translate_dictation: "Ctrl+Alt+T".into(),
+            dictation_bar: "Ctrl+Alt+Shift+D".into(),
+            translate_bar: "Ctrl+Alt+Shift+T".into(),
         }
     }
 }
@@ -235,6 +247,7 @@ pub struct FocusSettings {
     pub battery_full_pct: u8,
     pub high_ram_pct: u8,
     pub high_cpu_pct: u8,
+    pub high_temp_c: u8,
     pub quiet_hours_enabled: bool,
     pub quiet_hours_start: String, // "22:00"
     pub quiet_hours_end: String,   // "07:00"
@@ -257,6 +270,7 @@ impl Default for FocusSettings {
             battery_full_pct: 95,
             high_ram_pct: 90,
             high_cpu_pct: 92,
+            high_temp_c: 88,
             quiet_hours_enabled: false,
             quiet_hours_start: "22:00".to_string(),
             quiet_hours_end: "07:00".to_string(),
@@ -279,6 +293,8 @@ pub struct AppSettings {
     pub output_dir: String,
     pub approved_folders: Vec<String>,
     pub site_aliases: BTreeMap<String, String>,
+    #[serde(default)]
+    pub tool_execution_mode: ToolExecutionMode,
     pub tool_permissions: BTreeMap<String, ToolPermissionMode>,
     #[serde(default = "default_memory_limit")]
     pub memory_limit: usize,
@@ -312,6 +328,7 @@ impl Default for AppSettings {
             output_dir: String::new(),
             approved_folders: Vec::new(),
             site_aliases,
+            tool_execution_mode: ToolExecutionMode::Normal,
             tool_permissions: BTreeMap::new(),
             memory_limit: default_memory_limit(),
             audit_retention_days: 30,
@@ -507,6 +524,8 @@ pub struct MemoryEntry {
 #[serde(rename_all = "camelCase")]
 pub struct AuditEntry {
     pub id: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
     pub timestamp: DateTime<Utc>,
     pub source: String,
     pub action: String,
