@@ -1,32 +1,34 @@
 # Sage
 
-A Windows 11 personal assistant built with Rust, Tauri 2 and Svelte 5. Use the floating bar for voice or dictation, open Chat for transcripts and local commands, and right-click the tray icon for timers and background controls. Closing the main window keeps Sage running. Choose Quit in the tray to exit.
+A Windows 11 personal assistant built with Rust, Tauri 2 and Svelte 5. Use dedicated floating bars for Sage AI, Dictation, and Translate, open Conversations to review transcripts and tool calls, and right-click the tray icon for timers, modes, and background controls. Closing the main window keeps Sage running. Choose Quit in the tray to exit.
 
 ## Quick start
 
 | Default shortcut | Action |
 | --- | --- |
-| `Ctrl+Alt+Space` | Show or hide the compact bar |
-| `Ctrl+Alt+J` | Start voice chat with the bar, or end the active session |
+| `Ctrl+Alt+Space` | Show or hide the Sage AI floating bar |
+| `Ctrl+Alt+Shift+D` | Show or hide the Sage Dictation floating bar |
+| `Ctrl+Alt+Shift+T` | Show or hide the Sage Translate floating bar |
+| `Ctrl+Alt+J` | Start voice chat with the AI bar, or end the active session |
 | `Ctrl+Alt+D` | Start or finish dictation in your current editor |
 | `Ctrl+Alt+T` | Start or finish live translation into your target language (defaults to English) |
-| `Ctrl+Alt+G` | Request the screen picker or stop sharing |
+| `Ctrl+Alt+G` | Toggle zero-click full-screen sharing |
 | `Ctrl+Alt+End` | Stop local voice, dictation, sharing and computer control |
 
-Change the bar, voice, dictation, and translate bindings in **Settings → Keyboard Shortcuts**. Apply the shortcuts and check registration status. Older settings with the original `Alt+J` default migrate on upgrade. Custom voice bindings are preserved.
+Change every bar and action binding in **Settings → Keyboard Shortcuts**. Apply the shortcuts and check registration status. Older settings with the original `Alt+J` default migrate on upgrade. Custom voice bindings are preserved.
 
 **Voice, dictation, and translation** require a Gemini API key in **Connections**. Choose an available Live model for voice. Dictation (`Ctrl+Alt+D`) and translation (`Ctrl+Alt+T`) use dedicated tool-free sessions. Set a target language code such as `en`, `hi`, `te`, or `es` in Settings (blank defaults translation to English). The two model IDs in Settings are editable because account access and model availability vary. Pick a microphone (with a built-in 5-second live level test), spoken language hint, vocabulary, verbatim mode, chimes, clipboard keeping, or silence detection. A silence value of zero means finish manually.
 
 Start dictation or translation with the shortcut in a text field and wait for the listening cue. Keep the same field focused until the pill reports the result. Short single-line transcripts type via Win32 Unicode input; multiline or long transcripts paste via `Ctrl+V` (with automatic clipboard restore when clipboard keeping is off). Every completed transcript is saved locally in **Dictation History** inside Chat (search, stats, WPM, copy, reuse, delete, clear, and JSON export). Sage checks for native password controls, but custom and web fields can share a window handle. Turn off automatic insertion for sensitive work. Audio is sent to Gemini. Dictation and assistant conversations take turns using the microphone.
 
-**Screen sharing** requires a source selected in the Windows picker. One-shot inspection sends a fresh JPEG. Continuous sharing checks for changes every two seconds and skips identical frames. Stop capture from Chat, the compact bar, the tray or the system sharing indicator. Default computer control combines observation, guidance and execution, subject to permissions.
+**Screen sharing** captures full-screen JPEG frames natively via Win32 GDI so Live tools (`inspect_screen` and `toggle_live_screen_vision`) can start sharing without clicking a picker. Continuous sharing checks for changes every two seconds and skips identical frames. Stop capture from the AI bar, Conversations, the tray, or `Ctrl+Alt+G`. Default computer control combines observation, guidance and execution, subject to permissions.
 
 ## Focus and privacy
 
-- **Timers & system health** include countdowns, stopwatch laps, Pomodoro, 20-20-20 eye care, and a 60-second battery/RAM/CPU health monitor with configurable thresholds, cooldowns, and quiet hours. Hide a timer pill to keep it running out of view. Eye care offers pause, resume, reset and skip, with a chime and a native countdown on each display. Press `Esc` to skip a rest.
+- **Timers & system health** include countdowns, stopwatch laps, Pomodoro, dedicated 20-20-20 eye care settings (blank `#000000` black screen or guided caption, strict break lock preventing early Esc/Skip/Close, and optional media pause/mute buttons and keys for pausing video without stopping the break), and a 60-second battery/RAM/CPU/thermal monitor that shows top-right floating alerts with sound and 10-second auto-close. Hide a timer pill to keep it running out of view.
 - **Built-in & Live tools** include offline commands (`/time`, `/status`, `/calc sqrt(144)`, `/timer 10m`, `/stopwatch`, `/pomodoro 25/5`, `/202020`, `/note`, `/help`) plus Live tools for web search, webpage fetch, weather, Wikipedia, clipboard read/write, approved-folder listing/reading, Markdown notes with undo, native PNG screenshots, Gemini image generation, active window & live vision, Win32 CUA control, and local Rust MCP utilities (`world_clock`, `top_processes`, `network_summary`, `unit_convert`, `format_json`). Widgets support interactive lists, text and sandboxed HTML panels.
 - **Memory** is stored locally by workspace. Pin important items and set the number sent when starting voice chat (default 12, maximum 24). Private chats omit memory. Start a new session after changing context. Removing a memory cannot recall data already sent to a provider.
-- **Tool permissions** in Settings apply to assistant requests. Choose Auto, Confirm or Disabled per tool. Windows lock, sleep, restart and shutdown always need local confirmation when enabled. The local audit log retains the latest 500 entries.
+- **Tool execution modes & permissions** in Settings switch between **Normal** (asks consent per tool rule; power actions and Hermes approvals always confirm) and **Turbo** (runs tool calls immediately with zero prompts; Offline mode and active 20-20-20 breaks still apply). The **Tools** drawer in Conversations inspects tool calls scoped to that conversation only. The local audit log retains the latest 500 entries.
 - **Offline mode** blocks cloud voice, dictation, Hermes, web services and remote MCP connections. Only install trusted local tools. A program launched over stdio runs with your Windows account's permissions.
 
 ## Optional services
