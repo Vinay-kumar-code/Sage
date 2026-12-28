@@ -2,7 +2,10 @@
   import type {
     AppSettings,
     DictationStats,
+    FloatingBarSettings,
+    FloatingBarShape,
     FocusSnapshot,
+    RuntimeSnapshot,
     SettingsCoverageReport,
     ThemeMode,
     ThemePalette,
@@ -10,6 +13,7 @@
     WindowsSettingEntry
   } from '../types';
   import { formatDuration, invokeCmd } from '../api';
+  import CompactBar from './CompactBar.svelte';
   type AuditEntry = {timestamp:string; action:string; decision:string; status:string};
   let audit = $state<AuditEntry[]>([]);
   let auditError = $state('');
@@ -131,9 +135,50 @@
   let draftMode: ThemeMode = $state('dark');
   let draftReduced = $state(false);
   let draftFollowWin = $state(false);
+  let defaultBar: FloatingBarSettings = {
+    shape: 'pill',
+    cornerRadius: 999,
+    widthPx: 196,
+    heightPx: 38,
+    opacity: 0.86,
+    blur: 24,
+    showLabels: false,
+    showFeedbackPill: true,
+    feedbackMaxWidth: 340,
+    position: 'top_center',
+    accentTint: true
+  };
+  let draftBar: FloatingBarSettings = $state({ ...defaultBar });
+  let previewBarMode: 'ai' | 'dictation' | 'translate' = $state('dictation');
   let exportMsg = $state('');
   let powerMsg = $state('');
   let activeCat = $state('All');
+
+  const previewRuntime: RuntimeSnapshot = {
+    version: '1.2.0',
+    voiceState: 'listening',
+    controlMode: 'default',
+    liveActive: true,
+    liveModel: null,
+    liveApiVersion: null,
+    sharingActive: false,
+    sharingSource: null,
+    sharingRecipient: null,
+    sharingStartedAt: null,
+    activeWindowTitle: null,
+    activeProcessName: null,
+    lastError: null,
+    emergencyStopped: false,
+    platform: 'windows-x86_64'
+  };
+
+  const shapePresets: { id: FloatingBarShape; label: string; radius: number }[] = [
+    { id: 'pill', label: 'Pill', radius: 999 },
+    { id: 'rounded', label: 'Rounded', radius: 14 },
+    { id: 'squircle', label: 'Squircle', radius: 11 },
+    { id: 'sharp', label: 'Sharp', radius: 3 },
+    { id: 'notch', label: 'Notch', radius: 16 }
+  ];
 
   $effect(() => {
     draftAccent = settings.appearance.accentColor;
@@ -141,6 +186,26 @@
     draftReduced = settings.appearance.reducedMotion;
     draftFollowWin = settings.appearance.followWindowsAccent;
   });
+
+  $effect(() => {
+    draftBar = { ...settings.floatingBar };
+  });
+
+  function selectBarShape(shape: FloatingBarShape, radius: number) {
+    draftBar = { ...draftBar, shape, cornerRadius: radius };
+  }
+
+  function applyBarStyle() {
+    onSaveSettings({ ...settings, floatingBar: { ...draftBar } });
+  }
+
+  function cancelBarPreview() {
+    draftBar = { ...settings.floatingBar };
+  }
+
+  function resetBarDefaults() {
+    draftBar = { ...defaultBar };
+  }
 
   const presets = ['#58B994', '#3B82F6', '#8B5CF6', '#E07A5F', '#F2B84B', '#14B8A6', '#EC4899'];
 
@@ -245,21 +310,119 @@
     </div>
   </section>
 
+  <section class="card stack-sm">
+    <div class="row-wrap" style="justify-content:space-between;">
+      <div>
+        <h3 style="margin:0;">Floating Bar Shape &amp; Live Feedback</h3>
+        <div class="subtle">Adjust size, corners, opacity, blur, and live dictation pill with an interactive preview before applying.</div>
+      </div>
+      <div class="row" style="gap:6px;">
+        <button class={['btn btn-sm btn-pill', { 'btn-primary': previewBarMode === 'ai' }]} onclick={() => (previewBarMode = 'ai')}>AI</button>
+        <button class={['btn btn-sm btn-pill', { 'btn-primary': previewBarMode === 'dictation' }]} onclick={() => (previewBarMode = 'dictation')}>Dictation</button>
+        <button class={['btn btn-sm btn-pill', { 'btn-primary': previewBarMode === 'translate' }]} onclick={() => (previewBarMode = 'translate')}>Translate</button>
+      </div>
+    </div>
+
+    <div class={['bar-preview-stage', { 'is-bottom': draftBar.position === 'bottom_center', 'is-right': draftBar.position === 'top_right', 'is-notch': draftBar.shape === 'notch' }]}>
+      <div class="bar-preview-wrap">
+        <CompactBar
+          barMode={previewBarMode}
+          barConfig={draftBar}
+          shortcuts={settings.shortcuts}
+          voice={settings.voice}
+          toolMode={settings.toolExecutionMode}
+          dictation={{
+            phase: 'listening',
+            mode: previewBarMode === 'translate' ? 'translate' : 'dictation',
+            preview:
+              previewBarMode === 'translate'
+                ? 'Hola, estamos probando la traducción en vivo…'
+                : 'Listening smoothly and showing every word live…',
+            message: previewBarMode === 'translate' ? 'Translating' : 'Dictating'
+          }}
+          dictating={previewBarMode !== 'ai'}
+          runtime={previewRuntime}
+          {focus}
+          muted={false}
+          preview={true}
+          onDictate={() => {}}
+          onTranslate={() => {}}
+          onCancelDictation={() => {}}
+          onCopyText={() => {}}
+          onToggleAutoInsert={() => {}}
+          onCycleTranslateLang={() => {}}
+          onToggleLive={() => {}}
+          onToggleMute={() => {}}
+          onToggleScreenShare={() => {}}
+          onToggleToolMode={() => {}}
+          onTogglePills={() => {}}
+        />
+      </div>
+    </div>
+
+    <div class="row-wrap">
+      <span class="subtle" style="min-width:48px;">Shape:</span>
+      {#each shapePresets as sp}
+        <button
+          type="button"
+          class={['btn btn-sm btn-pill', { 'btn-primary': draftBar.shape === sp.id }]}
+          onclick={() => selectBarShape(sp.id, sp.radius)}
+        >
+          {sp.label}
+        </button>
+      {/each}
+    </div>
+
+    <div class="grid-2">
+      <label class="field">Width ({draftBar.widthPx}px)
+        <input type="range" min="156" max="320" step="2" bind:value={draftBar.widthPx} />
+      </label>
+      <label class="field">Height ({draftBar.heightPx}px)
+        <input type="range" min="32" max="56" step="1" bind:value={draftBar.heightPx} />
+      </label>
+      <label class="field">Corner radius ({draftBar.shape === 'pill' ? 'Full' : `${draftBar.cornerRadius}px`})
+        <input type="range" min="0" max="28" step="1" disabled={draftBar.shape === 'pill'} bind:value={draftBar.cornerRadius} />
+      </label>
+      <label class="field">Position
+        <select class="select" bind:value={draftBar.position}>
+          <option value="top_center">Top center</option>
+          <option value="top_right">Top right</option>
+          <option value="bottom_center">Bottom center</option>
+        </select>
+      </label>
+      <label class="field">Opacity ({Math.round(draftBar.opacity * 100)}%)
+        <input type="range" min="0.35" max="1" step="0.01" bind:value={draftBar.opacity} />
+      </label>
+      <label class="field">Glass blur ({draftBar.blur}px)
+        <input type="range" min="0" max="40" step="1" bind:value={draftBar.blur} />
+      </label>
+      <label class="field">Feedback pill width ({draftBar.feedbackMaxWidth}px)
+        <input type="range" min="220" max="520" step="10" bind:value={draftBar.feedbackMaxWidth} />
+      </label>
+      <div class="stack-sm" style="justify-content:center; gap:6px;">
+        <label class="row subtle"><input type="checkbox" bind:checked={draftBar.showFeedbackPill} /> Show live feedback pill (Dictation &amp; Translate)</label>
+        <label class="row subtle"><input type="checkbox" bind:checked={draftBar.showLabels} /> Show short labels inside bar</label>
+        <label class="row subtle"><input type="checkbox" bind:checked={draftBar.accentTint} /> Accent border tint</label>
+      </div>
+    </div>
+
+    <div class="row-wrap" style="justify-content:flex-end;">
+      <button class="btn btn-sm" onclick={resetBarDefaults}>Reset defaults</button>
+      <button class="btn btn-sm" onclick={cancelBarPreview}>Cancel preview</button>
+      <button class="btn btn-sm btn-primary" onclick={applyBarStyle}>Apply bar style</button>
+    </div>
+  </section>
+
   <div class="grid-2">
     <section class="card stack-sm">
       <h3 style="margin:0;">Keyboard Shortcuts</h3>
-      <div class="subtle">Each section has its own floating bar shortcut (no chat button, fast access) plus its start/stop action shortcut.</div>
-      <div class="subtle" style="font-weight:600;margin-top:4px;">Floating Bar Toggles</div>
-      <label class="field">Sage AI bar<input class="input mono" bind:value={settings.shortcuts.summon}/></label>
-      <label class="field">Sage Dictation bar<input class="input mono" bind:value={settings.shortcuts.dictationBar}/></label>
-      <label class="field">Sage Translate bar<input class="input mono" bind:value={settings.shortcuts.translateBar}/></label>
-      <div class="subtle" style="font-weight:600;margin-top:4px;">Quick Actions</div>
-      <label class="field">Start / End Sage AI voice<input class="input mono" bind:value={settings.shortcuts.voiceToggle}/></label>
+      <div class="subtle">Press a shortcut to start recording and pop up its ultra-compact floating bar. Press the same shortcut again to stop, paste, and auto-close the bar.</div>
+      <label class="field">Start / Stop Sage AI voice<input class="input mono" bind:value={settings.shortcuts.voiceToggle}/></label>
       <label class="field">Start / Finish dictation<input class="input mono" bind:value={settings.shortcuts.dictation}/></label>
       <label class="field">Start / Finish translate<input class="input mono" bind:value={settings.shortcuts.translateDictation}/></label>
       <label class="field">Toggle full-screen share<input class="input mono" bind:value={settings.shortcuts.screenPicker}/></label>
       <label class="field">Push to talk<input class="input mono" bind:value={settings.shortcuts.pushToTalk}/></label>
-      <label class="field">Emergency stop<input class="input mono" bind:value={settings.shortcuts.emergencyStop}/></label>
+      <label class="field">Emergency stop (closes bars &amp; guides)<input class="input mono" bind:value={settings.shortcuts.emergencyStop}/></label>
       <button class="btn btn-sm btn-primary" onclick={() => onSaveSettings(settings)}>Apply shortcuts</button>
       {#each Object.entries(shortcutsStatus) as [k, v]}
         <div class="row" style="justify-content:space-between;">
@@ -618,4 +781,22 @@
   .swatch { width: 26px; height: 26px; border-radius: 50%; border: 2px solid transparent; padding: 0; }
   .swatch.active { border-color: var(--text); transform: scale(1.08); }
   .subcard { padding: 10px; background: var(--bg-panel); border: 1px solid var(--border); border-radius: var(--radius-sm); }
+  .bar-preview-stage {
+    min-height: 152px;
+    border-radius: 14px;
+    border: 1px solid var(--border);
+    background:
+      radial-gradient(60% 80% at 20% 15%, rgba(var(--sage-accent-rgb), 0.25), transparent 65%),
+      radial-gradient(50% 70% at 85% 80%, rgba(56, 189, 248, 0.18), transparent 65%),
+      linear-gradient(145deg, #10181d, #1c242b 55%, #0c1216);
+    display: flex;
+    align-items: flex-start;
+    justify-content: center;
+    padding: 12px 14px;
+    overflow: hidden;
+  }
+  .bar-preview-stage.is-notch { padding-top: 0; }
+  .bar-preview-stage.is-bottom { align-items: flex-end; }
+  .bar-preview-stage.is-right { justify-content: flex-end; }
+  .bar-preview-wrap { max-width: 100%; }
 </style>

@@ -1,5 +1,5 @@
 use crate::live::{start_live_session, stop_live_session, LiveOutgoing};
-use crate::pills::{open_compact_bar, sync_timer_pills_async};
+use crate::pills::{apply_bar_style, open_compact_bar, sync_timer_pills_async};
 use crate::state::AppState;
 use crate::tray::refresh_tray_menu;
 use chrono::{Duration, Utc};
@@ -253,6 +253,7 @@ pub async fn save_settings(
         crate::register_shortcuts(&app, &state, true);
     }
     sync_timer_pills_async(app.clone(), state.inner().clone());
+    apply_bar_style(&app, state.inner());
     refresh_tray_menu(&app, state.inner());
     let _ = app.emit("sage:theme", &palette);
     let _ = app.emit("sage:state-changed", ());
@@ -1118,6 +1119,7 @@ pub fn start_timer(
         .expect("focus lock")
         .start_countdown(&rid, &label, duration_secs, kind)?;
     sync_timer_pills_async(app.clone(), state.inner().clone());
+    apply_bar_style(&app, state.inner());
     refresh_tray_menu(&app, state.inner());
     let _ = app.emit("sage:state-changed", ());
     Ok(entry)
@@ -1136,6 +1138,7 @@ pub fn start_stopwatch(
         .expect("focus lock")
         .start_stopwatch(&rid, &label);
     sync_timer_pills_async(app.clone(), state.inner().clone());
+    apply_bar_style(&app, state.inner());
     refresh_tray_menu(&app, state.inner());
     let _ = app.emit("sage:state-changed", ());
     sw
@@ -1156,6 +1159,7 @@ pub fn start_pomodoro(
         .expect("focus lock")
         .start_pomodoro(&rid, focus_mins, break_mins, cycles)?;
     sync_timer_pills_async(app.clone(), state.inner().clone());
+    apply_bar_style(&app, state.inner());
     refresh_tray_menu(&app, state.inner());
     let _ = app.emit("sage:state-changed", ());
     Ok(p)
@@ -1170,6 +1174,7 @@ pub fn manage_timer(
 ) -> Result<TimerEntry, String> {
     let res = state.focus.lock().expect("focus lock").manage_timer(&id, &action)?;
     sync_timer_pills_async(app.clone(), state.inner().clone());
+    apply_bar_style(&app, state.inner());
     refresh_tray_menu(&app, state.inner());
     let _ = app.emit("sage:state-changed", ());
     Ok(res)
@@ -1179,6 +1184,7 @@ pub fn manage_timer(
 pub fn dismiss_timer(app: AppHandle, state: State<'_, Arc<AppState>>, id: String) {
     state.focus.lock().expect("focus lock").remove_timer(&id);
     sync_timer_pills_async(app.clone(), state.inner().clone());
+    apply_bar_style(&app, state.inner());
     refresh_tray_menu(&app, state.inner());
     let _ = app.emit("sage:state-changed", ());
 }
@@ -1215,6 +1221,7 @@ pub fn set_timer_pills_hidden(
     let _ = state.store.save_settings(&settings);
     drop(settings);
     sync_timer_pills_async(app.clone(), state.inner().clone());
+    apply_bar_style(&app, state.inner());
     refresh_tray_menu(&app, state.inner());
     let _ = app.emit("sage:state-changed", ());
     snap
@@ -1232,6 +1239,7 @@ pub fn set_eye_care_pill_hidden(
         focus.snapshot()
     };
     sync_timer_pills_async(app.clone(), state.inner().clone());
+    apply_bar_style(&app, state.inner());
     refresh_tray_menu(&app, state.inner());
     let _ = app.emit("sage:state-changed", ());
     snap
@@ -1253,6 +1261,7 @@ pub fn reset_eye_care(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result
 pub fn stop_all_timers(app: AppHandle, state: State<'_, Arc<AppState>>) -> usize {
     let n = state.focus.lock().expect("focus lock").stop_all_timers();
     sync_timer_pills_async(app.clone(), state.inner().clone());
+    apply_bar_style(&app, state.inner());
     refresh_tray_menu(&app, state.inner());
     let _ = app.emit("sage:state-changed", ());
     n
@@ -1274,6 +1283,7 @@ pub fn set_strict_eye_care(
     let _ = state.store.save_settings(&settings);
     drop(settings);
     sync_timer_pills_async(app.clone(), state.inner().clone());
+    apply_bar_style(&app, state.inner());
     refresh_tray_menu(&app, state.inner());
     let _ = app.emit("sage:state-changed", ());
     Ok(snap)
@@ -1551,11 +1561,15 @@ pub async fn open_widget_window(app: AppHandle, widget: WidgetRecord) -> Result<
 }
 
 #[tauri::command]
-pub async fn show_window(app: AppHandle, label: String) -> Result<(), String> {
+pub async fn show_window(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    label: String,
+) -> Result<(), String> {
     match label.as_str() {
-        "compact" | "compact-ai" => return open_compact_bar(&app, "ai", false),
-        "compact-dictation" => return open_compact_bar(&app, "dictation", false),
-        "compact-translate" => return open_compact_bar(&app, "translate", false),
+        "compact" | "compact-ai" => return open_compact_bar(&app, state.inner(), "ai", false),
+        "compact-dictation" => return open_compact_bar(&app, state.inner(), "dictation", false),
+        "compact-translate" => return open_compact_bar(&app, state.inner(), "translate", false),
         _ => {}
     }
     if let Some(win) = app.get_webview_window(&label) {
@@ -1705,7 +1719,9 @@ pub async fn confirm_power_action(
 
 #[tauri::command]
 pub fn list_annotations(state: State<'_, Arc<AppState>>) -> Vec<Annotation> {
-    state.overlay.lock().expect("ov lock").list()
+    let mut ov = state.overlay.lock().expect("ov lock");
+    let _ = ov.expire_stale();
+    ov.list()
 }
 
 #[tauri::command]
@@ -1714,11 +1730,110 @@ pub fn apply_annotation_op(
     state: State<'_, Arc<AppState>>,
     op: AnnotationOp,
 ) -> Vec<Annotation> {
-    let mut ov = state.overlay.lock().expect("ov lock");
-    ov.apply(op);
-    let list = ov.list();
-    let _ = app.emit("sage:annotations", &list);
+    let list = {
+        let mut ov = state.overlay.lock().expect("ov lock");
+        ov.apply(op);
+        ov.list()
+    };
+    crate::overlay::sync_overlay(&app, state.inner());
     list
+}
+
+#[tauri::command]
+pub fn clear_guide_overlay(app: AppHandle, state: State<'_, Arc<AppState>>) {
+    crate::overlay::clear_annotations(&app, state.inner());
+}
+
+#[tauri::command]
+pub fn preview_guide_demo(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    kind: String,
+) -> Vec<Annotation> {
+    let m = sage_windows::get_screen_metrics();
+    let (scale, _, _, _, _) = crate::overlay::monitor_scale_and_bounds(&app);
+    let sf = scale.max(1.0) as f32;
+    let sw = (m.primary_width.max(1) as f32) / sf;
+    let sh = (m.primary_height.max(1) as f32) / sf;
+    let accent = state.settings.lock().unwrap().appearance.accent_color.clone();
+    let ann = match kind.as_str() {
+        "arrow" => Annotation {
+            id: sage_core::new_id("ann"),
+            kind: sage_overlay::AnnotationKind::Arrow,
+            monitor_id: "primary".into(),
+            x: sw * 0.34,
+            y: sh * 0.28,
+            width: sw * 0.16,
+            height: sh * 0.12,
+            stroke_width: 3.5,
+            corner_radius: 8.0,
+            color: accent,
+            fill_color: None,
+            opacity: 0.96,
+            text: Some("Click this control".into()),
+            emoji: None,
+            font_size: 14.0,
+            pulse: true,
+            anchor_id: None,
+            accessible_label: "Click this control".into(),
+            created_at: Utc::now(),
+            lifetime_secs: Some(6),
+            end_x: Some(sw * 0.50),
+            end_y: Some(sh * 0.44),
+            step_number: Some(1),
+        },
+        "spotlight" => Annotation {
+            id: sage_core::new_id("ann"),
+            kind: sage_overlay::AnnotationKind::Spotlight,
+            monitor_id: "primary".into(),
+            x: sw * 0.35,
+            y: sh * 0.34,
+            width: (sw * 0.30).max(200.0),
+            height: 92.0,
+            stroke_width: 3.0,
+            corner_radius: 16.0,
+            color: accent,
+            fill_color: None,
+            opacity: 0.96,
+            text: Some("Focus here · click passes straight through".into()),
+            emoji: None,
+            font_size: 14.0,
+            pulse: true,
+            anchor_id: None,
+            accessible_label: "Spotlight demo".into(),
+            created_at: Utc::now(),
+            lifetime_secs: Some(6),
+            end_x: None,
+            end_y: None,
+            step_number: None,
+        },
+        _ => Annotation {
+            id: sage_core::new_id("ann"),
+            kind: sage_overlay::AnnotationKind::Pointer,
+            monitor_id: "primary".into(),
+            x: sw * 0.50,
+            y: sh * 0.42,
+            width: 58.0,
+            height: 58.0,
+            stroke_width: 3.0,
+            corner_radius: 999.0,
+            color: accent,
+            fill_color: None,
+            opacity: 0.96,
+            text: Some("Click here (Sage Guide)".into()),
+            emoji: None,
+            font_size: 14.0,
+            pulse: true,
+            anchor_id: None,
+            accessible_label: "Click here".into(),
+            created_at: Utc::now(),
+            lifetime_secs: Some(6),
+            end_x: None,
+            end_y: None,
+            step_number: Some(1),
+        },
+    };
+    crate::overlay::push_annotation(&app, state.inner(), ann)
 }
 
 #[tauri::command]
@@ -1778,16 +1893,20 @@ pub fn cua_execute(
     if let sage_cua::CuaAction::Highlight { ref label, .. } = action {
         if res.ok {
             let m = sage_windows::get_screen_metrics();
+            let (scale, _, _, _, _) = crate::overlay::monitor_scale_and_bounds(&app);
+            let sf = scale.max(1.0) as f32;
+            let sw = (m.primary_width.max(1) as f32) / sf;
+            let sh = (m.primary_height.max(1) as f32) / sf;
             let ann = Annotation {
                 id: sage_core::new_id("ann"),
-                kind: sage_overlay::AnnotationKind::Rect,
+                kind: sage_overlay::AnnotationKind::Pointer,
                 monitor_id: "primary".to_string(),
-                x: (m.primary_width as f32) * 0.3,
-                y: (m.primary_height as f32) * 0.3,
-                width: (m.primary_width as f32) * 0.25,
-                height: 70.0,
+                x: sw * 0.50,
+                y: sh * 0.42,
+                width: 60.0,
+                height: 60.0,
                 stroke_width: 3.0,
-                corner_radius: 10.0,
+                corner_radius: 999.0,
                 color: state
                     .settings
                     .lock()
@@ -1796,7 +1915,7 @@ pub fn cua_execute(
                     .accent_color
                     .clone(),
                 fill_color: None,
-                opacity: 0.95,
+                opacity: 0.96,
                 text: Some(label.clone()),
                 emoji: None,
                 font_size: 14.0,
@@ -1805,13 +1924,11 @@ pub fn cua_execute(
                 accessible_label: label.clone(),
                 created_at: Utc::now(),
                 lifetime_secs: Some(6),
+                end_x: None,
+                end_y: None,
+                step_number: Some(1),
             };
-            let list = {
-                let mut ov = state.overlay.lock().expect("ov lock");
-                ov.apply(AnnotationOp::Create { annotation: ann });
-                ov.list()
-            };
-            let _ = app.emit("sage:annotations", &list);
+            crate::overlay::push_annotation(&app, state.inner(), ann);
         }
     }
     let decision_label = if state.policy.lock().unwrap().execution_mode == sage_core::ToolExecutionMode::Turbo {

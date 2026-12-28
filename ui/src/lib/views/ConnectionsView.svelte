@@ -43,6 +43,8 @@
     onCuaFocusWindow: (query: string, hwnd?: number) => Promise<CuaExecutionResult>;
     onCuaExecute: (action: Record<string, unknown>) => Promise<CuaExecutionResult>;
     onCuaClearGrant: () => void;
+    onPreviewGuide: (kind: 'pointer' | 'arrow' | 'spotlight') => Promise<void>;
+    onClearGuide: () => Promise<void>;
     onSaveMcp: (srv: McpServerConfig) => void;
     onDeleteMcp: (id: string) => void;
     onProbeMcp: (srv: McpServerConfig) => Promise<string>;
@@ -69,6 +71,8 @@
     onCuaFocusWindow,
     onCuaExecute,
     onCuaClearGrant,
+    onPreviewGuide,
+    onClearGuide,
     onSaveMcp,
     onDeleteMcp,
     onProbeMcp,
@@ -306,7 +310,10 @@
     <div class="row-wrap">
       <button class="btn btn-sm btn-pill btn-primary" onclick={onCuaSelfTest}>Run self-test</button>
       <button class="btn btn-sm btn-pill" onclick={loadWindows}><Icon name="refresh" size={12} /> Observe windows</button>
-      <button class="btn btn-sm btn-pill" onclick={() => runCua({ action: 'highlight', target_id: 'screen', label: 'Sage Guide Test' })}>Test highlight</button>
+      <button class="btn btn-sm btn-pill" onclick={() => onPreviewGuide('pointer')}>Guide: Pointer</button>
+      <button class="btn btn-sm btn-pill" onclick={() => onPreviewGuide('arrow')}>Guide: Arrow</button>
+      <button class="btn btn-sm btn-pill" onclick={() => onPreviewGuide('spotlight')}>Guide: Spotlight</button>
+      <button class="btn btn-sm btn-pill" onclick={onClearGuide}>Clear guide</button>
       {#if cuaStatus.mode !== 'default' || cuaStatus.targetApp}
         <button class="btn btn-sm btn-pill" onclick={onCuaClearGrant}>Reset to Default mode</button>
       {/if}

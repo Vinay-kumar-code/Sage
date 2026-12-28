@@ -727,6 +727,13 @@ pub fn list_open_windows() -> Vec<WindowInfo> {
                 return 1;
             }
             let proc_name = process_name_for_hwnd(hwnd).unwrap_or_default();
+            // Hide Sage's own floating chrome windows from CUA target lists.
+            if matches!(
+                title.as_str(),
+                "Sage Guide" | "Sage AI" | "Sage Dictation" | "Sage Translate" | "Sage Alert"
+            ) {
+                return 1;
+            }
             ctx.out.push(WindowInfo {
                 hwnd: hwnd as isize,
                 title,
@@ -770,7 +777,9 @@ pub fn focus_window_by_query(query: &str, hwnd_opt: Option<isize>) -> Result<Win
     #[cfg(windows)]
     {
         use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
         use windows_sys::Win32::UI::WindowsAndMessaging::{
+            BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId,
             IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE,
         };
         let Some(win) = target else {
@@ -781,8 +790,26 @@ pub fn focus_window_by_query(query: &str, hwnd_opt: Option<isize>) -> Result<Win
             if IsIconic(hwnd) != 0 {
                 ShowWindow(hwnd, SW_RESTORE);
             }
+            let fg = GetForegroundWindow();
+            let fg_tid = if !fg.is_null() {
+                GetWindowThreadProcessId(fg, std::ptr::null_mut())
+            } else {
+                0
+            };
+            let target_tid = GetWindowThreadProcessId(hwnd, std::ptr::null_mut());
+            let my_tid = GetCurrentThreadId();
+            let attach_fg = fg_tid != 0 && fg_tid != my_tid && AttachThreadInput(my_tid, fg_tid, 1) != 0;
+            let attach_target =
+                target_tid != 0 && target_tid != my_tid && target_tid != fg_tid && AttachThreadInput(my_tid, target_tid, 1) != 0;
+            let _ = BringWindowToTop(hwnd);
             let ok = SetForegroundWindow(hwnd);
-            if ok == 0 {
+            if attach_target {
+                AttachThreadInput(my_tid, target_tid, 0);
+            }
+            if attach_fg {
+                AttachThreadInput(my_tid, fg_tid, 0);
+            }
+            if ok == 0 && GetForegroundWindow() != hwnd {
                 return Err(format!(
                     "Windows refused focus switch to '{}' ({}). Click the window once or check permissions.",
                     win.title, win.process_name
@@ -846,17 +873,131 @@ pub fn dictation_target() -> Option<DictationTarget> {
     None
 }
 
-pub fn can_insert(target: DictationTarget) -> bool {
+/// Sends an unassigned virtual key (0xE8, standard AutoHotkey menu mask key) so releasing Alt
+/// after a global `Ctrl+Alt+*` shortcut never focuses a browser's or app's menu bar.
+pub fn mask_alt_menu_key() {
     #[cfg(windows)]
-    if [0x10, 0x11, 0x12, 0x5b, 0x5c]
-        .into_iter()
-        .any(|key| unsafe {
-            windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(key) < 0
-        })
+    unsafe {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+        };
+        const VK_MENU_MASK: u16 = 0xE8;
+        let events = [
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_MENU_MASK,
+                        wScan: 0,
+                        dwFlags: 0,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VK_MENU_MASK,
+                        wScan: 0,
+                        dwFlags: KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            },
+        ];
+        let _ = SendInput(2, events.as_ptr(), std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+pub fn any_modifier_held() -> bool {
+    #[cfg(windows)]
     {
+        // Generic + left/right modifier virtual keys.
+        [0x10, 0x11, 0x12, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C]
+            .into_iter()
+            .any(|key| unsafe {
+                windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(key) < 0
+            })
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Polls until all physical modifier keys (Ctrl, Alt, Shift, Win) are released, up to `max_ms`.
+pub fn wait_for_modifiers_released(max_ms: u64) -> bool {
+    #[cfg(windows)]
+    {
+        let start = std::time::Instant::now();
+        let limit = std::time::Duration::from_millis(max_ms);
+        while any_modifier_held() {
+            if start.elapsed() >= limit {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // Small settle window so target app finishes processing modifier key-ups.
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = max_ms;
+        true
+    }
+}
+
+/// Returns true if the target window thread currently has a menu bar or popup menu active.
+pub fn target_in_menu_mode(target: DictationTarget) -> bool {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetGUIThreadInfo, GUITHREADINFO};
+        let mut info: GUITHREADINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of_val(&info) as u32;
+        if GetGUIThreadInfo(target.thread, &mut info) == 0 {
+            return false;
+        }
+        // GUI_INMENUMODE (0x04) | GUI_POPUPMENUMODE (0x10) | GUI_SYSTEMMENUMODE (0x08)
+        (info.flags & 0x1C) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = target;
+        false
+    }
+}
+
+pub fn can_insert(target: DictationTarget) -> bool {
+    if any_modifier_held() {
         return false;
     }
     dictation_target() == Some(target)
+}
+
+/// Marks a floating bar or overlay window as `WS_EX_NOACTIVATE` on Windows so showing or
+/// interacting with it never steals focus from the active browser/editor text box.
+pub fn set_window_noactivate(hwnd: isize) {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_NOACTIVATE,
+        };
+        let handle = hwnd as HWND;
+        let style = GetWindowLongPtrW(handle, GWL_EXSTYLE);
+        let next = style | (WS_EX_NOACTIVATE as isize);
+        if next != style {
+            SetWindowLongPtrW(handle, GWL_EXSTYLE, next);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+    }
 }
 
 pub fn active_window() -> Option<WindowInfo> {

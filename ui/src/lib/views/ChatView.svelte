@@ -592,11 +592,11 @@
                 <p>{micMuted ? 'Your microphone is muted.' : 'Speak naturally or open Tools above to watch every call live.'}</p>
               {:else}
                 <p>
-                  AI bar <kbd class="kbd">{shortcuts.summon}</kbd>
+                  AI voice <kbd class="kbd">{shortcuts.voiceToggle}</kbd>
                   <span>·</span>
-                  Dictate bar <kbd class="kbd">{shortcuts.dictationBar}</kbd>
+                  Dictate <kbd class="kbd">{shortcuts.dictation}</kbd>
                   <span>·</span>
-                  Translate bar <kbd class="kbd">{shortcuts.translateBar}</kbd>
+                  Translate <kbd class="kbd">{shortcuts.translateDictation}</kbd>
                 </p>
               {/if}
               <div class="quick">

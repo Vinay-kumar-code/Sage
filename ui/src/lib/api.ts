@@ -1,10 +1,11 @@
-import type { ThemePalette } from './types';
+import type { FloatingBarSettings, ThemePalette } from './types';
 
 declare global {
   interface Window {
     __TAURI_INTERNALS__?: unknown;
-    __SAGE_VIEW__?: 'main' | 'compact' | 'widget' | 'timer_pill' | 'blackout' | 'system_toast';
+    __SAGE_VIEW__?: 'main' | 'compact' | 'widget' | 'timer_pill' | 'blackout' | 'system_toast' | 'overlay';
     __SAGE_BAR_MODE__?: 'ai' | 'dictation' | 'translate';
+    __SAGE_BAR_CONFIG__?: FloatingBarSettings | null;
     __SAGE_WIDGET_ID__?: string;
     __SAGE_TIMER_ID__?: string;
   }

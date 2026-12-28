@@ -1,5 +1,5 @@
 use crate::live;
-use crate::pills::{open_compact_bar, sync_timer_pills_async, toggle_compact_bar};
+use crate::pills::{close_compact_bar, open_compact_bar, sync_timer_pills_async};
 use crate::state::AppState;
 use sage_focus::{EyeCarePhase, TimerKind, TimerState};
 use std::sync::Arc;
@@ -64,15 +64,6 @@ fn build_tray_menu(app: &AppHandle, state: &Arc<AppState>) -> tauri::Result<Menu
     let sc = settings_snapshot.shortcuts;
     let tool_mode = settings_snapshot.tool_execution_mode;
     let show_item = MenuItemBuilder::with_id("show", "Open Sage (History & Tool Calls)").build(app)?;
-    let ai_bar_item =
-        MenuItemBuilder::with_id("bar_ai", format!("Show / Hide AI Bar ({})", sc.summon))
-            .build(app)?;
-    let dict_bar_item =
-        MenuItemBuilder::with_id("bar_dictation", format!("Show / Hide Dictation Bar ({})", sc.dictation_bar))
-            .build(app)?;
-    let trans_bar_item =
-        MenuItemBuilder::with_id("bar_translate", format!("Show / Hide Translate Bar ({})", sc.translate_bar))
-            .build(app)?;
     let tool_mode_item = MenuItemBuilder::with_id(
         "toggle_tool_mode",
         if tool_mode == sage_core::ToolExecutionMode::Turbo {
@@ -304,10 +295,6 @@ fn build_tray_menu(app: &AppHandle, state: &Arc<AppState>) -> tauri::Result<Menu
         .build()?;
 
     let root = MenuBuilder::new(app)
-        .item(&ai_bar_item)
-        .item(&dict_bar_item)
-        .item(&trans_bar_item)
-        .separator()
         .item(&voice_item)
         .item(&dictate_item)
         .item(&translate_item)
@@ -426,10 +413,6 @@ pub fn update_tray_tooltip(app: &AppHandle, state: &Arc<AppState>) {
     let _ = tray.set_tooltip(Some(parts.join(" · ")));
 }
 
-pub fn toggle_bar(app: &AppHandle, mode: &str) {
-    toggle_compact_bar(app, mode);
-}
-
 pub fn toggle_native_vision(app: &AppHandle, state: &Arc<AppState>, action: &str) {
     let is_sharing = state.share.lock().unwrap().active;
     let should_stop = action == "stop" || (action == "toggle" && is_sharing);
@@ -471,7 +454,7 @@ pub fn toggle_native_vision(app: &AppHandle, state: &Arc<AppState>, action: &str
                 );
                 return;
             }
-            let _ = open_compact_bar(&app, "ai", false);
+            let _ = open_compact_bar(&app, &state, "ai", false);
         }
         if let Err(e) = crate::vision::start_native_screen_share(&app, &state, false).await {
             crate::notifications::push_toast(
@@ -524,11 +507,13 @@ pub fn trigger_voice_toggle(app: &AppHandle, state: &Arc<AppState>) {
     let is_live = state.live.lock().expect("live lock").is_some();
     if is_live {
         live::stop_live_session(app, state);
+        close_compact_bar(app, "ai");
         let _ = app.emit("sage:toggle-live", "stop");
     } else {
         let handle = app.clone();
+        let st = Arc::clone(state);
         tauri::async_runtime::spawn(async move {
-            let _ = open_compact_bar(&handle, "ai", false);
+            let _ = open_compact_bar(&handle, &st, "ai", false);
         });
         let _ = app.emit("sage:toggle-live", "start");
     }
@@ -578,9 +563,6 @@ fn handle_tray_menu_event(app: &AppHandle, id: &str) {
                 let _ = win.set_focus();
             }
         }
-        "bar_ai" => toggle_bar(app, "ai"),
-        "bar_dictation" => toggle_bar(app, "dictation"),
-        "bar_translate" => toggle_bar(app, "translate"),
         "toggle_tool_mode" => {
             let next = {
                 let mut s = state.settings.lock().unwrap();

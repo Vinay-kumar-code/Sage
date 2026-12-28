@@ -13,6 +13,9 @@ pub enum AnnotationKind {
     Oval,
     Emoji,
     TextBox,
+    Pointer,
+    Spotlight,
+    Step,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,6 +56,12 @@ pub struct Annotation {
     pub accessible_label: String,
     pub created_at: DateTime<Utc>,
     pub lifetime_secs: Option<u64>,
+    #[serde(default)]
+    pub end_x: Option<f32>,
+    #[serde(default)]
+    pub end_y: Option<f32>,
+    #[serde(default)]
+    pub step_number: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -135,6 +144,18 @@ impl OverlayStore {
 
     pub fn list(&self) -> Vec<Annotation> {
         self.annotations.values().cloned().collect()
+    }
+
+    pub fn expire_stale(&mut self) -> bool {
+        let now = Utc::now();
+        let before = self.annotations.len();
+        self.annotations.retain(|_, a| {
+            let Some(life) = a.lifetime_secs else {
+                return true;
+            };
+            (now - a.created_at).num_milliseconds() < (life.saturating_mul(1000) as i64)
+        });
+        self.annotations.len() != before
     }
 }
 
@@ -219,6 +240,9 @@ mod tests {
                 accessible_label: "Select Bluetooth".into(),
                 created_at: Utc::now(),
                 lifetime_secs: None,
+                end_x: None,
+                end_y: None,
+                step_number: None,
             },
         });
         assert_eq!(store.annotations["sq1"].width, 80.0);

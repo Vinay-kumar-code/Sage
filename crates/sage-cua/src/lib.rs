@@ -495,6 +495,7 @@ fn normalize_virtual_coords(x: i32, y: i32) -> (i32, i32) {
 
 #[cfg(windows)]
 fn send_inputs(inputs: &[windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT]) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT};
     if inputs.is_empty() {
         return Ok(());
@@ -506,7 +507,10 @@ fn send_inputs(inputs: &[windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT]
             std::mem::size_of::<INPUT>() as i32,
         );
         if sent == 0 {
-            return Err("Windows blocked input (SendInput returned 0). Target window may be running as Administrator or on a secure desktop.".to_string());
+            let err = GetLastError();
+            return Err(format!(
+                "Windows blocked input (SendInput error {err}). Target window may be running as Administrator or on a secure desktop."
+            ));
         }
         if sent != inputs.len() as u32 {
             return Err(format!("Only {sent}/{} input events were delivered.", inputs.len()));
@@ -551,14 +555,59 @@ fn key_event(vk: u16, scan: u16, flags: u32) -> windows_sys::Win32::UI::Input::K
 }
 
 #[cfg(windows)]
+fn is_extended_vk(vk: u16) -> bool {
+    matches!(
+        vk,
+        0x21..=0x28 | 0x2D | 0x2E | 0x5B | 0x5C | 0xA3 | 0xA5 | 0x6F
+    )
+}
+
+#[cfg(windows)]
+fn vk_event(vk: u16, key_up: bool) -> windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        MapVirtualKeyW, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+    };
+    let scan = unsafe { MapVirtualKeyW(vk as u32, 0) as u16 };
+    let mut flags = 0u32;
+    if is_extended_vk(vk) {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    if key_up {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    key_event(vk, scan, flags)
+}
+
+#[cfg(windows)]
 fn win32_move_cursor(x: i32, y: i32) -> Result<String, String> {
+    use windows_sys::Win32::Foundation::POINT;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::SetCursorPos;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, SetCursorPos};
 
-    unsafe {
-        let _ = SetCursorPos(x, y);
+    let mut cur = POINT { x, y };
+    let has_cur = unsafe { GetCursorPos(&mut cur) != 0 };
+    if has_cur {
+        let dist = ((x - cur.x).pow(2) as f64 + (y - cur.y).pow(2) as f64).sqrt();
+        if dist > 40.0 {
+            let steps = (dist / 120.0).clamp(3.0, 10.0) as i32;
+            for i in 1..steps {
+                let t = i as f64 / steps as f64;
+                // Smooth ease-out cubic so cursor movement is clearly trackable like Skydive.
+                let ease = 1.0 - (1.0 - t).powi(3);
+                let ix = cur.x + ((x - cur.x) as f64 * ease).round() as i32;
+                let iy = cur.y + ((y - cur.y) as f64 * ease).round() as i32;
+                let (nx, ny) = normalize_virtual_coords(ix, iy);
+                let _ = send_inputs(&[mouse_event(
+                    nx,
+                    ny,
+                    0,
+                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                )]);
+                std::thread::sleep(std::time::Duration::from_millis(8));
+            }
+        }
     }
     let (nx, ny) = normalize_virtual_coords(x, y);
     send_inputs(&[mouse_event(
@@ -567,6 +616,9 @@ fn win32_move_cursor(x: i32, y: i32) -> Result<String, String> {
         0,
         MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
     )])?;
+    unsafe {
+        let _ = SetCursorPos(x, y);
+    }
     Ok(format!("Moved cursor to ({x}, {y})."))
 }
 
@@ -582,6 +634,7 @@ fn win32_click(x: i32, y: i32, button: &str) -> Result<String, String> {
         MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
     };
     win32_move_cursor(x, y)?;
+    std::thread::sleep(std::time::Duration::from_millis(24));
     let (down, up, double) = match button.trim().to_ascii_lowercase().as_str() {
         "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, false),
         "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, false),
@@ -592,6 +645,9 @@ fn win32_click(x: i32, y: i32, button: &str) -> Result<String, String> {
         send_inputs(&[
             mouse_event(0, 0, 0, down),
             mouse_event(0, 0, 0, up),
+        ])?;
+        std::thread::sleep(std::time::Duration::from_millis(55));
+        send_inputs(&[
             mouse_event(0, 0, 0, down),
             mouse_event(0, 0, 0, up),
         ])?;
@@ -760,7 +816,6 @@ fn map_virtual_key(name: &str) -> Option<u16> {
 
 #[cfg(windows)]
 fn win32_press_keys(keys: &[String]) -> Result<String, String> {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::KEYEVENTF_KEYUP;
     if keys.is_empty() {
         return Err("No keys supplied.".to_string());
     }
@@ -771,10 +826,10 @@ fn win32_press_keys(keys: &[String]) -> Result<String, String> {
     }
     let mut events = Vec::with_capacity(vks.len() * 2);
     for &vk in &vks {
-        events.push(key_event(vk, 0, 0));
+        events.push(vk_event(vk, false));
     }
     for &vk in vks.iter().rev() {
-        events.push(key_event(vk, 0, KEYEVENTF_KEYUP));
+        events.push(vk_event(vk, true));
     }
     send_inputs(&events)?;
     Ok(format!("Pressed keys: {}", keys.join("+")))
@@ -791,12 +846,12 @@ fn win32_press_keys(keys: &[String]) -> Result<String, String> {
 }
 
 pub fn needs_clipboard_paste(text: &str, paste_multiline: bool) -> bool {
-    paste_multiline && (text.len() > 4000 || text.contains(['\n', '\r', '\t']))
+    paste_multiline && (text.len() > 240 || text.contains(['\n', '\r', '\t']))
 }
 
 /// Inserts dictated text into the original focused field.
-/// Short single-line text uses direct Win32 Unicode typing; multiline or >4,000-byte text
-/// pastes via Ctrl+V with optional automatic clipboard restore (matching FlowType safety).
+/// Waits for global shortcut modifiers to release and clears accidental Alt menu activation
+/// before sending Ctrl+V (with real hardware scan codes) or Unicode typing.
 pub fn insert_dictation(
     target: sage_windows::DictationTarget,
     text: &str,
@@ -806,13 +861,22 @@ pub fn insert_dictation(
     if text.is_empty() {
         return Err("Transcript is empty.".into());
     }
+    // Give the user time to release Ctrl+Alt+D / Ctrl+Alt+T before injecting paste/typing.
+    if !sage_windows::wait_for_modifiers_released(1200) {
+        return Err("A modifier key stayed held down. Copy the transcript from Sage.".into());
+    }
     if !sage_windows::can_insert(target) {
-        return Err("Focus changed or a modifier is held. Copy the transcript from Sage.".into());
+        return Err("Focus changed before insertion. Copy the transcript from Sage.".into());
+    }
+    // If Alt accidentally opened the browser/app menu bar, dismiss menu mode first.
+    if sage_windows::target_in_menu_mode(target) {
+        let _ = win32_press_keys(&["esc".into()]);
+        std::thread::sleep(std::time::Duration::from_millis(40));
     }
 
     if needs_clipboard_paste(text, paste_multiline) {
         let mut cb = arboard::Clipboard::new()
-            .map_err(|e| format!("Clipboard unavailable for multiline paste: {e}"))?;
+            .map_err(|e| format!("Clipboard unavailable for paste: {e}"))?;
         let previous = if !copy_to_clipboard {
             cb.get_text().ok()
         } else {
@@ -831,10 +895,11 @@ pub fn insert_dictation(
             return Err("Focus changed before paste. Text left safe without pressing Ctrl+V.".into());
         }
         drop(cb);
+        std::thread::sleep(std::time::Duration::from_millis(35));
         let pressed = win32_press_keys(&["ctrl".into(), "v".into()]);
         if let Some(prev) = previous {
             std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(450));
+                std::thread::sleep(std::time::Duration::from_millis(650));
                 if sage_windows::clipboard_sequence_number() == seq {
                     if let Ok(mut restore_cb) = arboard::Clipboard::new() {
                         let _ = restore_cb.set_text(prev);
@@ -865,6 +930,7 @@ mod tests {
         assert!(needs_clipboard_paste("line 1\nline 2", true));
         assert!(needs_clipboard_paste("col1\tcol2", true));
         assert!(!needs_clipboard_paste("line 1\nline 2", false));
+        assert!(needs_clipboard_paste(&"a".repeat(241), true));
         assert!(needs_clipboard_paste(&"a".repeat(4001), true));
     }
 

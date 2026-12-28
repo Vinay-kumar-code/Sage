@@ -4,6 +4,60 @@ export type ProviderRoute = 'gemini_live';
 export type ToolExecutionMode = 'normal' | 'turbo';
 export type ToolPermissionMode = 'automatic' | 'ask' | 'disabled';
 export type CompactBarMode = 'ai' | 'dictation' | 'translate';
+export type FloatingBarShape = 'pill' | 'rounded' | 'squircle' | 'sharp' | 'notch';
+
+export interface FloatingBarSettings {
+  shape: FloatingBarShape;
+  cornerRadius: number;
+  widthPx: number;
+  heightPx: number;
+  opacity: number;
+  blur: number;
+  showLabels: boolean;
+  showFeedbackPill: boolean;
+  feedbackMaxWidth: number;
+  position: 'top_center' | 'bottom_center' | 'top_right' | string;
+  accentTint: boolean;
+}
+
+export type AnnotationKind =
+  | 'line'
+  | 'arrow'
+  | 'rect'
+  | 'square'
+  | 'circle'
+  | 'oval'
+  | 'emoji'
+  | 'text_box'
+  | 'pointer'
+  | 'spotlight'
+  | 'step';
+
+export interface Annotation {
+  id: string;
+  kind: AnnotationKind;
+  monitorId: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  strokeWidth: number;
+  cornerRadius: number;
+  color: string;
+  fillColor: string | null;
+  opacity: number;
+  text: string | null;
+  emoji: string | null;
+  fontSize: number;
+  pulse: boolean;
+  anchorId: string | null;
+  accessibleLabel: string;
+  createdAt: string;
+  lifetimeSecs: number | null;
+  endX: number | null;
+  endY: number | null;
+  stepNumber: number | null;
+}
 
 export interface ThemePalette {
   version: number;
@@ -20,15 +74,12 @@ export interface ThemePalette {
 }
 
 export interface ShortcutBindings {
-  summon: string;
   voiceToggle: string;
   pushToTalk: string;
   screenPicker: string;
   emergencyStop: string;
   dictation: string;
   translateDictation: string;
-  dictationBar: string;
-  translateBar: string;
 }
 
 export interface DictationRecord {
@@ -176,6 +227,7 @@ export interface AppSettings {
   voice: VoiceSettings;
   providers: ProviderSettings;
   focus: FocusSettings;
+  floatingBar: FloatingBarSettings;
   launchAtSignIn: boolean;
   notesDir: string;
   outputDir: string;

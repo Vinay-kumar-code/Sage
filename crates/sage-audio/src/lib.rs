@@ -177,11 +177,216 @@ impl SpeechGate {
 
 #[derive(Default)]
 pub struct Transcript {
-    committed: String,
+    finalized: String,
+    current_segment: String,
     interim: String,
     fallback: String,
 }
+
+fn tokenize_words(s: &str) -> Vec<&str> {
+    s.split_whitespace().collect()
+}
+
+fn normalize_word(w: &str) -> String {
+    // Strip punctuation while preserving Indic/Unicode combining marks (e.g., vowel matras).
+    w.trim_matches(|c: char| {
+        c.is_ascii_punctuation()
+            || matches!(
+                c,
+                '।' | '॥' | '“' | '”' | '‘' | '’' | '…' | '—' | '–' | '。' | '、' | '！' | '？' | '，'
+            )
+    })
+    .to_lowercase()
+}
+
+fn has_similar_prefix(base_words: &[&str], cand_words: &[&str]) -> bool {
+    if base_words.is_empty() || cand_words.len() < base_words.len() {
+        return false;
+    }
+    let norm_base: Vec<String> = base_words.iter().map(|w| normalize_word(w)).collect();
+    let norm_cand: Vec<String> = cand_words.iter().map(|w| normalize_word(w)).collect();
+
+    if norm_base
+        .iter()
+        .zip(norm_cand.iter())
+        .all(|(b, c)| !b.is_empty() && b == c)
+    {
+        return true;
+    }
+
+    // Revision-tolerant ordered prefix match for longer cumulative snapshots (>= 4 words):
+    // handles minor insertions/revisions like "make few" -> "make a few" without risking
+    // dropping genuinely different sentences.
+    if norm_base.len() >= 4
+        && !norm_base[0].is_empty()
+        && norm_base[0] == norm_cand[0]
+        && (norm_base[1] == norm_cand[1] || norm_base[1] == norm_cand[2])
+    {
+        let mut ci = 0usize;
+        let mut matched = 0usize;
+        let max_scan = (norm_base.len() + 3).min(norm_cand.len());
+        for bw in &norm_base {
+            if bw.is_empty() {
+                continue;
+            }
+            let look_end = (ci + 3).min(max_scan);
+            if let Some(rel) = norm_cand[ci..look_end].iter().position(|cw| cw == bw) {
+                matched += 1;
+                ci += rel + 1;
+            }
+        }
+        if matched * 100 >= norm_base.len() * 85 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns the byte offset into `incoming` after the longest word-aligned overlap (>= 2 words)
+/// between the suffix of `existing` and prefix of `incoming`.
+fn suffix_prefix_overlap_bytes(existing: &str, incoming: &str) -> Option<usize> {
+    let ex_words: Vec<&str> = tokenize_words(existing);
+    if ex_words.is_empty() {
+        return None;
+    }
+    let mut in_spans: Vec<(usize, usize, String)> = Vec::new();
+    let mut pos = 0usize;
+    for part in incoming.split_whitespace() {
+        if let Some(rel) = incoming[pos..].find(part) {
+            let start = pos + rel;
+            let end = start + part.len();
+            in_spans.push((start, end, normalize_word(part)));
+            pos = end;
+        }
+    }
+    let max_k = ex_words.len().min(in_spans.len());
+    for k in (2..=max_k).rev() {
+        let ex_tail = &ex_words[ex_words.len() - k..];
+        let matched = ex_tail
+            .iter()
+            .zip(in_spans.iter().take(k))
+            .all(|(ew, (_, _, iw))| {
+                let ne = normalize_word(ew);
+                !ne.is_empty() && ne == *iw
+            });
+        if matched {
+            return Some(in_spans[k - 1].1);
+        }
+    }
+    None
+}
+
+fn append_spaced(dst: &mut String, piece: &str, translate: bool) {
+    if piece.is_empty() {
+        return;
+    }
+    if !translate
+        && !dst.is_empty()
+        && !piece.starts_with([' ', ',', '.', '!', '?', ':', ';', '\n'])
+        && !dst.ends_with(char::is_whitespace)
+    {
+        dst.push(' ');
+    }
+    dst.push_str(piece);
+}
+
+fn join_segments(a: &str, b: &str) -> String {
+    let ta = a.trim();
+    let tb = b.trim();
+    if ta.is_empty() {
+        tb.to_string()
+    } else if tb.is_empty() {
+        ta.to_string()
+    } else {
+        let mut out = ta.to_string();
+        append_spaced(&mut out, tb, false);
+        out
+    }
+}
+
 impl Transcript {
+    fn committed_combined(&self) -> String {
+        join_segments(&self.finalized, &self.current_segment)
+    }
+
+    pub fn finish_turn(&mut self) {
+        if !self.current_segment.trim().is_empty() {
+            let seg = std::mem::take(&mut self.current_segment);
+            if self.finalized.trim().is_empty() {
+                self.finalized = seg.trim().to_string();
+            } else {
+                append_spaced(&mut self.finalized, seg.trim(), false);
+            }
+        }
+        self.interim.clear();
+    }
+
+    fn push_final_chunk(&mut self, raw: &str, translate: bool) {
+        let s_trimmed = raw.trim();
+        if s_trimmed.is_empty() {
+            return;
+        }
+        let s_words = tokenize_words(s_trimmed);
+        let full = self.committed_combined();
+        let full_words = tokenize_words(&full);
+
+        // 1. Check against the entire committed session first (handles whole-session cumulative snapshots).
+        if !full_words.is_empty() {
+            if has_similar_prefix(&full_words, &s_words) {
+                self.finalized.clear();
+                self.current_segment = s_trimmed.to_string();
+                return;
+            }
+            // Ignore stale shorter cumulative snapshots that already appear as a prefix of committed text.
+            if s_words.len() >= 3
+                && s_words.len() <= full_words.len()
+                && has_similar_prefix(&s_words, &full_words)
+            {
+                return;
+            }
+            // Ignore exact repeated suffix sentence emitted twice by Gemini Live.
+            if s_words.len() >= 3 && full_words.len() >= s_words.len() {
+                let tail = &full_words[full_words.len() - s_words.len()..];
+                if has_similar_prefix(tail, &s_words) {
+                    return;
+                }
+            }
+        }
+
+        // 2. Check against the current turn segment (handles per-turn cumulative snapshots).
+        let seg_trimmed = self.current_segment.trim();
+        let seg_words = tokenize_words(seg_trimmed);
+        if !seg_words.is_empty() {
+            if has_similar_prefix(&seg_words, &s_words) {
+                self.current_segment = s_trimmed.to_string();
+                return;
+            }
+            if s_words.len() >= 3
+                && s_words.len() <= seg_words.len()
+                && has_similar_prefix(&s_words, &seg_words)
+            {
+                return;
+            }
+        }
+
+        // 3. Deduplicate word-aligned suffix-prefix overlap (sliding window).
+        if let Some(cut) = suffix_prefix_overlap_bytes(&full, raw) {
+            let tail = raw[cut..].trim_start();
+            if tail.is_empty() {
+                return;
+            }
+            append_spaced(&mut self.current_segment, tail, translate);
+            return;
+        }
+
+        // 4. Normal incremental delta chunk or new utterance.
+        if translate && self.current_segment.is_empty() && !self.finalized.is_empty() {
+            append_spaced(&mut self.current_segment, s_trimmed, false);
+        } else {
+            append_spaced(&mut self.current_segment, raw, translate);
+        }
+    }
+
     pub fn update(&mut self, content: &serde_json::Value, translate: bool) -> String {
         let (final_key, interim_key) = if translate {
             ("outputTranscription", "interimOutputTranscription")
@@ -191,8 +396,18 @@ impl Transcript {
         if translate {
             if let Some(parts) = content["modelTurn"]["parts"].as_array() {
                 for p in parts.iter().filter(|p| p["thought"] != true) {
-                    self.fallback
-                        .push_str(p["text"].as_str().unwrap_or_default());
+                    let txt = p["text"].as_str().unwrap_or_default();
+                    if !txt.is_empty() {
+                        if let Some(cut) = suffix_prefix_overlap_bytes(&self.fallback, txt) {
+                            self.fallback.push_str(&txt[cut..]);
+                        } else if !self.fallback.trim().is_empty()
+                            && txt.trim().starts_with(self.fallback.trim())
+                        {
+                            self.fallback = txt.to_string();
+                        } else {
+                            self.fallback.push_str(txt);
+                        }
+                    }
                 }
             }
         }
@@ -200,27 +415,44 @@ impl Transcript {
             .as_str()
             .filter(|s| !s.is_empty())
         {
-            if !translate
-                && !self.committed.is_empty()
-                && !s.starts_with([' ', ',', '.', '!', '?', ':', ';', '\n'])
-                && !self.committed.ends_with(char::is_whitespace)
-            {
-                self.committed.push(' ')
-            }
-            self.committed.push_str(s);
+            self.push_final_chunk(s, translate);
             self.interim.clear();
         } else if let Some(s) = content[interim_key]["text"].as_str() {
-            self.interim = s.to_owned()
+            self.interim = s.to_owned();
         }
-        format!("{} {}", self.text(), self.interim)
-            .trim()
-            .to_string()
-    }
-    pub fn text(&self) -> &str {
-        if self.committed.trim().is_empty() {
-            self.fallback.trim()
+        if content["turnComplete"].as_bool() == Some(true)
+            || content["generationComplete"].as_bool() == Some(true)
+        {
+            self.finish_turn();
+        }
+        let base = self.text();
+        let preview = if self.interim.trim().is_empty() {
+            base
         } else {
-            self.committed.trim()
+            let mut combined = base;
+            // Avoid duplicating interim text if interim repeats the tail of committed text.
+            let it = self.interim.trim();
+            if combined.is_empty() || has_similar_prefix(&tokenize_words(&combined), &tokenize_words(it)) {
+                combined = it.to_string();
+            } else if let Some(cut) = suffix_prefix_overlap_bytes(&combined, it) {
+                let tail = it[cut..].trim_start();
+                if !tail.is_empty() {
+                    append_spaced(&mut combined, tail, false);
+                }
+            } else {
+                append_spaced(&mut combined, it, false);
+            }
+            combined
+        };
+        preview.trim().to_string()
+    }
+
+    pub fn text(&self) -> String {
+        let combined = self.committed_combined();
+        if combined.trim().is_empty() {
+            self.fallback.trim().to_string()
+        } else {
+            combined.trim().to_string()
         }
     }
 }
@@ -258,5 +490,65 @@ mod dictation_tests {
             true,
         );
         assert_eq!(t.text(), "hola");
+    }
+
+    #[test]
+    fn deduplicates_cumulative_gemini_dictation_snapshots() {
+        let mut t = Transcript::default();
+        let c1 = "I just want to have few improvements in this project.";
+        let c2 = "I just want to have few improvements in this project. What I want you to do is see all my habits and make a list of rules and a list of habits so that I can have a clear breakdown of rules and habits such that I create a new.";
+        let c3 = "I just want to have few improvements in this project. What I want you to do is see all my habits and make a list of rules and a list of habits so that I can have a clear breakdown of rules and habits such that I create a new. Sidebar tab for rules such that if I complete all those rules I get a single XP award instead of getting.";
+        let c4 = "Instead of saving them as a habit under habits.";
+
+        t.update(&json!({"inputTranscription":{"text": c1}}), false);
+        // Simulate exact repeat frame
+        t.update(&json!({"inputTranscription":{"text": c1}}), false);
+        t.update(&json!({"inputTranscription":{"text": c2}}), false);
+        t.update(&json!({"inputTranscription":{"text": c3}}), false);
+        // Simulate stale shorter prefix frame
+        t.update(&json!({"inputTranscription":{"text": c2}}), false);
+        // Simulate turn boundary and fresh sentence
+        t.update(&json!({"turnComplete": true}), false);
+        t.update(&json!({"inputTranscription":{"text": c4}}), false);
+
+        assert_eq!(t.text(), format!("{c3} {c4}"));
+        assert_eq!(t.text().matches("I just want to have few improvements").count(), 1);
+    }
+
+    #[test]
+    fn deduplicates_overlapping_and_revised_chunks() {
+        let mut t = Transcript::default();
+        t.update(&json!({"inputTranscription":{"text":"Please open the settings page"}}), false);
+        t.update(&json!({"inputTranscription":{"text":"the settings page and check the theme."}}), false);
+        assert_eq!(t.text(), "Please open the settings page and check the theme.");
+
+        let mut revised = Transcript::default();
+        revised.update(&json!({"inputTranscription":{"text":"I want to make few improvements in this app"}}), false);
+        revised.update(&json!({"inputTranscription":{"text":"I want to make a few improvements in this app right now."}}), false);
+        assert_eq!(revised.text(), "I want to make a few improvements in this app right now.");
+    }
+
+    #[test]
+    fn deduplicates_mixed_cumulative_and_preserves_unicode_marks() {
+        let mut t = Transcript::default();
+        let a = "I just want to have few improvements in this project.";
+        let b = "What I want you to do is see all my habits and make a list of rules and a list of habits so that I can have a clear breakdown of rules and habits such that I create a new.";
+        let c = "Sidebar tab for rules such that if I complete all those rules I get a single XP award instead of getting.";
+        let d = "Instead of saving them as a habit under habits.";
+
+        // Pattern matching real FlowType/Gemini Live duplication: A, A+B, C, A+B+C, D
+        t.update(&json!({"inputTranscription":{"text": a}}), false);
+        t.update(&json!({"inputTranscription":{"text": format!("{a} {b}")}}), false);
+        t.update(&json!({"inputTranscription":{"text": c}}), false);
+        t.update(&json!({"inputTranscription":{"text": format!("{a} {b} {c}")}}), false);
+        t.update(&json!({"inputTranscription":{"text": d}}), false);
+
+        assert_eq!(t.text(), format!("{a} {b} {c} {d}"));
+        assert_eq!(t.text().matches("I just want to have few improvements").count(), 1);
+        assert_eq!(t.text().matches("Sidebar tab for rules").count(), 1);
+
+        // Distinct Telugu words differing only by a trailing combining vowel mark must stay distinct.
+        assert_ne!(normalize_word("క"), normalize_word("కి"));
+        assert_eq!(normalize_word("నమస్కారం।"), normalize_word("నమస్కారం"));
     }
 }

@@ -93,29 +93,68 @@ fn default_voice_toggle() -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ShortcutBindings {
-    pub summon: String,
     pub voice_toggle: String,
     pub push_to_talk: String,
     pub screen_picker: String,
     pub emergency_stop: String,
     pub dictation: String,
     pub translate_dictation: String,
-    pub dictation_bar: String,
-    pub translate_bar: String,
 }
 
 impl Default for ShortcutBindings {
     fn default() -> Self {
         Self {
-            summon: "Ctrl+Alt+Space".to_string(),
             voice_toggle: default_voice_toggle(),
             push_to_talk: "Ctrl+Alt+V".to_string(),
             screen_picker: "Ctrl+Alt+G".to_string(),
             emergency_stop: "Ctrl+Alt+End".to_string(),
             dictation: "Ctrl+Alt+D".into(),
             translate_dictation: "Ctrl+Alt+T".into(),
-            dictation_bar: "Ctrl+Alt+Shift+D".into(),
-            translate_bar: "Ctrl+Alt+Shift+T".into(),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FloatingBarShape {
+    #[default]
+    Pill,
+    Rounded,
+    Squircle,
+    Sharp,
+    Notch,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FloatingBarSettings {
+    pub shape: FloatingBarShape,
+    pub corner_radius: u32,
+    pub width_px: u32,
+    pub height_px: u32,
+    pub opacity: f32,
+    pub blur: u32,
+    pub show_labels: bool,
+    pub show_feedback_pill: bool,
+    pub feedback_max_width: u32,
+    pub position: String, // "top_center" | "bottom_center" | "top_right"
+    pub accent_tint: bool,
+}
+
+impl Default for FloatingBarSettings {
+    fn default() -> Self {
+        Self {
+            shape: FloatingBarShape::Pill,
+            corner_radius: 999,
+            width_px: 196,
+            height_px: 38,
+            opacity: 0.86,
+            blur: 24,
+            show_labels: false,
+            show_feedback_pill: true,
+            feedback_max_width: 340,
+            position: "top_center".to_string(),
+            accent_tint: true,
         }
     }
 }
@@ -294,6 +333,8 @@ pub struct AppSettings {
     pub voice: VoiceSettings,
     pub providers: ProviderSettings,
     pub focus: FocusSettings,
+    #[serde(default)]
+    pub floating_bar: FloatingBarSettings,
     pub launch_at_sign_in: bool,
     pub notes_dir: String,
     pub output_dir: String,
@@ -329,6 +370,7 @@ impl Default for AppSettings {
             voice: VoiceSettings::default(),
             providers: ProviderSettings::default(),
             focus: FocusSettings::default(),
+            floating_bar: FloatingBarSettings::default(),
             launch_at_sign_in: false,
             notes_dir: String::new(),
             output_dir: String::new(),

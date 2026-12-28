@@ -6,6 +6,7 @@ mod dictation;
 mod integrations;
 mod live;
 mod notifications;
+mod overlay;
 mod pills;
 mod state;
 mod tools;
@@ -27,11 +28,8 @@ fn matches_combo(pressed: &Shortcut, combo: &str) -> bool {
         .unwrap_or(false)
 }
 
-pub fn bindings(sc: &sage_core::ShortcutBindings) -> [(&'static str, &str); 9] {
+pub fn bindings(sc: &sage_core::ShortcutBindings) -> [(&'static str, &str); 6] {
     [
-        ("summon", &sc.summon),
-        ("dictation_bar", &sc.dictation_bar),
-        ("translate_bar", &sc.translate_bar),
         ("voice_toggle", &sc.voice_toggle),
         ("dictation", &sc.dictation),
         ("translate_dictation", &sc.translate_dictation),
@@ -118,18 +116,26 @@ fn main() {
                         return;
                     }
 
+                    // Prevent Alt from activating the browser/app menu bar after Ctrl+Alt+* shortcuts.
+                    if matches_combo(shortcut, &sc.dictation)
+                        || matches_combo(shortcut, &sc.translate_dictation)
+                        || matches_combo(shortcut, &sc.voice_toggle)
+                        || matches_combo(shortcut, &sc.screen_picker)
+                        || matches_combo(shortcut, &sc.push_to_talk)
+                    {
+                        sage_windows::mask_alt_menu_key();
+                    }
+
                     if matches_combo(shortcut, &sc.emergency_stop) {
                         let _ = state.emergency_stop_all();
+                        overlay::clear_annotations(app, &state);
+                        pills::close_compact_bar(app, "ai");
+                        pills::close_compact_bar(app, "dictation");
+                        pills::close_compact_bar(app, "translate");
                         tray::refresh_tray_menu(app, &state);
                         let _ = app.emit("sage:state-changed", ());
                     } else if matches_combo(shortcut, &sc.voice_toggle) {
                         tray::trigger_voice_toggle(app, &state);
-                    } else if matches_combo(shortcut, &sc.summon) {
-                        tray::toggle_bar(app, "ai");
-                    } else if matches_combo(shortcut, &sc.dictation_bar) {
-                        tray::toggle_bar(app, "dictation");
-                    } else if matches_combo(shortcut, &sc.translate_bar) {
-                        tray::toggle_bar(app, "translate");
                     } else if matches_combo(shortcut, &sc.dictation) {
                         tray::dictate(app, &state);
                     } else if matches_combo(shortcut, &sc.translate_dictation) {
@@ -476,6 +482,8 @@ fn main() {
             commands::confirm_power_action,
             commands::list_annotations,
             commands::apply_annotation_op,
+            commands::clear_guide_overlay,
+            commands::preview_guide_demo,
             commands::set_control_mode,
             commands::cua_self_test,
             commands::cua_list_windows,

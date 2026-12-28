@@ -169,7 +169,7 @@ pub fn toggle_mode(
         },
     );
     tauri::async_runtime::spawn(async move {
-        let _ = crate::pills::open_compact_bar(&app, bar_mode, false);
+        let _ = crate::pills::open_compact_bar(&app, &state, bar_mode, true);
         let started_at = Instant::now();
         let result = tokio::select! {
             biased;
@@ -178,7 +178,7 @@ pub fn toggle_mode(
         };
         let duration_ms = started_at.elapsed().as_millis() as u64;
         let mut slot = state.dictation.lock().unwrap();
-        match result {
+        let auto_close_delay_ms: u64 = match result {
             Ok(text) if !cancel.is_cancelled() => {
                 let inserted = effective_voice.auto_insert
                     && target.is_some_and(|t| {
@@ -215,26 +215,55 @@ pub fn toggle_mode(
                     "done",
                     &text,
                     if inserted {
-                        "Inserted & saved"
+                        "Inserted"
                     } else if copied {
-                        "Copied to clipboard"
+                        "Copied"
                     } else {
-                        "Saved to history"
+                        "Saved"
                     },
                 );
+                1350
             }
             Err(e) => {
-                emit_chime(&app, chimes, "dict_error");
-                status(&app, &state, bar_mode, "error", "", &e);
+                if !cancel.is_cancelled() {
+                    emit_chime(&app, chimes, "dict_error");
+                    crate::notifications::push_toast(
+                        &app,
+                        &state,
+                        "error",
+                        bar_mode,
+                        if bar_mode == "translate" { "Sage Translate" } else { "Sage Dictation" },
+                        &e,
+                        None,
+                    );
+                } else {
+                    emit_chime(&app, chimes, "dict_stop");
+                }
+                status(&app, &state, bar_mode, if cancel.is_cancelled() { "idle" } else { "error" }, "", &e);
+                0
             }
             _ => {
                 emit_chime(&app, chimes, "dict_stop");
                 status(&app, &state, bar_mode, "idle", "", "Cancelled");
+                0
             }
-        }
+        };
         *slot = None;
         drop(slot);
         crate::tray::refresh_tray_menu(&app, &state);
+        if auto_close_delay_ms == 0 {
+            crate::pills::close_compact_bar(&app, bar_mode);
+        } else {
+            let close_app = app.clone();
+            let close_state = Arc::clone(&state);
+            let close_mode = bar_mode.to_string();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(auto_close_delay_ms)).await;
+                if close_state.dictation.lock().unwrap().is_none() {
+                    crate::pills::close_compact_bar(&close_app, &close_mode);
+                }
+            });
+        }
     });
     Ok(())
 }
@@ -346,7 +375,8 @@ async fn record(
         .map_err(|_| "Audio upload timed out")?
         .map_err(|e| e.to_string())?;
     }
-    let text = transcript.text().trim();
+    let text_full = transcript.text();
+    let text = text_full.trim();
     if text.is_empty() {
         Err("No final transcript received. Check your language and model.".into())
     } else {

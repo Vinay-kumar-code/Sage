@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -642,18 +644,35 @@ pub fn sage_live_tool_declarations() -> serde_json::Value {
                 },
                 {
                     "name": "highlight",
-                    "description": "Guide the user by outlining a target region on screen with a floating annotation.",
+                    "description": "Draw a glowing Skydive-style click-through visual guide directly on top of the user's screen (shapes: pointer, arrow, circle, rect, spotlight, step, textbox). Pass either pixel coords (x, y) or normalized coords [0..1] (norm_x, norm_y).",
                     "parameters": {
                         "type": "OBJECT",
                         "properties": {
-                            "label": { "type": "STRING", "description": "Short instruction shown beside the control." },
+                            "label": { "type": "STRING", "description": "Short action callout like 'Click here' or 'Enable Dark Mode'." },
+                            "shape": { "type": "STRING", "description": "pointer, arrow, circle, rect, spotlight, step, line, or textbox" },
                             "norm_x": { "type": "NUMBER" },
                             "norm_y": { "type": "NUMBER" },
                             "norm_w": { "type": "NUMBER" },
-                            "norm_h": { "type": "NUMBER" }
+                            "norm_h": { "type": "NUMBER" },
+                            "norm_end_x": { "type": "NUMBER" },
+                            "norm_end_y": { "type": "NUMBER" },
+                            "x": { "type": "INTEGER" },
+                            "y": { "type": "INTEGER" },
+                            "width": { "type": "INTEGER" },
+                            "height": { "type": "INTEGER" },
+                            "end_x": { "type": "INTEGER" },
+                            "end_y": { "type": "INTEGER" },
+                            "step": { "type": "INTEGER", "description": "Optional step badge number (1, 2, 3...)" },
+                            "duration_secs": { "type": "INTEGER" },
+                            "color": { "type": "STRING" }
                         },
-                        "required": ["label", "norm_x", "norm_y", "norm_w", "norm_h"]
+                        "required": ["label"]
                     }
+                },
+                {
+                    "name": "clear_guide",
+                    "description": "Remove all visual guide highlights, arrows, and pointers from the screen.",
+                    "parameters": { "type": "OBJECT", "properties": {} }
                 },
                 {
                     "name": "focus_window",

@@ -6,22 +6,19 @@ A Windows 11 personal assistant built with Rust, Tauri 2 and Svelte 5. Use dedic
 
 | Default shortcut | Action |
 | --- | --- |
-| `Ctrl+Alt+Space` | Show or hide the Sage AI floating bar |
-| `Ctrl+Alt+Shift+D` | Show or hide the Sage Dictation floating bar |
-| `Ctrl+Alt+Shift+T` | Show or hide the Sage Translate floating bar |
-| `Ctrl+Alt+J` | Start voice chat with the AI bar, or end the active session |
-| `Ctrl+Alt+D` | Start or finish dictation in your current editor |
-| `Ctrl+Alt+T` | Start or finish live translation into your target language (defaults to English) |
+| `Ctrl+Alt+J` | Start voice chat with the ultra-compact AI bar, or stop and auto-close it |
+| `Ctrl+Alt+D` | Start dictation with the floating bar & live text pill, or finish, paste, and auto-close |
+| `Ctrl+Alt+T` | Start live translation with the floating bar & live text pill, or finish, paste, and auto-close |
 | `Ctrl+Alt+G` | Toggle zero-click full-screen sharing |
-| `Ctrl+Alt+End` | Stop local voice, dictation, sharing and computer control |
+| `Ctrl+Alt+End` | Stop local voice, dictation, sharing, visual guides, and computer control |
 
-Change every bar and action binding in **Settings → Keyboard Shortcuts**. Apply the shortcuts and check registration status. Older settings with the original `Alt+J` default migrate on upgrade. Custom voice bindings are preserved.
+Change every action binding in **Settings → Keyboard Shortcuts**, and customize floating bar shape (`Pill`, `Rounded`, `Squircle`, `Sharp`, `Notch`), width, height, corners, opacity, blur, position, labels, and live feedback pill with an interactive preview in **Settings → Floating Bar Shape & Live Feedback**. Bars only appear while active (no close button needed) and auto-close when you stop with the same shortcut. Apply the shortcuts and check registration status. Older settings with the original `Alt+J` default migrate on upgrade, and removed idle-bar bindings are ignored cleanly. Custom voice bindings are preserved.
 
 **Voice, dictation, and translation** require a Gemini API key in **Connections**. Choose an available Live model for voice. Dictation (`Ctrl+Alt+D`) and translation (`Ctrl+Alt+T`) use dedicated tool-free sessions. Set a target language code such as `en`, `hi`, `te`, or `es` in Settings (blank defaults translation to English). The two model IDs in Settings are editable because account access and model availability vary. Pick a microphone (with a built-in 5-second live level test), spoken language hint, vocabulary, verbatim mode, chimes, clipboard keeping, or silence detection. A silence value of zero means finish manually.
 
-Start dictation or translation with the shortcut in a text field and wait for the listening cue. Keep the same field focused until the pill reports the result. Short single-line transcripts type via Win32 Unicode input; multiline or long transcripts paste via `Ctrl+V` (with automatic clipboard restore when clipboard keeping is off). Every completed transcript is saved locally in **Dictation History** inside Chat (search, stats, WPM, copy, reuse, delete, clear, and JSON export). Sage checks for native password controls, but custom and web fields can share a window handle. Turn off automatic insertion for sensitive work. Audio is sent to Gemini. Dictation and assistant conversations take turns using the microphone.
+Start dictation or translation with the shortcut in a text field and wait for the listening cue. A compact pill underneath the floating bar streams live spoken/translated text so you can confirm Sage is hearing every word. Repeated cumulative Gemini Live snapshots are automatically deduplicated, and Alt-menu masking + modifier-release waiting prevent `Ctrl+Alt+D` / `Ctrl+Alt+T` from selecting browser menu bars when pasting. Keep the same field focused until the bar finishes. Short single-line transcripts type via Win32 Unicode input; multiline or longer transcripts (>240 chars) paste via `Ctrl+V` with hardware scan codes (and automatic clipboard restore when clipboard keeping is off). Every completed transcript is saved locally in **Dictation History** inside Conversations (search, stats, WPM, copy, reuse, delete, clear, and JSON export). Sage checks for native password controls, but custom and web fields can share a window handle. Turn off automatic insertion for sensitive work. Audio is sent to Gemini. Dictation and assistant conversations take turns using the microphone.
 
-**Screen sharing** captures full-screen JPEG frames natively via Win32 GDI so Live tools (`inspect_screen` and `toggle_live_screen_vision`) can start sharing without clicking a picker. Continuous sharing checks for changes every two seconds and skips identical frames. Stop capture from the AI bar, Conversations, the tray, or `Ctrl+Alt+G`. Default computer control combines observation, guidance and execution, subject to permissions.
+**Screen sharing & visual guide** capture full-screen JPEG frames natively via Win32 GDI so Live tools (`inspect_screen` and `toggle_live_screen_vision`) can start sharing without clicking a picker. Continuous sharing checks for changes every two seconds and skips identical frames. Stop capture from the AI bar, Conversations, the tray, or `Ctrl+Alt+G`. Default computer control combines smooth Win32 `SendInput` navigation, focus switching (`AttachThreadInput`), and a transparent click-through **Visual Guide** overlay (`highlight` with `pointer`, `arrow`, `circle`, `rect`, `spotlight`, `step`, `line`, and `textbox`, plus `clear_guide` and preview buttons in **Connections → Computer Use Driver**).
 
 ## Focus and privacy
 

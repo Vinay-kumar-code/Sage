@@ -7,6 +7,7 @@
     type MicCaptureController
   } from './lib/liveClient';
   import type {
+    Annotation,
     AppSettings,
     ApprovalRequest,
     AuditEntry,
@@ -19,6 +20,7 @@
     DictationStatus,
     DictationRecord,
     DictationStats,
+    FloatingBarSettings,
     FocusSnapshot,
     HermesRunRecord,
     KeyStatus,
@@ -50,9 +52,10 @@
   import TimerPill from './lib/views/TimerPill.svelte';
   import FloatingWidget from './lib/views/FloatingWidget.svelte';
   import SystemToast from './lib/views/SystemToast.svelte';
+  import OverlayView from './lib/views/OverlayView.svelte';
 
   type Tab = 'chat' | 'tasks' | 'timers' | 'widgets' | 'memory' | 'connections' | 'settings';
-  type ViewMode = 'main' | 'compact' | 'widget' | 'timer_pill' | 'blackout' | 'system_toast';
+  type ViewMode = 'main' | 'compact' | 'widget' | 'timer_pill' | 'blackout' | 'system_toast' | 'overlay';
 
   function detectInitialView(): { mode: ViewMode; barMode: CompactBarMode; targetId: string | null } {
     if (typeof window === 'undefined') {
@@ -66,7 +69,7 @@
     const viewQ = searchParams.get('view');
     const barQ = searchParams.get('mode');
     const barMode: CompactBarMode = barQ === 'dictation' || barQ === 'translate' ? barQ : 'ai';
-    if (viewQ === 'compact' || viewQ === 'widget' || viewQ === 'timer_pill' || viewQ === 'blackout' || viewQ === 'system_toast') {
+    if (viewQ === 'compact' || viewQ === 'widget' || viewQ === 'timer_pill' || viewQ === 'blackout' || viewQ === 'system_toast' || viewQ === 'overlay') {
       return { mode: viewQ, barMode, targetId: searchParams.get('id') };
     }
     return { mode: 'main', barMode: 'ai', targetId: null };
@@ -81,14 +84,16 @@
       ? `compact-${initial.barMode}`
       : initial.mode === 'system_toast'
         ? 'system-toast'
-        : initial.mode === 'widget' && initial.targetId
-          ? `widget-${initial.targetId}`
-          : initial.mode === 'timer_pill' && initial.targetId
-            ? `timer-${initial.targetId}`
-            : 'main'
+        : initial.mode === 'overlay'
+          ? 'overlay-primary'
+          : initial.mode === 'widget' && initial.targetId
+            ? `widget-${initial.targetId}`
+            : initial.mode === 'timer_pill' && initial.targetId
+              ? `timer-${initial.targetId}`
+              : 'main'
   );
 
-  if (initial.mode === 'compact' || initial.mode === 'widget' || initial.mode === 'timer_pill' || initial.mode === 'system_toast') {
+  if (initial.mode === 'compact' || initial.mode === 'widget' || initial.mode === 'timer_pill' || initial.mode === 'system_toast' || initial.mode === 'overlay') {
     document.documentElement.classList.add('transparent-window');
   }
 
@@ -105,6 +110,7 @@
   let dictation = $state<DictationStatus>({ phase: 'idle', mode: '', preview: '', message: '' });
   let dictating = $derived(['connecting','listening','processing'].includes(dictation.phase));
   let systemToasts: SystemToastItem[] = $state([]);
+  let annotations: Annotation[] = $state([]);
   let sessions: ChatSession[] = $state([]);
   let sessionAudit: AuditEntry[] = $state([]);
   let dictMic: MicCaptureController | null = null;
@@ -122,10 +128,11 @@
 
   let settings: AppSettings = $state({
     appearance: { accentColor: '#58B994', themeMode: 'dark', followWindowsAccent: false, reducedMotion: false, recentColors: ['#58B994', '#3B82F6', '#E07A5F', '#A78BFA'] },
-    shortcuts: { summon: 'Ctrl+Alt+Space', voiceToggle: 'Ctrl+Alt+J', pushToTalk: 'Ctrl+Alt+V', screenPicker: 'Ctrl+Alt+G', emergencyStop: 'Ctrl+Alt+End', dictation: 'Ctrl+Alt+D', translateDictation: 'Ctrl+Alt+T', dictationBar: 'Ctrl+Alt+Shift+D', translateBar: 'Ctrl+Alt+Shift+T' },
+    shortcuts: { voiceToggle: 'Ctrl+Alt+J', pushToTalk: 'Ctrl+Alt+V', screenPicker: 'Ctrl+Alt+G', emergencyStop: 'Ctrl+Alt+End', dictation: 'Ctrl+Alt+D', translateDictation: 'Ctrl+Alt+T' },
     voice: { dictationModel: 'gemini-3.5-transcribe-live', translationModel: 'gemini-3.5-live-translate-preview', translateTo: '', dictationLanguages: [], vocabulary: [], verbatim: false, autoInsert: true, copyToClipboard: true, pasteMultiline: true, silenceMs: 0, speakCompletions: false, enabled: true, wakeWordEnabled: false, wakeSensitivity: 0.55, noiseCalibration: 0.4, echoSuppression: true, language: 'en-US', voiceName: 'Puck', speechSpeed: 1, chimeEnabled: true, inputDevice: null, muted: false, recognitionMode: 'local' },
     providers: { activeRoute: 'gemini_live', localOnly: false, geminiLiveModel: 'gemini-4-live', geminiLiveApiVersion: 'auto', hermesBaseUrl: '', hermesProfile: 'default', hermesModel: null },
     focus: { strictEyeCareEnabled: false, eyeCareIntervalSecs: 1200, eyeCareBreakSecs: 20, eyeCareWarningSecs: 15, eyeCareBlankScreen: true, eyeCareStrictMode: true, eyeCareAllowMediaPause: true, pomodoroFocusMins: 25, pomodoroBreakMins: 5, timerPillsHidden: false, healthAlertsEnabled: true, batteryLowPct: 20, batteryFullPct: 95, highRamPct: 90, highCpuPct: 92, highTempC: 88, quietHoursEnabled: false, quietHoursStart: '22:00', quietHoursEnd: '07:00', timerChimeEnabled: true, spokenAlertsEnabled: false },
+    floatingBar: (typeof window !== 'undefined' && window.__SAGE_BAR_CONFIG__) ? { ...window.__SAGE_BAR_CONFIG__ } : { shape: 'pill', cornerRadius: 999, widthPx: 196, heightPx: 38, opacity: 0.86, blur: 24, showLabels: false, showFeedbackPill: true, feedbackMaxWidth: 340, position: 'top_center', accentTint: true },
     launchAtSignIn: false,
     notesDir: 'Documents/Sage/Notes',
     outputDir: 'Outputs',
@@ -296,6 +303,10 @@
     if (viewMode === 'compact' || viewMode === 'timer_pill') {
       return;
     }
+    if (viewMode === 'overlay') {
+      annotations = await invokeCmd<Annotation[]>('list_annotations').catch(() => []);
+      return;
+    }
     if (viewMode === 'system_toast') {
       systemToasts = await invokeCmd<SystemToastItem[]>('get_system_toasts').catch(() => []);
       return;
@@ -351,6 +362,9 @@
         document.documentElement.classList.add('transparent-window');
       } else if (win.label === 'system-toast') {
         viewMode = 'system_toast';
+        document.documentElement.classList.add('transparent-window');
+      } else if (win.label.startsWith('overlay-')) {
+        viewMode = 'overlay';
         document.documentElement.classList.add('transparent-window');
       } else if (win.label.startsWith('widget-')) {
         viewMode = 'widget';
@@ -764,6 +778,14 @@
         cleanups.push(await listenEvent<SystemToastItem[]>('sage:toasts', (list) => { systemToasts = list; }));
         cleanups.push(await listenEvent<string>('sage:toast-sound', (kind) => chime(kind)));
       }
+      if (viewMode === 'overlay') {
+        cleanups.push(await listenEvent<Annotation[]>('sage:annotations', (list) => { annotations = list; }));
+      }
+      if (viewMode === 'compact') {
+        cleanups.push(await listenEvent<FloatingBarSettings>('sage:bar-style', (cfg) => {
+          settings = { ...settings, floatingBar: cfg };
+        }));
+      }
       if (viewMode === 'main' || viewMode === 'compact') {
         cleanups.push(await listenEvent<DictationStatus>('sage:dictation', updateDictation));
         if (isTauri()) await updateDictation(await invokeCmd<DictationStatus>('dictation_status'));
@@ -895,6 +917,7 @@
 {#if viewMode === 'compact'}
   <CompactBar
     {barMode}
+    barConfig={settings.floatingBar}
     shortcuts={settings.shortcuts}
     voice={settings.voice}
     toolMode={settings.toolExecutionMode}
@@ -914,8 +937,9 @@
     onToggleScreenShare={toggleNativeScreenShare}
     onToggleToolMode={toggleToolMode}
     onTogglePills={() => invokeCmd('set_timer_pills_hidden', { hidden: !focus.pillsHidden }).catch(() => {})}
-    onClose={closeSelf}
   />
+{:else if viewMode === 'overlay'}
+  <OverlayView {annotations} />
 {:else if viewMode === 'system_toast'}
   <SystemToast
     toasts={systemToasts}
@@ -987,14 +1011,23 @@
           <span class="nav-label">{dictating ? "Dictation active" : liveActive ? 'End Live' : 'Voice · ' + settings.shortcuts.voiceToggle}</span>
         </button>
         <div class="row" style="gap:4px;">
-          <button class="btn btn-sm btn-pill" style="flex:1;padding:5px 7px;" title={`Sage AI bar (${settings.shortcuts.summon})`} onclick={() => invokeCmd('toggle_compact_bar_cmd', { mode: 'ai' }).catch((e) => flash(String(e)))}>
-            <span class="nav-label">AI</span>
+          <button
+            class={['btn btn-sm btn-pill', { 'btn-danger': dictating && dictation.mode !== 'translate' }]}
+            style="flex:1;padding:5px 7px;"
+            title={`Start / finish dictation (${settings.shortcuts.dictation})`}
+            disabled={liveActive || (dictating && dictation.mode === 'translate')}
+            onclick={toggleDictation}
+          >
+            <span class="nav-label">{dictating && dictation.mode !== 'translate' ? 'Finish' : 'Dictate'}</span>
           </button>
-          <button class="btn btn-sm btn-pill" style="flex:1;padding:5px 7px;" title={`Sage Dictation bar (${settings.shortcuts.dictationBar})`} onclick={() => invokeCmd('toggle_compact_bar_cmd', { mode: 'dictation' }).catch((e) => flash(String(e)))}>
-            <span class="nav-label">Dict</span>
-          </button>
-          <button class="btn btn-sm btn-pill" style="flex:1;padding:5px 7px;" title={`Sage Translate bar (${settings.shortcuts.translateBar})`} onclick={() => invokeCmd('toggle_compact_bar_cmd', { mode: 'translate' }).catch((e) => flash(String(e)))}>
-            <span class="nav-label">Tr</span>
+          <button
+            class={['btn btn-sm btn-pill', { 'btn-danger': dictating && dictation.mode === 'translate' }]}
+            style="flex:1;padding:5px 7px;"
+            title={`Start / finish translation (${settings.shortcuts.translateDictation})`}
+            disabled={liveActive || (dictating && dictation.mode !== 'translate')}
+            onclick={toggleTranslate}
+          >
+            <span class="nav-label">{dictating && dictation.mode === 'translate' ? 'Finish' : 'Translate'}</span>
           </button>
         </div>
       </div>
@@ -1198,6 +1231,16 @@
           onCuaFocusWindow={(query, hwnd) => invokeCmd<CuaExecutionResult>('cua_focus_window', { query, hwnd: hwnd ?? null })}
           onCuaExecute={(action) => invokeCmd<CuaExecutionResult>('cua_execute', { action })}
           onCuaClearGrant={async () => { runtime = await invokeCmd<RuntimeSnapshot>('cua_clear_grant'); cuaStatus = await invokeCmd('cua_self_test'); flash('Cleared app lock; back in Default unified mode.'); }}
+          onPreviewGuide={async (kind) => {
+            if (!isTauri()) { flash('Visual guide overlay runs in the Windows desktop app.'); return; }
+            await invokeCmd('preview_guide_demo', { kind });
+            flash(`Showing click-through ${kind} guide for 6 seconds.`);
+          }}
+          onClearGuide={async () => {
+            if (!isTauri()) return;
+            await invokeCmd('clear_guide_overlay');
+            flash('Guide overlay cleared.');
+          }}
           onSaveMcp={async (srv) => {
             try {
               mcpServers = await invokeCmd('save_mcp_server', { server: srv });

@@ -10,7 +10,7 @@ use sage_models::{
     build_audio_stream_end_msg, build_client_text_msg, build_realtime_audio_msg,
     build_realtime_video_msg, build_tool_response_msg, connect_gemini_live_with_fallback,
 };
-use sage_overlay::{Annotation, AnnotationKind, AnnotationOp};
+use sage_overlay::{Annotation, AnnotationKind};
 use serde::Serialize;
 use serde_json::json;
 use std::sync::Arc;
@@ -280,33 +280,77 @@ pub(crate) fn execute_live_tool(
             )
         }
         "highlight" => {
-            let label = args["label"].as_str().unwrap_or("Look here").to_string();
-            let nx = args["norm_x"].as_f64().unwrap_or(0.25) as f32;
-            let ny = args["norm_y"].as_f64().unwrap_or(0.25) as f32;
-            let nw = args["norm_w"].as_f64().unwrap_or(0.2) as f32;
-            let nh = args["norm_h"].as_f64().unwrap_or(0.1) as f32;
+            let label = args["label"].as_str().unwrap_or("Click here").to_string();
+            let shape = args["shape"].as_str().unwrap_or("pointer").trim().to_ascii_lowercase();
             let m = sage_windows::get_screen_metrics();
-            let sw = m.primary_width.max(1) as f32;
-            let sh = m.primary_height.max(1) as f32;
+            let (scale, _, _, _, _) = crate::overlay::monitor_scale_and_bounds(app);
+            let scale_f = scale.max(1.0) as f32;
+            let sw = (m.primary_width.max(1) as f32) / scale_f;
+            let sh = (m.primary_height.max(1) as f32) / scale_f;
+
+            let (x, y, w, h) = if let (Some(px), Some(py)) = (args["x"].as_f64(), args["y"].as_f64()) {
+                let pw = args["width"].as_f64().unwrap_or(120.0) as f32 / scale_f;
+                let ph = args["height"].as_f64().unwrap_or(56.0) as f32 / scale_f;
+                (px as f32 / scale_f, py as f32 / scale_f, pw.max(24.0), ph.max(24.0))
+            } else {
+                let nx = args["norm_x"].as_f64().unwrap_or(0.5) as f32;
+                let ny = args["norm_y"].as_f64().unwrap_or(0.5) as f32;
+                let nw = args["norm_w"].as_f64().unwrap_or(0.14) as f32;
+                let nh = args["norm_h"].as_f64().unwrap_or(0.08) as f32;
+                (
+                    nx.clamp(0.0, 1.0) * sw,
+                    ny.clamp(0.0, 1.0) * sh,
+                    nw.clamp(0.01, 1.0) * sw,
+                    nh.clamp(0.01, 1.0) * sh,
+                )
+            };
+            let kind = match shape.as_str() {
+                "circle" | "ring" => AnnotationKind::Circle,
+                "oval" => AnnotationKind::Oval,
+                "arrow" => AnnotationKind::Arrow,
+                "line" => AnnotationKind::Line,
+                "rect" | "box" => AnnotationKind::Rect,
+                "spotlight" => AnnotationKind::Spotlight,
+                "step" => AnnotationKind::Step,
+                "text" | "textbox" => AnnotationKind::TextBox,
+                _ => AnnotationKind::Pointer,
+            };
+            let end_x = args["end_x"]
+                .as_f64()
+                .map(|v| v as f32 / scale_f)
+                .or_else(|| args["norm_end_x"].as_f64().map(|v| (v as f32).clamp(0.0, 1.0) * sw));
+            let end_y = args["end_y"]
+                .as_f64()
+                .map(|v| v as f32 / scale_f)
+                .or_else(|| args["norm_end_y"].as_f64().map(|v| (v as f32).clamp(0.0, 1.0) * sh));
+            let step_number = args["step"].as_u64().map(|v| v as u32);
+            let lifetime_secs = Some(args["duration_secs"].as_u64().unwrap_or(8).clamp(1, 30));
+            let color = args["color"]
+                .as_str()
+                .filter(|s| s.starts_with('#'))
+                .map(String::from)
+                .unwrap_or_else(|| {
+                    state
+                        .settings
+                        .lock()
+                        .expect("settings lock")
+                        .appearance
+                        .accent_color
+                        .clone()
+                });
             let ann = Annotation {
                 id: sage_core::new_id("ann"),
-                kind: AnnotationKind::Rect,
+                kind,
                 monitor_id: "primary".to_string(),
-                x: nx.clamp(0.0, 1.0) * sw,
-                y: ny.clamp(0.0, 1.0) * sh,
-                width: nw.clamp(0.01, 1.0) * sw,
-                height: nh.clamp(0.01, 1.0) * sh,
+                x,
+                y,
+                width: w,
+                height: h,
                 stroke_width: 3.0,
-                corner_radius: 8.0,
-                color: state
-                    .settings
-                    .lock()
-                    .expect("settings lock")
-                    .appearance
-                    .accent_color
-                    .clone(),
+                corner_radius: 12.0,
+                color,
                 fill_color: None,
-                opacity: 0.95,
+                opacity: 0.96,
                 text: Some(label.clone()),
                 emoji: None,
                 font_size: 14.0,
@@ -314,18 +358,20 @@ pub(crate) fn execute_live_tool(
                 anchor_id: None,
                 accessible_label: label.clone(),
                 created_at: Utc::now(),
-                lifetime_secs: Some(8),
+                lifetime_secs,
+                end_x,
+                end_y,
+                step_number,
             };
-            let list = {
-                let mut ov = state.overlay.lock().expect("ov lock");
-                ov.apply(AnnotationOp::Create { annotation: ann });
-                ov.list()
-            };
-            let _ = app.emit("sage:annotations", &list);
+            crate::overlay::push_annotation(app, state, ann);
             (
-                json!({ "output": { "ok": true, "label": label } }),
-                format!("Highlight: {label}"),
+                json!({ "output": { "ok": true, "shape": shape, "label": label, "x": x, "y": y } }),
+                format!("Guide ({shape}): {label}"),
             )
+        }
+        "clear_guide" => {
+            crate::overlay::clear_annotations(app, state);
+            (json!({ "output": { "ok": true } }), "Cleared visual guide".to_string())
         }
         "focus_window" => {
             let query = args["query"].as_str().unwrap_or("").to_string();
@@ -341,6 +387,38 @@ pub(crate) fn execute_live_tool(
             let x = args["x"].as_i64().unwrap_or(0) as i32;
             let y = args["y"].as_i64().unwrap_or(0) as i32;
             let button = args["button"].as_str().unwrap_or("left").to_string();
+            let (scale, ox, oy, _, _) = crate::overlay::monitor_scale_and_bounds(app);
+            let sf = scale.max(1.0) as f32;
+            let accent = state.settings.lock().unwrap().appearance.accent_color.clone();
+            crate::overlay::push_annotation(
+                app,
+                state,
+                Annotation {
+                    id: sage_core::new_id("clk"),
+                    kind: AnnotationKind::Pointer,
+                    monitor_id: "primary".to_string(),
+                    x: x as f32 / sf - ox as f32,
+                    y: y as f32 / sf - oy as f32,
+                    width: 44.0,
+                    height: 44.0,
+                    stroke_width: 2.5,
+                    corner_radius: 999.0,
+                    color: accent,
+                    fill_color: None,
+                    opacity: 0.92,
+                    text: None,
+                    emoji: None,
+                    font_size: 12.0,
+                    pulse: true,
+                    anchor_id: None,
+                    accessible_label: format!("Clicking {button}"),
+                    created_at: Utc::now(),
+                    lifetime_secs: Some(2),
+                    end_x: None,
+                    end_y: None,
+                    step_number: None,
+                },
+            );
             let res = state
                 .cua
                 .lock()
@@ -490,7 +568,7 @@ pub async fn start_live_session(
     } else {
         "Tool mode is NORMAL: sensitive actions (like power control, file writes, clipboard edits, screen capture) will ask the user for consent."
     };
-    sys_prompt.push_str(&format!("\n\nYou are Sage, a concise real-time Windows 11 desktop voice assistant running in Default unified mode (Observe, Guide, and Execute tools are all available together). {tool_mode_note} You can start normal timers, stopwatches, Pomodoro timers, and 20-20-20 eye-care timers, control floating timer pills, inspect open windows, highlight regions, focus apps, click, drag, scroll, type text (never passwords), press keyboard shortcuts, search the web, fetch webpages, check weather and Wikipedia, read/write the clipboard, inspect approved folders, save notes, take screenshots, generate images, run local utilities, remember facts, delegate to Hermes, and request power actions. Calling inspect_screen captures and sends a fresh full-screen frame directly with no button click; calling toggle_live_screen_vision(enabled=true) starts continuous full-screen live vision automatically every 2 seconds (pass monitor='all' for multi-monitor). When the user shares their screen, analyze the live JPEG frames clearly and concisely. Keep spoken answers natural and brief unless asked for detail."));
+    sys_prompt.push_str(&format!("\n\nYou are Sage, a concise real-time Windows 11 desktop voice assistant running in Default unified mode (Observe, Guide, and Execute tools are all available together). {tool_mode_note} You can start normal timers, stopwatches, Pomodoro timers, and 20-20-20 eye-care timers, control floating timer pills, inspect open windows, draw Skydive-style visual guides directly on top of the user's screen with `highlight` (shapes: `pointer`, `arrow`, `circle`, `rect`, `spotlight`, `step`, with either normalized `norm_x`/`norm_y` or pixel `x`/`y`, and `clear_guide` to erase them), focus apps, click, drag, scroll, type text (never passwords), press keyboard shortcuts, search the web, fetch webpages, check weather and Wikipedia, read/write the clipboard, inspect approved folders, save notes, take screenshots, generate images, run local utilities, remember facts, delegate to Hermes, and request power actions. Calling inspect_screen captures and sends a fresh full-screen frame directly with no button click; calling toggle_live_screen_vision(enabled=true) starts continuous full-screen live vision automatically every 2 seconds (pass monitor='all' for multi-monitor). When guiding a user on where to click, call `highlight` with shape='pointer' (or 'arrow' / 'circle' / 'spotlight' / 'step') so a glowing click-through indicator appears right over the button on their screen. Keep spoken answers natural and brief unless asked for detail."));
 
     *state.voice_state.lock().expect("voice lock") = VoiceState::Thinking;
     *state.last_error.lock().expect("err lock") = None;
@@ -652,6 +730,7 @@ pub async fn start_live_session(
             }
         }
         if task_state.live.lock().unwrap().is_none() {
+            crate::pills::close_compact_bar(&task_app, "ai");
             emit_live(
                 &task_app,
                 LiveEventPayload::Closed {
@@ -835,6 +914,7 @@ pub fn stop_live_session(app: &AppHandle, state: &Arc<AppState>) {
         }
     }
     *state.voice_state.lock().expect("voice lock") = VoiceState::Ready;
+    crate::pills::close_compact_bar(app, "ai");
     refresh_tray_menu(app, state);
     let _ = app.emit("sage:state-changed", ());
 }
