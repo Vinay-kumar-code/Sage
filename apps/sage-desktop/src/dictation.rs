@@ -341,12 +341,29 @@ async fn record(
                     Some(Ok(Message::Binary(b))) => b.to_vec(),
                     Some(Ok(Message::Ping(p))) => { sink.send(Message::Pong(p)).await.map_err(|e| e.to_string())?; continue; }
                     Some(Ok(Message::Pong(_))) => continue,
+                    Some(Ok(Message::Close(frame))) => {
+                        if finishing && tail == 0 {
+                            break;
+                        }
+                        let detail = frame
+                            .map(|f| format!("{} {}", f.code, f.reason))
+                            .unwrap_or_else(|| "closed".into());
+                        return Err(format!("Dictation disconnected ({detail}). No text inserted."));
+                    }
                     _ if finishing && tail == 0 => break,
                     _ => return Err("Dictation disconnected. No text inserted.".into())
                 };
                 let v: serde_json::Value = serde_json::from_slice(&msg).map_err(|_| "Invalid dictation event")?;
-                if v.get("goAway").is_some() || v.get("error").is_some() {
-                    return Err("Dictation session expired or rejected".into());
+                if let Some(err) = v.get("error") {
+                    let msg = err["message"].as_str().unwrap_or("request rejected");
+                    let clean: String = msg.chars().take(200).collect();
+                    return Err(format!("Session rejected: {clean}"));
+                }
+                if v.get("goAway").is_some() {
+                    if !transcript.text().trim().is_empty() {
+                        break;
+                    }
+                    return Err("Session expired (goAway). No text inserted.".into());
                 }
                 let content = &v["serverContent"];
                 let updated = transcript.update(content, translate);

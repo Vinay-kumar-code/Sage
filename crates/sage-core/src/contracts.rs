@@ -221,7 +221,7 @@ impl Default for VoiceSettings {
             enabled: true,
             wake_word_enabled: false,
             dictation_model: "gemini-3.5-transcribe-live".into(),
-            translation_model: "gemini-3.5-live-translate-preview".into(),
+            translation_model: "gemini-4-live-translate".into(),
             translate_to: String::new(),
             dictation_languages: vec![],
             vocabulary: vec![],

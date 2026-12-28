@@ -155,7 +155,7 @@
   let activeCat = $state('All');
 
   const previewRuntime: RuntimeSnapshot = {
-    version: '1.2.0',
+    version: '1.2.1',
     voiceState: 'listening',
     controlMode: 'default',
     liveActive: true,
@@ -540,7 +540,20 @@
         {#if micTesting || micTestLevel > 0}<meter min="0" max="1" value={micTestLevel} style="width:100%;" aria-label="Microphone test level"></meter>{/if}
         {#if micTestMsg}<div class="subtle">{micTestMsg}</div>{/if}
         <label class="field">Transcription<input class="input mono" bind:value={settings.voice.dictationModel}/></label>
-        <label class="field">Translation<input class="input mono" bind:value={settings.voice.translationModel}/></label>
+        <label class="field">Translation<input class="input mono" bind:value={settings.voice.translationModel} placeholder="gemini-4-live-translate"/></label>
+        <div class="row-wrap" style="gap:6px;">
+          <button
+            type="button"
+            class={['btn btn-sm btn-pill', { 'btn-primary': settings.voice.translationModel === 'gemini-4-live-translate' }]}
+            onclick={() => (settings.voice.translationModel = 'gemini-4-live-translate')}
+          >gemini-4-live-translate</button>
+          <button
+            type="button"
+            class={['btn btn-sm btn-pill', { 'btn-primary': settings.voice.translationModel === 'gemini-3.5-live-translate-preview' }]}
+            onclick={() => (settings.voice.translationModel = 'gemini-3.5-live-translate-preview')}
+          >gemini-3.5-live-translate-preview</button>
+        </div>
+        <div class="subtle">Live Translate connects over v1beta (v1alpha fallback) using audio output with live text transcripts. Spoken language hints, vocabulary, and filler-word settings apply to Dictation only.</div>
       </div>
     </details>
   </section>

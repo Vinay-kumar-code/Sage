@@ -371,11 +371,15 @@ impl Transcript {
 
         // 3. Deduplicate word-aligned suffix-prefix overlap (sliding window).
         if let Some(cut) = suffix_prefix_overlap_bytes(&full, raw) {
-            let tail = raw[cut..].trim_start();
-            if tail.is_empty() {
+            let tail = &raw[cut..];
+            if tail.trim().is_empty() {
                 return;
             }
-            append_spaced(&mut self.current_segment, tail, translate);
+            if translate {
+                self.current_segment.push_str(tail);
+            } else {
+                append_spaced(&mut self.current_segment, tail.trim_start(), false);
+            }
             return;
         }
 
@@ -550,5 +554,38 @@ mod dictation_tests {
         // Distinct Telugu words differing only by a trailing combining vowel mark must stay distinct.
         assert_ne!(normalize_word("క"), normalize_word("కి"));
         assert_eq!(normalize_word("నమస్కారం।"), normalize_word("నమస్కారం"));
+    }
+
+    #[test]
+    fn live_translate_ignores_pcm_audio_and_keeps_spaced_output_transcription() {
+        let mut t = Transcript::default();
+        // Source transcript and 24 kHz PCM inline audio chunks must not leak into translated text.
+        t.update(
+            &json!({
+                "inputTranscription": {"text": "Hello how are you", "languageCode": "en"},
+                "modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": "AAAA"}}]}
+            }),
+            true,
+        );
+        assert_eq!(t.text(), "");
+
+        t.update(
+            &json!({
+                "outputTranscription": {"text": "Hola,", "languageCode": "es"},
+                "modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": "BBBB"}}]}
+            }),
+            true,
+        );
+        t.update(
+            &json!({"outputTranscription": {"text": " cómo estás?", "languageCode": "es"}}),
+            true,
+        );
+        assert_eq!(t.text(), "Hola, cómo estás?");
+
+        // Overlapping translated chunk must preserve the space after the matched overlap.
+        let mut overlap = Transcript::default();
+        overlap.update(&json!({"outputTranscription": {"text": "Please open the settings page"}}), true);
+        overlap.update(&json!({"outputTranscription": {"text": "the settings page and save."}}), true);
+        assert_eq!(overlap.text(), "Please open the settings page and save.");
     }
 }

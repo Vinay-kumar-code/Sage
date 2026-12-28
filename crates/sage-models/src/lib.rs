@@ -212,27 +212,44 @@ fn decode_ws_text(msg: &Message) -> Option<String> {
     }
 }
 
+pub fn dictation_api_version_candidates() -> &'static [&'static str] {
+    &["v1beta", "v1alpha"]
+}
+
 pub fn dictation_setup(voice: &sage_core::VoiceSettings) -> serde_json::Value {
     let target = voice.translate_to.trim();
-    let model = if target.is_empty() {
-        &voice.dictation_model
-    } else {
-        &voice.translation_model
-    };
+    if !target.is_empty() {
+        // Live Translate models (gemini-4-live-translate and gemini-3.5-live-translate-preview)
+        // only accept AUDIO output modality; translated text streams via outputAudioTranscription.
+        // Keep inputAudioTranscription empty so transcribe-only fields (mode, languageCodes,
+        // customVocabulary) do not trigger setup rejections (1007).
+        return json!({
+            "setup": {
+                "model": normalize_live_model(&voice.translation_model),
+                "inputAudioTranscription": {},
+                "outputAudioTranscription": {},
+                "generationConfig": {
+                    "responseModalities": ["AUDIO"],
+                    "translationConfig": {
+                        "targetLanguageCode": target,
+                        "echoTargetLanguage": false
+                    }
+                }
+            }
+        });
+    }
     let mut setup = json!({
-        "model":normalize_live_model(model),
-        "generationConfig":{"responseModalities":["TEXT"]},
-        "inputAudioTranscription":{"languageCodes":voice.dictation_languages,"mode":if voice.verbatim{"VERBATIM"}else{"SMART"}}
+        "model": normalize_live_model(&voice.dictation_model),
+        "generationConfig": { "responseModalities": ["TEXT"] },
+        "inputAudioTranscription": {
+            "languageCodes": voice.dictation_languages,
+            "mode": if voice.verbatim { "VERBATIM" } else { "SMART" }
+        }
     });
     if !voice.vocabulary.is_empty() {
-        setup["inputAudioTranscription"]["customVocabulary"] = json!(voice.vocabulary)
+        setup["inputAudioTranscription"]["customVocabulary"] = json!(voice.vocabulary);
     }
-    if !target.is_empty() {
-        setup["generationConfig"]["translationConfig"] =
-            json!({"targetLanguageCode":target,"echoTargetLanguage":false});
-        setup["outputAudioTranscription"] = json!({});
-    }
-    json!({"setup":setup})
+    json!({ "setup": setup })
 }
 
 pub async fn connect_dictation(
@@ -244,7 +261,26 @@ pub async fn connect_dictation(
         .as_str()
         .unwrap_or_default()
         .to_owned();
-    try_connect_once(key, &model, "v1alpha", setup, "dictation").await
+    let mode = if voice.translate_to.trim().is_empty() {
+        "dictation"
+    } else {
+        "translate"
+    };
+    let mut errors = Vec::new();
+    for ver in dictation_api_version_candidates() {
+        match try_connect_once(key, &model, ver, setup.clone(), mode).await {
+            Ok(sess) => return Ok(sess),
+            Err(ModelError::WebSocket(msg)) => {
+                let is_timeout = msg.contains("Timed out");
+                errors.push(msg);
+                if is_timeout {
+                    break;
+                }
+            }
+            Err(err) => errors.push(err.to_string()),
+        }
+    }
+    Err(ModelError::WebSocket(errors.join(" | ")))
 }
 
 async fn try_connect_once(
@@ -789,16 +825,36 @@ pub fn sage_live_tool_declarations() -> serde_json::Value {
 }
 
 #[test]
-fn dictation_is_isolated_and_translation_uses_target_config() {
+fn dictation_is_isolated_and_translation_uses_audio_plus_transcriptions() {
     let mut v = sage_core::VoiceSettings::default();
     let payload = dictation_setup(&v);
+    assert_eq!(payload["setup"]["generationConfig"]["responseModalities"], json!(["TEXT"]));
     assert_eq!(payload["setup"]["inputAudioTranscription"]["mode"], "SMART");
+    assert!(payload["setup"].get("outputAudioTranscription").is_none());
     assert!(payload["setup"].get("tools").is_none());
+
+    // Simulate user having dictation-only hints set; translation must omit them.
     v.translate_to = "te".into();
-    assert_eq!(
-        dictation_setup(&v)["setup"]["generationConfig"]["translationConfig"]["targetLanguageCode"],
-        "te"
-    );
+    v.dictation_languages = vec!["en-IN".into()];
+    v.vocabulary = vec!["Sage".into()];
+    v.verbatim = true;
+
+    for model_id in ["gemini-4-live-translate", "gemini-3.5-live-translate-preview"] {
+        v.translation_model = model_id.into();
+        let tr = dictation_setup(&v);
+        let setup = &tr["setup"];
+        assert_eq!(setup["model"], format!("models/{model_id}"));
+        assert_eq!(setup["generationConfig"]["responseModalities"], json!(["AUDIO"]));
+        assert_eq!(
+            setup["generationConfig"]["translationConfig"],
+            json!({"targetLanguageCode": "te", "echoTargetLanguage": false})
+        );
+        assert_eq!(setup["inputAudioTranscription"], json!({}));
+        assert_eq!(setup["outputAudioTranscription"], json!({}));
+        assert!(setup.get("tools").is_none());
+    }
+
+    assert_eq!(dictation_api_version_candidates(), &["v1beta", "v1alpha"]);
 }
 
 #[cfg(test)]
