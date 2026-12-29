@@ -62,7 +62,7 @@ cargo test --workspace
 cargo clippy --workspace --all-targets
 ```
 
-The desktop target requires Tauri's native build dependencies. A browser preview cannot exercise global shortcuts, Windows input, the vault, native overlays or the tray. The [original design document](docs/SAGE.md) provides additional project context.
+The desktop target requires Tauri's native build dependencies. A browser preview cannot exercise global shortcuts, Windows input, the vault, native overlays or the tray. The [engineering documentation](docs/README.md) covers architecture, data flows, data model/APIs, and CI/release workflows ([original design spec](docs/SAGE.md)).
 
 ## Environment Configuration (`.env`)
 
