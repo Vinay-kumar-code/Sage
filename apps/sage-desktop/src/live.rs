@@ -20,7 +20,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 pub enum LiveOutgoing {
     Audio { data: String, sample_rate: u32 },
-    Video { data: String, mime_type: String },
+    Video { data: String, mime_type: String, cancel: Option<tokio_util::sync::CancellationToken> },
     AudioStreamEnd,
     ToolReply(serde_json::Value),
     Text { text: String },
@@ -29,6 +29,8 @@ pub enum LiveOutgoing {
 
 #[derive(Clone)]
 pub struct LiveSessionHandle {
+    pub session_id: String,
+    pub private: bool,
     pub tx: mpsc::Sender<LiveOutgoing>,
     pub cancel: tokio_util::sync::CancellationToken,
     pub model: String,
@@ -77,7 +79,7 @@ pub enum LiveEventPayload {
 }
 
 fn emit_live(app: &AppHandle, event: LiveEventPayload) {
-    let _ = app.emit("sage:live-event", &event);
+    let _ = app.emit_to("main", "sage:live-event", &event);
 }
 
 fn parse_pcm_sample_rate(mime_type: &str) -> u32 {
@@ -527,8 +529,6 @@ pub async fn start_live_session(
         return Err("Resume Sage before starting voice.".into());
     }
     let emergency = state.cancel_token.lock().unwrap().clone();
-    // Stop any previous session before establishing a new socket.
-    stop_live_session(&app, &state);
 
     let settings = state.settings.lock().expect("settings lock").clone();
     if settings.providers.local_only {
@@ -551,7 +551,7 @@ pub async fn start_live_session(
     let resolved_session = session_id
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| state.active_session_id.lock().unwrap().clone());
-    *state.active_session_id.lock().unwrap() = resolved_session.clone();
+
     let context = crate::tools::Context {
         session_id: resolved_session,
         workspace,
@@ -570,11 +570,26 @@ pub async fn start_live_session(
     };
     sys_prompt.push_str(&format!("\n\nYou are Sage, a concise real-time Windows 11 desktop voice assistant running in Default unified mode (Observe, Guide, and Execute tools are all available together). {tool_mode_note} You can start normal timers, stopwatches, Pomodoro timers, and 20-20-20 eye-care timers, control floating timer pills, inspect open windows, draw Skydive-style visual guides directly on top of the user's screen with `highlight` (shapes: `pointer`, `arrow`, `circle`, `rect`, `spotlight`, `step`, with either normalized `norm_x`/`norm_y` or pixel `x`/`y`, and `clear_guide` to erase them), focus apps, click, drag, scroll, type text (never passwords), press keyboard shortcuts, search the web, fetch webpages, check weather and Wikipedia, read/write the clipboard, inspect approved folders, save notes, take screenshots, generate images, run local utilities, remember facts, delegate to Hermes, and request power actions. Calling inspect_screen captures and sends a fresh full-screen frame directly with no button click; calling toggle_live_screen_vision(enabled=true) starts continuous full-screen live vision automatically every 2 seconds (pass monitor='all' for multi-monitor). When guiding a user on where to click, call `highlight` with shape='pointer' (or 'arrow' / 'circle' / 'spotlight' / 'step') so a glowing click-through indicator appears right over the button on their screen. Keep spoken answers natural and brief unless asked for detail."));
 
-    *state.voice_state.lock().expect("voice lock") = VoiceState::Thinking;
+    {
+        let mut pending = state.connecting.lock().unwrap();
+        if pending.is_some() || state.live.lock().unwrap().is_some() {
+            return Err("A Live session is already active or connecting.".into());
+        }
+        if context.cancel.is_cancelled() || state.settings.lock().unwrap().providers.local_only
+            || state.dictation.lock().unwrap().is_some() || state.cua.lock().unwrap().emergency_stopped {
+            return Err("Voice start cancelled".into());
+        }
+        *pending = Some(context.cancel.clone());
+        *state.active_session_id.lock().unwrap() = context.session_id.clone();
+        *state.voice_state.lock().unwrap() = VoiceState::Thinking;
+    }
     *state.last_error.lock().expect("err lock") = None;
     let _ = app.emit("sage:state-changed", ());
 
-    let sess = match connect_gemini_live_with_fallback(
+    let result = tokio::select! {
+        biased;
+        _ = context.cancel.cancelled() => return Err("Voice start cancelled".into()),
+        result = connect_gemini_live_with_fallback(
         &key,
         &settings.providers.gemini_live_model,
         &settings.providers.gemini_live_api_version,
@@ -582,24 +597,30 @@ pub async fn start_live_session(
         &sys_prompt,
         settings.providers.local_only,
         &extra,
-    )
-    .await
-    {
+        ) => result,
+    };
+    let mut pending = state.connecting.lock().unwrap();
+    if context.cancel.is_cancelled() {
+        return Err("Voice start cancelled".into());
+    }
+    *pending = None;
+    let sess = match result {
         Ok(s) => s,
         Err(e) => {
             let msg = e.to_string();
             *state.voice_state.lock().expect("voice lock") = VoiceState::Disconnected;
             *state.last_error.lock().expect("err lock") = Some(msg.clone());
+            drop(pending);
             emit_live(&app, LiveEventPayload::Error { message: msg.clone() });
             let _ = app.emit("sage:state-changed", ());
             return Err(msg);
         }
     };
 
-    if context.cancel.is_cancelled()
-        || state.settings.lock().unwrap().providers.local_only
-        || state.dictation.lock().unwrap().is_some()
-    {
+    if state.settings.lock().unwrap().providers.local_only || state.dictation.lock().unwrap().is_some() {
+        *state.voice_state.lock().unwrap() = VoiceState::Ready;
+        drop(pending);
+        let _ = app.emit("sage:state-changed", ());
         return Err("Voice start cancelled".into());
     }
     *state.frame_filter.lock().unwrap() = Default::default();
@@ -609,6 +630,8 @@ pub async fn start_live_session(
 
     let (tx, mut rx) = mpsc::channel::<LiveOutgoing>(128);
     let handle = LiveSessionHandle {
+        session_id: context.session_id.clone(),
+        private: context.private,
         cancel: context.cancel.clone(),
         tx: tx.clone(),
         model: model.clone(),
@@ -621,6 +644,14 @@ pub async fn start_live_session(
     } else {
         VoiceState::Listening
     };
+    drop(pending);
+    let _ = crate::pills::open_compact_bar(&app, &state, "ai", false);
+    if context.cancel.is_cancelled() {
+        if state.live.lock().unwrap().is_none() {
+            crate::pills::close_compact_bar(&app, "ai");
+        }
+        return Err("Voice start cancelled".into());
+    }
     emit_live(
         &app,
         LiveEventPayload::Ready {
@@ -652,7 +683,8 @@ pub async fn start_live_session(
                                 break;
                             }
                         }
-                        Some(LiveOutgoing::Video { data, mime_type }) => {
+                        Some(LiveOutgoing::Video { data, mime_type, cancel }) => {
+                            if cancel.is_some_and(|token| token.is_cancelled()) { continue; }
                             let msg = build_realtime_video_msg(&data, &mime_type);
                             if let Err(e) = ws_sink.send(Message::Text(msg.to_string().into())).await {
                                 close_reason = format!("Video frame send failed: {e}");
@@ -715,12 +747,14 @@ pub async fn start_live_session(
         }
 
         context.cancel.cancel();
-        crate::vision::stop_native_screen_share(&task_state);
         // Only clear global state if this task is still the active handle.
-        {
+        let owned = {
             let mut slot = task_state.live.lock().expect("live lock");
-            if slot.as_ref().map(|h| h.tx.same_channel(&tx)).unwrap_or(false) {
+            let owned = slot.as_ref().is_some_and(|h| h.tx.same_channel(&tx));
+            if owned {
                 *slot = None;
+                crate::vision::stop_native_screen_share(&task_state);
+                task_state.audio.lock().unwrap().stop_speech();
                 let mut share = task_state.share.lock().expect("share lock");
                 let mut q = task_state.frame_queue.lock().expect("q lock");
                 if share.active {
@@ -728,8 +762,9 @@ pub async fn start_live_session(
                 }
                 *task_state.voice_state.lock().expect("voice lock") = VoiceState::Ready;
             }
-        }
-        if task_state.live.lock().unwrap().is_none() {
+            owned
+        };
+        if owned && task_state.live.lock().unwrap().is_none() {
             crate::pills::close_compact_bar(&task_app, "ai");
             emit_live(
                 &task_app,
@@ -896,11 +931,15 @@ fn handle_server_json(
 }
 
 pub fn stop_live_session(app: &AppHandle, state: &Arc<AppState>) {
+    if let Some(start) = state.connecting.lock().unwrap().take() {
+        start.cancel();
+    }
     crate::vision::stop_native_screen_share(state);
     let maybe_handle = state.live.lock().expect("live lock").take();
     if let Some(handle) = maybe_handle {
         handle.cancel.cancel();
         let _ = handle.tx.try_send(LiveOutgoing::Stop);
+        emit_live(app, LiveEventPayload::Closed { reason: "Stopped by user.".into() });
     }
     {
         let mut audio = state.audio.lock().expect("audio lock");

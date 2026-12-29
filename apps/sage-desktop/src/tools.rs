@@ -257,7 +257,7 @@ pub fn chat_action(intent: &sage_core::LocalIntent) -> Option<&'static str> {
         OpenWebsite { .. } => "open_website",
         OpenApplication { .. } => "open_application",
         MediaControl { .. } => "media_control",
-        Help | StopAllControl | ModelQuery { .. } | CreateWidgetPrompt { .. } => return None,
+        Help | InvalidTimer | StopAllControl | ModelQuery { .. } | CreateWidgetPrompt { .. } => return None,
     })
 }
 

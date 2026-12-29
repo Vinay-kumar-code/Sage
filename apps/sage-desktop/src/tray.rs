@@ -1,5 +1,5 @@
 use crate::live;
-use crate::pills::{close_compact_bar, open_compact_bar, sync_timer_pills_async};
+use crate::pills::sync_timer_pills_async;
 use crate::state::AppState;
 use sage_focus::{EyeCarePhase, TimerKind, TimerState};
 use std::sync::Arc;
@@ -73,7 +73,8 @@ fn build_tray_menu(app: &AppHandle, state: &Arc<AppState>) -> tauri::Result<Menu
         },
     )
     .build(app)?;
-    let dictating = state.dictation.lock().unwrap().is_some();
+    let recording = state.dictation.lock().unwrap().as_ref().map(|s| s.mode);
+    let dictating = recording.is_some();
     let dictate_item = MenuItemBuilder::with_id(
         "dictation",
         format!(
@@ -82,7 +83,7 @@ fn build_tray_menu(app: &AppHandle, state: &Arc<AppState>) -> tauri::Result<Menu
             sc.dictation
         ),
     )
-    .enabled(!live_active)
+    .enabled(!live_active && recording != Some("translate"))
     .build(app)?;
     let translate_item = MenuItemBuilder::with_id(
         "translate",
@@ -92,7 +93,7 @@ fn build_tray_menu(app: &AppHandle, state: &Arc<AppState>) -> tauri::Result<Menu
             sc.translate_dictation
         ),
     )
-    .enabled(!live_active)
+    .enabled(!live_active && recording != Some("dictation"))
     .build(app)?;
     let screenshot_item = MenuItemBuilder::with_id("screenshot", "Take Screenshot").build(app)?;
     let vision_item = MenuItemBuilder::with_id(
@@ -414,7 +415,8 @@ pub fn update_tray_tooltip(app: &AppHandle, state: &Arc<AppState>) {
 }
 
 pub fn toggle_native_vision(app: &AppHandle, state: &Arc<AppState>, action: &str) {
-    let is_sharing = state.share.lock().unwrap().active;
+    let active = state.share.lock().unwrap().active;
+    let is_sharing = active || state.native_share_cancel.lock().unwrap().is_some();
     let should_stop = action == "stop" || (action == "toggle" && is_sharing);
     if should_stop {
         crate::vision::stop_native_screen_share(state);
@@ -427,47 +429,8 @@ pub fn toggle_native_vision(app: &AppHandle, state: &Arc<AppState>, action: &str
         let _ = app.emit("sage:state-changed", ());
         return;
     }
-    let app = app.clone();
-    let state = Arc::clone(state);
-    tauri::async_runtime::spawn(async move {
-        if state.live.lock().unwrap().is_none() {
-            let s = state.settings.lock().unwrap().clone();
-            let sid = state.active_session_id.lock().unwrap().clone();
-            if let Err(e) = live::start_live_session(
-                app.clone(),
-                Arc::clone(&state),
-                Some(sid),
-                s.active_workspace,
-                false,
-                vec![],
-            )
-            .await
-            {
-                crate::notifications::push_toast(
-                    &app,
-                    &state,
-                    "error",
-                    "screen_share",
-                    "Screen Share",
-                    &e,
-                    None,
-                );
-                return;
-            }
-            let _ = open_compact_bar(&app, &state, "ai", false);
-        }
-        if let Err(e) = crate::vision::start_native_screen_share(&app, &state, false).await {
-            crate::notifications::push_toast(
-                &app,
-                &state,
-                "error",
-                "screen_share",
-                "Screen Share",
-                &e,
-                None,
-            );
-        }
-    });
+    // The main WebView owns private mode and memory exclusions.
+    let _ = app.emit_to("main", "sage:vision", "start");
 }
 
 pub fn dictate(app: &AppHandle, state: &Arc<AppState>) {
@@ -504,20 +467,12 @@ pub fn trigger_voice_toggle(app: &AppHandle, state: &Arc<AppState>) {
     if state.is_eye_care_blackout() {
         return;
     }
-    let is_live = state.live.lock().expect("live lock").is_some();
-    if is_live {
+    let connecting = state.connecting.lock().unwrap().is_some();
+    if connecting || state.live.lock().unwrap().is_some() {
         live::stop_live_session(app, state);
-        close_compact_bar(app, "ai");
-        let _ = app.emit("sage:toggle-live", "stop");
     } else {
-        let handle = app.clone();
-        let st = Arc::clone(state);
-        tauri::async_runtime::spawn(async move {
-            let _ = open_compact_bar(&handle, &st, "ai", false);
-        });
-        let _ = app.emit("sage:toggle-live", "start");
+        let _ = app.emit_to("main", "sage:toggle-live", "start");
     }
-    refresh_tray_menu(app, state);
 }
 
 fn handle_tray_menu_event(app: &AppHandle, id: &str) {
@@ -744,7 +699,7 @@ fn handle_tray_menu_event(app: &AppHandle, id: &str) {
             refresh_tray_menu(app, &state);
         }
         "stop_control" => {
-            let _ = state.emergency_stop_all();
+            let _ = state.emergency_stop_all(app);
             let _ = app.emit("sage:state-changed", ());
             refresh_tray_menu(app, &state);
         }
@@ -780,7 +735,7 @@ fn handle_tray_menu_event(app: &AppHandle, id: &str) {
             let _ = app.emit("sage:state-changed", ());
         }
         "quit" => {
-            state.emergency_stop_all();
+            state.emergency_stop_all(app);
             for token in state.hermes_monitors.lock().unwrap().values() {
                 token.cancel();
             }

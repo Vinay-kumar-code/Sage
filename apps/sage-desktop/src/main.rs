@@ -105,12 +105,23 @@ fn main() {
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, shortcut, event| {
-                    if event.state() != ShortcutState::Pressed {
-                        return;
-                    }
                     let state = app.state::<Arc<AppState>>().inner().clone();
                     let sc = state.settings.lock().expect("settings lock").shortcuts.clone();
 
+                    if event.state() != ShortcutState::Pressed {
+                        if matches_combo(shortcut, &sc.push_to_talk) {
+                            let mut audio = state.audio.lock().unwrap();
+                            if audio.ptt_held {
+                                audio.release_ptt();
+                                drop(audio);
+                                if let Some(handle) = state.live.lock().unwrap().as_ref() {
+                                    let _ = handle.tx.try_send(live::LiveOutgoing::AudioStreamEnd);
+                                }
+                                let _ = app.emit_to("main", "sage:ptt", false);
+                            }
+                        }
+                        return;
+                    }
                     // Ignore normal Sage shortcuts during an active strict eye-care blackout.
                     if state.is_eye_care_blackout() {
                         return;
@@ -127,11 +138,7 @@ fn main() {
                     }
 
                     if matches_combo(shortcut, &sc.emergency_stop) {
-                        let _ = state.emergency_stop_all();
-                        overlay::clear_annotations(app, &state);
-                        pills::close_compact_bar(app, "ai");
-                        pills::close_compact_bar(app, "dictation");
-                        pills::close_compact_bar(app, "translate");
+                        let _ = state.emergency_stop_all(app);
                         tray::refresh_tray_menu(app, &state);
                         let _ = app.emit("sage:state-changed", ());
                     } else if matches_combo(shortcut, &sc.voice_toggle) {
@@ -143,8 +150,15 @@ fn main() {
                     } else if matches_combo(shortcut, &sc.screen_picker) {
                         tray::toggle_native_vision(app, &state, "toggle");
                     } else if matches_combo(shortcut, &sc.push_to_talk) {
-                        let _ = state.audio.lock().expect("audio lock").start_ptt();
-                        let _ = app.emit("sage:state-changed", ());
+                        if state.live.lock().unwrap().is_some() {
+                            let mut audio = state.audio.lock().unwrap();
+                            if !audio.ptt_held && audio.start_ptt().is_ok() {
+                                drop(audio);
+                                let _ = app.emit_to("main", "sage:ptt", true);
+                            }
+                        } else {
+                            let _ = app.emit_to("main", "sage:notice", "Start Live before using push to talk.");
+                        }
                     }
                 })
                 .build(),
@@ -214,7 +228,7 @@ fn main() {
                             .expect("policy lock")
                             .strict_blackout_active = true;
                         was_stopped = tick_state.cua.lock().unwrap().emergency_stopped;
-                        let _ = tick_state.emergency_stop_all();
+                        let _ = tick_state.emergency_stop_all(&tick_handle);
                         if tick_state
                             .settings
                             .lock()
@@ -280,6 +294,10 @@ fn main() {
                     last_phase = phase;
                     if !events.is_empty() {
                         let _ = tick_handle.emit("sage:timer-events", &events);
+                        if phase != EyeCarePhase::Blackout {
+                            let summary = events.iter().map(|e| e.message.as_str()).collect::<Vec<_>>().join(" · ");
+                            notifications::push_toast(&tick_handle, &tick_state, "info", "timer", "Sage Focus", &summary, None);
+                        }
                         pills::sync_timer_pills_async(tick_handle.clone(), Arc::clone(&tick_state));
                     }
 

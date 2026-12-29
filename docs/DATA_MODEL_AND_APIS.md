@@ -148,7 +148,7 @@ Namespaced deterministically as `mcp_<sanitized_42>_<sha256_16>` (≤64 chars).
 ### Gemini Live WebSocket (`sage-models`)
 - Endpoint: `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.{ver}.GenerativeService.BidiGenerateContent?key=...` (`auto` tries `v1beta` then `v1alpha`).
 - Presets: `gemini-4-live` (default), `gemini-3.8-live`, `gemini-3.8-live-extended-thinking`, `gemini-live-1`, `gemini-3.1-flash-live-preview`.
-- Model discovery: `GET https://generativelanguage.googleapis.com/v1beta/models?key=...&pageSize=100`.
+- Model discovery: `GET https://generativelanguage.googleapis.com/v1beta/models?pageSize=100` with the `x-goog-api-key` request header.
 - Frames: `realtimeInput.audio` (`audio/pcm;rate=16000`), `realtimeInput.video` (`image/jpeg`), `realtimeInput.audioStreamEnd: true`, `clientContent`, `toolResponse.functionResponses`.
 
 ### Hermes API Contract (`sage-hermes`)
@@ -181,8 +181,10 @@ Namespaced deterministically as `mcp_<sanitized_42>_<sha256_16>` (≤64 chars).
 
 *(Total unique commands: `112` in `commands.rs` + `5` in `dictation.rs` + `2` in `notifications.rs` = **119**.)*
 
-## 5. Rust → UI Tauri Events (19 Emitted)
+## 5. Rust → UI Tauri Events (21 Emitted)
 
-`sage:annotations`, `sage:audit-changed`, `sage:bar-style`, `sage:chime`, `sage:dictation`, `sage:dictations-changed`, `sage:focus-tick`, `sage:hermes`, `sage:live-event`, `sage:navigate`, `sage:notice`, `sage:screen-frame`, `sage:state-changed`, `sage:theme`, `sage:timer-events`, `sage:toast-sound`, `sage:toasts`, `sage:toggle-live`, `sage:widgets-changed`.
+`sage:annotations`, `sage:audit-changed`, `sage:bar-style`, `sage:chime`, `sage:dictation`, `sage:dictations-changed`, `sage:focus-tick`, `sage:hermes`, `sage:live-event`, `sage:navigate`, `sage:notice`, `sage:ptt`, `sage:vision`, `sage:screen-frame`, `sage:state-changed`, `sage:theme`, `sage:timer-events`, `sage:toast-sound`, `sage:toasts`, `sage:toggle-live`, `sage:widgets-changed`.
 
-> **Legacy orphan listener**: `App.svelte` still subscribes to `sage:vision`, which Rust no longer emits after replacing `getDisplayMedia` with native GDI capture.
+The main window handles `sage:vision` so screen sharing uses the selected session, privacy mode and excluded memories. `sage:ptt` reports the interrupt shortcut press and release during Live.
+
+`get_bootstrap` accepts `sessionId` and `privateMode` to scope pending note approvals. A pending action expires after five minutes. Clearing the conversation, stopping Sage or restarting invalidates outstanding approvals. Private note previews and their task steps stay in memory. Approving a write creates a local file and undo record.

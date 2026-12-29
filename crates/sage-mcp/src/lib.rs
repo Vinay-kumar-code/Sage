@@ -152,7 +152,11 @@ pub fn validate(cfg: &McpServerConfig, offline: bool) -> Result<(), McpError> {
                     "Use HTTP(S) with credentials in headerSecretRefs only",
                 ));
             }
-            if offline && !matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")) {
+            let local = matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+            if !local && u.scheme() == "http" && !cfg.header_secret_refs.is_empty() {
+                return Err(protocol("Use HTTPS to send secret headers to remote MCP servers"));
+            }
+            if offline && !local {
                 return Err(McpError::LocalOnlyBlocked);
             }
             Ok(())
@@ -642,6 +646,16 @@ mod tests {
             json!({"type":"object","properties":{"key":{"type":"string"}},"required":["key"]})
         );
     }
+    #[test]
+    fn reject_remote_secret_headers_without_https() {
+        let mut cfg: McpServerConfig = serde_json::from_value(
+            json!({"name":"x","id":"a","transport":"http","url":"http://example.org/mcp"}),
+        ).unwrap();
+        assert!(validate(&cfg, false).is_ok());
+        cfg.header_secret_refs.insert("Authorization".into(), "EXAMPLE".into());
+        assert!(validate(&cfg, false).is_err());
+    }
+
     #[test]
     fn reject_lookalike_loopback() {
         let cfg: McpServerConfig = serde_json::from_value(

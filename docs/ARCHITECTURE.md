@@ -1,12 +1,12 @@
 # Sage Architecture
 
-Sage (`v1.2.1`, workspace edition `2021`, `rust-version = "1.82"`) is a single-instance Windows 11 desktop assistant written primarily in **Rust** with a **Tauri 2** host (`apps/sage-desktop`) and a **Svelte 5 / TypeScript** multi-window UI (`ui/`). All long-running state, networking, policy enforcement, SQLite persistence, Win32 automation, and strict eye-care blackout windows live in Rust; the `main` WebView owns browser Web Audio microphone capture and PCM playback.
+Sage (workspace edition `2021`, `rust-version = "1.82"`) is a single-instance Windows 11 desktop assistant written primarily in **Rust** with a **Tauri 2** host (`apps/sage-desktop`) and a **Svelte 5 / TypeScript** multi-window UI (`ui/`). All long-running state, networking, policy enforcement, SQLite persistence, Win32 automation, and strict eye-care blackout windows live in Rust; the `main` WebView owns browser Web Audio microphone capture and PCM playback.
 
 ## Repository Layout
 
 ```text
 sage/
-├── VERSION                          # Single source of truth (1.2.1)
+├── VERSION                          # Project release version
 ├── Cargo.toml                       # Workspace (14 crates + apps/sage-desktop)
 ├── .env.example                     # Optional local env defaults (no secrets)
 ├── .github/workflows/
@@ -182,9 +182,9 @@ All Tauri windows load `index.html` and route based on `window.__SAGE_VIEW__` (i
 - **WebView CSP (`tauri.conf.json`)**: `default-src 'self' asset:...; script-src 'self'; worker-src 'self' blob:; connect-src ipc: http://ipc.localhost https://ipc.localhost` (`withGlobalTauri: false`).
 - **Tauri capability scope**: `capabilities/default.json` currently shares one broad `sage-main-capability` (including `global-shortcut`, `autostart`, and `dialog:default`) across `main` and secondary windows (`compact-*`, `timer-*`, `widget-*`, `overlay-*`, `system-toast`, `blackout-*`) rather than least-privilege per-window capabilities.
 - **HTML widget isolation**: `sanitize_widget_html()` strips scripts, event handlers, external URLs, and dangerous CSS; `build_isolated_srcdoc()` wraps content in `<iframe sandbox="" srcdoc=...>` with `default-src 'none'; style-src 'unsafe-inline'; img-src data:;`.
-- **Secrets & audit redaction**: Keys live in Windows Credential Manager (never returned to UI). Audit summaries and confirmation dialogs pass through `redact_secrets()`. Gemini Live WebSocket and model listing send the API key via `?key=` query param (image generation uses `x-goog-api-key` header); network errors call `without_url()` in `list_gemini_live_models` and `sage-mcp`.
-- **Turbo & CUA boundaries**: `Turbo` mode bypasses all prompts including `power_control`, `respond_hermes_approval`, `cua_execute`, and per-tool `Disabled` flags (only Offline mode for cloud tools and active 20-20-20 blackouts override it). In `ControlMode::Default`, CUA mutating actions execute without an app lock and without a native password-field check (unlike dictation, which checks `ES_PASSWORD` and `"password"` classes).
-- **Path & MCP boundaries**: `list_directory` and `read_text_file` enforce canonical prefix checks against `approved_folders`. However, `open_local_path` passes paths to `rundll32 url.dll,FileProtocolHandler` without checking `approved_folders`. `sage-mcp::validate()` blocks URL userinfo/query/fragment, redirects, cross-origin SSE endpoints, and non-loopback HTTP/SSE in Offline mode (`stdio` remains permitted offline by design).
+- **Secrets & audit redaction**: Keys live in Windows Credential Manager (never returned to UI). Audit summaries and confirmation dialogs pass through `redact_secrets()`. Gemini Live WebSocket connections use the `?key=` query param (model listing and image generation use `x-goog-api-key` header); network errors call `without_url()` in `list_gemini_live_models` and `sage-mcp`.
+- **Turbo & CUA boundaries**: `Turbo` mode bypasses all prompts including `power_control`, `respond_hermes_approval`, `cua_execute`, and per-tool `Disabled` flags (only Offline mode for cloud tools and active 20-20-20 blackouts override it). Default computer control allows actions without an app lock. Direct text entry checks for a focused external control and rejects recognized native password fields. Browser fields can share the same native window handle.
+- **Path & MCP boundaries**: `list_directory` and `read_text_file` enforce canonical prefix checks against `approved_folders`. Opening a local path is restricted to directories, notes, exports and images in approved roots, including the notes and output folders. Web fetch checks public destinations on each redirect and caps the response at 2 MiB. Remote MCP secret headers and authenticated Hermes connections require HTTPS outside loopback. `sage-mcp::validate()` blocks URL userinfo/query/fragment, redirects, cross-origin SSE endpoints, and non-loopback HTTP/SSE in Offline mode (`stdio` remains permitted offline by design).
 - **Offline mode check nuance**: `PolicyEngine::is_cloud_tool()` lists `"mcp_remote"` rather than dynamic `"mcp_*"`, though Live enforces `live_mode()` (blocks all tools when `local_only == true`) and `sage-mcp::validate()` enforces loopback-only HTTP/SSE independently.
 
 ## Key Differences from Original Spec ([SAGE.md](SAGE.md))
@@ -195,4 +195,4 @@ All Tauri windows load `index.html` and route based on `window.__SAGE_VIEW__` (i
 - **Overlays**: Single primary-monitor transparent Tauri WebView rather than per-monitor Direct2D/DirectWrite overlays with edit handles.
 - **Windows Settings catalog**: 7/32 `Direct` entries (`21.9%` vs `80%` target); all entries open `ms-settings:` URIs only.
 - **Eye-care persistence**: Active elapsed seconds are not persisted across restarts, and OS lock/sleep hooks are not yet wired to `set_desktop_locked_or_asleep`.
-- **Unused settings/fields**: `audit_retention_days` (SQLite triggers hard-cap at 500), `follow_windows_accent`, `external_cua_endpoint`, `named_layouts` apply/delete, and legacy `sage:vision` UI listener.
+- **Unused settings/fields**: `audit_retention_days` (SQLite triggers hard-cap at 500), `follow_windows_accent`, `external_cua_endpoint`, `named_layouts` apply/delete.

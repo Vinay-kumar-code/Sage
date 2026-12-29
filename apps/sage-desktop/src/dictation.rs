@@ -17,6 +17,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 
 pub struct Session {
+    pub mode: &'static str,
     tx: mpsc::Sender<String>,
     finish: CancellationToken,
     pub cancel: CancellationToken,
@@ -86,6 +87,9 @@ pub fn toggle_mode(
     force_translate: Option<bool>,
 ) -> Result<(), String> {
     if let Some(s) = state.dictation.lock().unwrap().as_ref() {
+        if force_translate.is_some_and(|translate| translate != (s.mode == "translate")) {
+            return Err("Finish the current recording before switching modes.".into());
+        }
         s.finish.cancel();
         return Ok(());
     }
@@ -143,16 +147,23 @@ pub fn toggle_mode(
     let cancel = CancellationToken::new();
     let finish = CancellationToken::new();
     {
+        let pending = state.connecting.lock().unwrap();
+        if pending.is_some() || state.live.lock().unwrap().is_some() {
+            return Err("End voice chat before dictating.".into());
+        }
         let mut slot = state.dictation.lock().unwrap();
         if slot.is_some() {
             return Ok(());
         }
         *slot = Some(Session {
+            mode: bar_mode,
             tx,
             cancel: cancel.clone(),
             finish: finish.clone(),
         });
     }
+    let recording = state.recording_number.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    crate::tray::refresh_tray_menu(app, state);
     let app = app.clone();
     let state = Arc::clone(state);
     let chimes = effective_voice.chime_enabled;
@@ -177,26 +188,33 @@ pub fn toggle_mode(
             res = record(&app, &state, bar_mode, &key, &effective_voice, rx, finish) => res,
         };
         let duration_ms = started_at.elapsed().as_millis() as u64;
-        let mut slot = state.dictation.lock().unwrap();
         let auto_close_delay_ms: u64 = match result {
             Ok(text) if !cancel.is_cancelled() => {
                 let inserted = effective_voice.auto_insert
                     && target.is_some_and(|t| {
-                        sage_cua::insert_dictation(
+                        sage_cua::insert_dictation_if_active(
                             t,
                             &text,
                             effective_voice.copy_to_clipboard,
                             effective_voice.paste_multiline,
+                            || !cancel.is_cancelled(),
                         )
                         .is_ok()
                     });
+                if cancel.is_cancelled() && !inserted {
+                    status(&app, &state, bar_mode, "idle", "", "Cancelled");
+                    *state.dictation.lock().unwrap() = None;
+                    crate::pills::close_compact_bar(&app, bar_mode);
+                    crate::tray::refresh_tray_menu(&app, &state);
+                    return;
+                }
                 let copied = if !inserted && effective_voice.copy_to_clipboard {
                     sage_tools::write_clipboard_text(&text).is_ok()
                 } else {
                     effective_voice.copy_to_clipboard
                 };
                 let word_count = text.split_whitespace().count();
-                let _ = state.store.save_dictation(&DictationRecord {
+                let saved = state.store.save_dictation(&DictationRecord {
                     id: sage_core::new_id("dict"),
                     created_at: Utc::now(),
                     text: text.clone(),
@@ -206,7 +224,11 @@ pub fn toggle_mode(
                     word_count,
                     inserted,
                 });
-                let _ = app.emit_to("main", "sage:dictations-changed", ());
+                if let Err(error) = &saved {
+                    let _ = app.emit_to("main", "sage:notice", format!("Could not save dictation history: {error}"));
+                } else {
+                    let _ = app.emit_to("main", "sage:dictations-changed", ());
+                }
                 emit_chime(&app, chimes, "dict_done");
                 status(
                     &app,
@@ -218,8 +240,10 @@ pub fn toggle_mode(
                         "Inserted"
                     } else if copied {
                         "Copied"
-                    } else {
+                    } else if saved.is_ok() {
                         "Saved"
+                    } else {
+                        "Could not save"
                     },
                 );
                 1350
@@ -248,8 +272,7 @@ pub fn toggle_mode(
                 0
             }
         };
-        *slot = None;
-        drop(slot);
+        *state.dictation.lock().unwrap() = None;
         crate::tray::refresh_tray_menu(&app, &state);
         if auto_close_delay_ms == 0 {
             crate::pills::close_compact_bar(&app, bar_mode);
@@ -259,7 +282,8 @@ pub fn toggle_mode(
             let close_mode = bar_mode.to_string();
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(Duration::from_millis(auto_close_delay_ms)).await;
-                if close_state.dictation.lock().unwrap().is_none() {
+                let current = close_state.dictation_status.lock().unwrap().clone();
+                if current.mode != close_mode || close_state.recording_number.load(std::sync::atomic::Ordering::Relaxed) == recording {
                     crate::pills::close_compact_bar(&close_app, &close_mode);
                 }
             });
@@ -313,6 +337,14 @@ async fn record(
             }
             _ = finish.cancelled(), if !finishing => {
                 finishing = true;
+                // A stop shortcut can beat the last microphone packets already queued.
+                rx.close();
+                while let Ok(data) = rx.try_recv() {
+                    gate.push(&STANDARD.decode(&data).map_err(|_| "Invalid microphone data")?);
+                    let packet = build_realtime_audio_msg(&data, 16000);
+                    timeout(Duration::from_secs(8), sink.send(Message::Text(packet.to_string().into())))
+                        .await.map_err(|_| "Audio upload timed out")?.map_err(|e| e.to_string())?;
+                }
                 if !gate.heard() { return Err("No speech detected".into()) }
                 emit_chime(app, voice.chime_enabled, "dict_stop");
                 status(app, state, bar_mode, "processing", &preview, "Finishing…");

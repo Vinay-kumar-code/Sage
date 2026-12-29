@@ -77,6 +77,12 @@ impl HermesClient {
                 "Use a base URL without credentials or query parameters".into(),
             ));
         }
+        if url.scheme() == "http"
+            && !matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+            && api_key.as_ref().is_some_and(|k| !k.trim().is_empty())
+        {
+            return Err(HermesError::Invalid("Use HTTPS to send a Hermes API key to a remote server.".into()));
+        }
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
@@ -562,6 +568,14 @@ pub fn should_accept_event(current_seq: u64, incoming_seq: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_keys_require_https() {
+        let client = |url| super::HermesClient::new(url, Some("example".into()), "default");
+        assert!(client("http://localhost.example").is_err());
+        assert!(client("http://127.0.0.1:8333").is_ok());
+        assert!(client("https://example.org").is_ok());
+    }
 
     #[test]
     fn dedup_ignores_duplicate_or_older_events() {

@@ -1,42 +1,122 @@
 # Sage
 
-A Windows 11 personal assistant built with Rust, Tauri 2 and Svelte 5. Use dedicated floating bars for Sage AI, Dictation, and Translate, open Conversations to review transcripts and tool calls, and right-click the tray icon for timers, modes, and background controls. Closing the main window keeps Sage running. Choose Quit in the tray to exit.
+**Sage is a Windows 11 desktop assistant for typing by voice, getting help on screen and staying focused.** Start a timer or take a note without an account. Connect Gemini Live when you want to dictate into another app, translate speech or ask about what you see on your desktop.
 
-## Quick start
+[Download for Windows x64](https://github.com/Vinay-kumar-code/Sage/releases/latest) · [Shortcuts](#keyboard-shortcuts) · [Privacy and permissions](#privacy-and-permissions) · [Build from source](#build-from-source) · [Engineering docs](docs/README.md)
 
-| Default shortcut | Action |
+## Install and try it
+
+1. Open the [latest release](https://github.com/Vinay-kumar-code/Sage/releases/latest). Under **Assets**, download the file ending in `-x64-setup.exe` for a per-user installation. The `-x64-portable.exe` runs without installation. Both use Microsoft Edge WebView2. The installer can download the runtime if it is missing.
+2. Open **Conversations**, enter `/calc sqrt(144) + 25 * 4` and press Enter. Sage should return **112**. This runs locally.
+3. Try `/timer 10m`. A floating countdown stays visible while you work in another app. Type `/hide-timers` to put it away without stopping it.
+4. To keep using only local features, turn on **Connections → Offline mode**. To try speech, follow [Connect Gemini Live](#connect-gemini-live).
+
+Closing the main window leaves Sage running in the system tray. Right-click the tray icon and select **Quit** to exit. The portable build still stores settings and history on the PC.
+
+<details>
+<summary>Verify the download in PowerShell</summary>
+
+Download `SHA256SUMS.txt` from the same release. Open PowerShell in your download folder and run the following commands. For a portable download, replace `setup` with `portable`.
+
+```powershell
+Get-FileHash .\Sage-v*-x64-setup.exe -Algorithm SHA256 | Format-List Path, Hash
+Get-Content .\SHA256SUMS.txt
+```
+
+Compare the hash for the exact filename, ignoring letter case. If the values differ, discard that download.
+
+</details>
+
+## Everyday commands
+
+Type one command at a time in **Conversations**. Use `/help` for the built-in list.
+
+| Try this | What happens |
 | --- | --- |
-| `Ctrl+Alt+J` | Start voice chat with the ultra-compact AI bar, or stop and auto-close it |
-| `Ctrl+Alt+D` | Start dictation with the floating bar & live text pill, or finish, paste, and auto-close |
-| `Ctrl+Alt+T` | Start live translation with the floating bar & live text pill, or finish, paste, and auto-close |
-| `Ctrl+Alt+G` | Toggle zero-click full-screen sharing |
-| `Ctrl+Alt+End` | Stop local voice, dictation, sharing, visual guides, and computer control |
+| `/time` or `/status` | See the current local time or system readings such as memory and battery use. |
+| `/calc (18 + 7) × 4` | Evaluate an expression locally. |
+| `/timer 30s`, `/timer 10m` or `/timer 1h30m` | Start a countdown. A bare number means minutes. `/timer` alone defaults to 25 minutes. |
+| `/stopwatch Reading` | Start a named stopwatch. |
+| `/pomodoro 25/5` | Alternate focus and break periods, in minutes. |
+| `pause all timers`, `resume all timers` or `/stop-timers` | Control ordinary timers together. Eye breaks have separate controls. |
+| `/hide-timers` or `/show-timers` | Hide or restore the floating timer displays. |
+| `/note Review the pull request tomorrow` | Append text to `Focus.md` in the notes folder, subject to your note permissions. |
+| `/timer 20m and save my plan: Outline the demo` | Start a timer and request a note in one message. Skipping the note leaves the timer running. |
+| `/widget Reading list` | Open the widget builder. |
+| `/open Notepad` | Ask Windows to launch a discovered app. |
+| `/search lunar eclipse`, `/wiki Ada Lovelace` or `/weather Hyderabad` | Query an online service. These commands need internet access. |
 
-Change every action binding in **Settings → Keyboard Shortcuts**, and customize floating bar shape (`Pill`, `Rounded`, `Squircle`, `Sharp`, `Notch`), width, height, corners, opacity, blur, position, labels, and live feedback pill with an interactive preview in **Settings → Floating Bar Shape & Live Feedback**. Bars only appear while active (no close button needed) and auto-close when you stop with the same shortcut. Apply the shortcuts and check registration status. Older settings with the original `Alt+J` default migrate on upgrade, and removed idle-bar bindings are ignored cleanly. Custom voice bindings are preserved.
+With the default note permission, review the proposed text and destination in **Conversations** or **Tasks**. Edit the text, allow one write or skip it. The approval expires after five minutes. Changing the notes folder requires a fresh request.
 
-**Voice, dictation, and translation** require a Gemini API key in **Connections**. Choose an available Live model for voice. Dictation (`Ctrl+Alt+D`) and translation (`Ctrl+Alt+T`) use dedicated tool-free sessions over `v1beta` (with `v1alpha` fallback). Translation supports both `gemini-4-live-translate` (default) and `gemini-3.5-live-translate-preview` using `AUDIO` modality with `inputAudioTranscription` and `outputAudioTranscription` enabled so translated text streams live while incoming audio chunks are ignored. Set a target language code such as `en`, `hi`, `te`, or `es` in Settings (blank defaults translation to English). The two model IDs in Settings are editable (with quick-pick buttons for Gemini 4 and 3.5 Live Translate) because account access and model availability vary. Pick a microphone (with a built-in 5-second live level test), or use dictation-only options (spoken language hint, vocabulary, verbatim mode), chimes, clipboard keeping, or silence detection. A silence value of zero means finish manually.
+For a question outside the local commands, start a Live session first. Sage can forward your typed question to that session.
 
-Start dictation or translation with the shortcut in a text field and wait for the listening cue. A compact pill underneath the floating bar streams live spoken/translated text so you can confirm Sage is hearing every word. Repeated cumulative Gemini Live snapshots are automatically deduplicated, and Alt-menu masking + modifier-release waiting prevent `Ctrl+Alt+D` / `Ctrl+Alt+T` from selecting browser menu bars when pasting. Keep the same field focused until the bar finishes. Short single-line transcripts type via Win32 Unicode input; multiline or longer transcripts (>240 chars) paste via `Ctrl+V` with hardware scan codes (and automatic clipboard restore when clipboard keeping is off). Every completed transcript is saved locally in **Dictation History** inside Conversations (search, stats, WPM, copy, reuse, delete, clear, and JSON export). Sage checks for native password controls, but custom and web fields can share a window handle. Turn off automatic insertion for sensitive work. Audio is sent to Gemini. Dictation and assistant conversations take turns using the microphone.
+## Connect Gemini Live
 
-**Screen sharing & visual guide** capture full-screen JPEG frames natively via Win32 GDI so Live tools (`inspect_screen` and `toggle_live_screen_vision`) can start sharing without clicking a picker. Continuous sharing checks for changes every two seconds and skips identical frames. Stop capture from the AI bar, Conversations, the tray, or `Ctrl+Alt+G`. Default computer control combines smooth Win32 `SendInput` navigation, focus switching (`AttachThreadInput`), and a transparent click-through **Visual Guide** overlay (`highlight` with `pointer`, `arrow`, `circle`, `rect`, `spotlight`, `step`, `line`, and `textbox`, plus `clear_guide` and preview buttons in **Connections → Computer Use Driver**).
+1. Go to **Connections → API Keys Vault** and save a Gemini API key under `GEMINI_API_KEY`. Check that **Offline mode** is off.
+2. Choose **Refresh Live models**, select a model your account can use and click **Save Live settings**. Run **Test Gemini Live** to check the voice connection.
+3. In **Settings → Voice & dictation → Microphone and model IDs**, choose the input device and test its level. Save the voice settings.
+4. Press `Ctrl+Alt+J` and wait for the connection. Ask a question, then press the same shortcut to end the session.
 
-## Focus and privacy
+Voice, dictation and translation use separate model settings. The defaults in the app are `gemini-4-live`, `gemini-3.5-transcribe-live` and `gemini-4-live-translate` respectively. The translation picker also offers `gemini-3.5-live-translate-preview`. Availability depends on your provider account. Testing voice alone does not test the two transcription workflows.
 
-- **Timers & system health** include countdowns, stopwatch laps, Pomodoro, dedicated 20-20-20 eye care settings (blank `#000000` black screen or guided caption, strict break lock preventing early Esc/Skip/Close, and optional media pause/mute buttons and keys for pausing video without stopping the break), and a 60-second battery/RAM/CPU/thermal monitor that shows top-right floating alerts with sound and 10-second auto-close. Hide a timer pill to keep it running out of view.
-- **Built-in & Live tools** include offline commands (`/time`, `/status`, `/calc sqrt(144)`, `/timer 10m`, `/stopwatch`, `/pomodoro 25/5`, `/202020`, `/note`, `/help`) plus Live tools for web search, webpage fetch, weather, Wikipedia, clipboard read/write, approved-folder listing/reading, Markdown notes with undo, native PNG screenshots, Gemini image generation, active window & live vision, Win32 CUA control, and local Rust MCP utilities (`world_clock`, `top_processes`, `network_summary`, `unit_convert`, `format_json`). Widgets support interactive lists, text and sandboxed HTML panels.
-- **Memory** is stored locally by workspace. Pin important items and set the number sent when starting voice chat (default 12, maximum 24). Private chats omit memory. Start a new session after changing context. Removing a memory cannot recall data already sent to a provider.
-- **Tool execution modes & permissions** in Settings switch between **Normal** (asks consent per tool rule; power actions and Hermes approvals always confirm) and **Turbo** (runs tool calls immediately with zero prompts; Offline mode and active 20-20-20 breaks still apply). The **Tools** drawer in Conversations inspects tool calls scoped to that conversation only. The local audit log retains the latest 500 entries.
-- **Offline mode** blocks cloud voice, dictation, Hermes, web services and remote MCP connections. Only install trusted local tools. A program launched over stdio runs with your Windows account's permissions.
+### Dictate or translate into another app
 
-## Optional services
+**Example** · To translate speech into English in a text editor, set **Translate to** to `en`, save, place the cursor in the editor and press `Ctrl+Alt+T`. Wait for the listening cue, speak in the source language and press the same keys again. Keep the destination focused until the bar finishes.
 
-### Hermes
+- Use `Ctrl+Alt+D` for dictation in the spoken language. Spoken-language hints, vocabulary and verbatim mode apply to dictation. Translation uses the target language and displays the translated transcript. A blank target defaults to English.
+- The floating bar shows a running preview. The default silence setting of zero means you finish manually. End voice chat before starting either recording mode.
+- By default, Sage tries to insert the result and keeps a copy on the clipboard. Long or multiline results can use clipboard paste. If focus changes, check **Conversations → Dictations** to recover the text. Turn off automatic insertion and clipboard copying before sensitive work.
 
-Set the server base URL, profile and optional model in Connections. Keep `HERMES_API_KEY` in the Windows vault or environment. Submit a task there and use **Tasks** to check, steer, stop or answer an approval. Sage reuses the session for that server and profile, submits idempotent runs, streams events and falls back to polling. A server without the runs API (404 or 405) uses streaming chat. Closing that stream stops local reception only. Run controls and resumption require a durable server run ID. Completion feedback includes an in-app notice, best-effort Windows toast and optional spoken alert.
+## Keyboard shortcuts
 
-### MCP
+| Default keys | Action |
+| --- | --- |
+| `Ctrl+Alt+J` | Start or stop Gemini Live voice. |
+| `Ctrl+Alt+D` | Start or finish dictation. |
+| `Ctrl+Alt+T` | Start or finish translation. |
+| `Ctrl+Alt+G` | Start or stop sharing the primary screen. |
+| `Ctrl+Alt+V` | During Live voice, interrupt playback. Releasing the keys signals the end of the current audio segment. The Live microphone can keep listening. |
+| `Ctrl+Alt+End` | Emergency stop for Live, dictation, screen sharing, guide overlays and desktop control. |
 
-In **Connections → MCP Servers**, add a server or paste one JSON object per entry. This example is disabled until you enable it.
+Change bindings and check registration under **Settings → Keyboard Shortcuts**. Adjust the floating bars and preview transcript placement under **Floating Bar Shape & Live Feedback**.
+
+**Emergency stop** is also available as `/stop`. Resume with **Tasks → Clear emergency stop**. A strict eye break continues until its countdown ends. Use `/stop-timers` for ordinary timers.
+
+## Screen sharing and desktop control
+
+Press `Ctrl+Alt+G` when the primary display is ready to share. **Capture starts without a window picker.** Sage sends a full-screen image to Gemini, then checks for changes every two seconds. Visible notifications and other apps can be included. Close sensitive content first. There is no automatic masking.
+
+Starting continuous sharing by itself opens a Live connection without switching on the microphone. If voice is already running, sharing uses that session. Press `Ctrl+Alt+G` again to stop the images. End Live separately with `Ctrl+Alt+J`.
+
+- **Inspect** requests a fresh screen image through Live. Use it for a single question when continuous sharing is off.
+- **Guide** can draw pointers, arrows, outlines, spotlights and step labels on a transparent overlay. Try the demos in **Connections → Computer Use Driver**.
+- **Desktop control** can focus a window, move the pointer, click, drag, scroll and type. The default mode can act across apps. Check the target before approving an action. Sage checks for native password controls, but individual fields inside a browser can share the same Windows control.
+
+## Focus, widgets and memory
+
+- **Focus** manages countdowns, reminders, stopwatch laps and Pomodoro sessions. Timer alerts can appear while the main window is hidden. Optional system alerts cover battery, CPU, memory and available temperature readings.
+- **Eye care** is off by default. Configure the interval, break length and display under **Settings → 20-20-20 Eye Care**. `/202020` starts it. Strict mode blocks early dismissal during the break. The break also stops Live and desktop control.
+- **Widgets** can keep notes, checklists and sandboxed HTML panels above other windows. Edit items in place and use undo or redo for supported changes.
+- **Memory** is scoped to a workspace. Pin important entries and exclude items that should stay out of the next Live session. Sage includes up to 12 entries by default, configurable up to 24. Start a fresh session after changing the context.
+
+## Privacy and permissions
+
+Leave **Settings → Tool execution mode & permissions** on **Normal** while setting up. Review which tools can run automatically, need approval or are disabled. **Turbo bypasses approval prompts and individual Disabled settings**, including for file writes, computer control and power actions. Offline restrictions and active eye breaks still apply.
+
+| Data or setting | What to expect |
+| --- | --- |
+| Local storage | Settings, regular chat messages, tasks, memories, widgets and tool history use a local SQLite database named `sage.db`. The audit log keeps the latest 500 entries. Notes normally go to `Documents\Sage\Notes`. |
+| Private chat | Messages, pending note previews and conversation tool history stay in memory. Workspace memories are omitted. Approved writes, undo records, dictation history and external services are separate. Private mode still allows cloud requests. |
+| Dictation history | The latest 500 completed dictations and translations are stored locally. Search, copy, delete or clear them in Conversations. **Export JSON** writes all retained records and statistics to the output folder, regardless of the search filter. |
+| Gemini Live | Active features send microphone audio, shared images, prompts and relevant tool results to Gemini. Stopping a session ends future capture. |
+| Credentials | Keys entered in the vault use Windows Credential Manager. Environment variables are a fallback. Keep credentials out of chat, screenshots, issue reports and committed files. |
+| Offline mode | Blocks Sage’s cloud voice, transcription, web tools, Hermes and remote MCP connections. Apps you open and local programs you run can still use the network independently. |
+
+## Optional integrations
+
+**Hermes** runs longer tasks on a server you configure. Enter the base URL, profile and optional model in **Connections**. Store `HERMES_API_KEY` in the vault when required. Use **Tasks** to follow progress, steer or stop a run. Server-side controls depend on support for the runs API. Stopping a fallback chat stream only ends local reception.
+
+**MCP** (Model Context Protocol) lets Sage use additional tools. Built-in utilities include time-zone comparison, unit conversion, JSON formatting, process information and a network summary. To add a server in **Connections → MCP Servers**, use a configuration such as this disabled local example.
 
 ```json
 {
@@ -49,37 +129,52 @@ In **Connections → MCP Servers**, add a server or paste one JSON object per en
 }
 ```
 
-Use `streamable_http`, `http` or `sse` with `url`. For `stdio`, supply `command`, `args` and optionally `workingDir`. Map header and environment names to credential names with `headerSecretRefs` and `envSecretRefs`. Keep secrets out of JSON, commands, arguments and URLs. Enable and test a trusted server to discover tools, then restart Live. Testing a stdio server launches the program. `world_clock`, `top_processes`, `network_summary`, `unit_convert` and `format_json` run directly in Rust without an external server.
+Use `streamable_http`, `http` or `sse` with a URL. For `stdio`, specify `command`, `args` and an optional `workingDir`. Testing a `stdio` server launches the program under your Windows account. Only enable software you trust. Map headers or environment variables to vault names with `headerSecretRefs` or `envSecretRefs`. Remote MCP secret headers and remote Hermes API keys require HTTPS. Test the connection and restart Live after changing tools.
 
-## Development
+## Troubleshooting
 
-```bash
+| Symptom | First check |
+| --- | --- |
+| Voice works but translation fails | Verify the translation model and target language. Speak a different language from the target. Translation requests audio output and reads the translated text from the output transcript. |
+| A shortcut does nothing | Check its registration in Settings, choose a free combination and look for an active recording, emergency stop or eye break. |
+| The transcript appears but nothing is typed | Release the modifier keys and keep the original text field focused. Check automatic insertion and recover the completed text from Dictations. |
+| The app looks closed | Look in the Windows system tray. Closing the window hides it. |
+| A tool is unavailable | Check Offline mode, the tool permission and the active session. A local `SAGE_LOCAL_ONLY=true` setting enforces Offline mode until you change it and restart. |
+
+When [reporting a bug](https://github.com/Vinay-kumar-code/Sage/issues), include the Sage version, Windows build, steps to reproduce and the expected and observed results. Remove keys, private text and screen contents from any example.
+
+## Build from source
+
+Use Windows 11 x64 with Git, Node.js 22 and npm, stable Rust with the MSVC toolchain, Microsoft C++ Build Tools with the Windows SDK, and WebView2. The Tauri CLI is installed with the UI dependencies.
+
+```powershell
+git clone https://github.com/Vinay-kumar-code/Sage.git
+Set-Location Sage
 npm --prefix ui ci
 npm --prefix ui run check
 npm --prefix ui run build
-cargo check --workspace --all-targets
-cargo test --workspace
-cargo clippy --workspace --all-targets
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
-The desktop target requires Tauri's native build dependencies. A browser preview cannot exercise global shortcuts, Windows input, the vault, native overlays or the tray. The [engineering documentation](docs/README.md) covers architecture, data flows, data model/APIs, and CI/release workflows ([original design spec](docs/SAGE.md)).
+To run the desktop app in development, start the Tauri CLI from the app directory.
 
-## Environment Configuration (`.env`)
-
-Copy `.env.example` to `.env` for optional local defaults:
-
-```bash
-cp .env.example .env
+```powershell
+Set-Location apps/sage-desktop
+node ../../ui/node_modules/@tauri-apps/cli/tauri.js dev
 ```
 
-Never commit `.env`. On Windows desktop installs, prefer entering keys directly in **Connections → API Keys Vault** (stored securely in Windows Credential Manager).
+From that same directory, use `node ../../ui/node_modules/@tauri-apps/cli/tauri.js build` for a release build. Look under `target/release` at the repository root for `sage.exe` and `bundle/nsis` for the installer. For a browser-only preview, run `npm --prefix ui run dev` from the repository root. Native shortcuts, Windows input, the tray and the vault require the desktop host.
 
-## Automated GitHub Actions Releases
+For optional local defaults, copy [.env.example](.env.example) to `.env` at the repository root. `SAGE_DATA_DIR` selects the data directory. Model, theme and notes-folder defaults apply when settings are first created. Keep `.env` out of version control.
 
-Pushing substantial code changes to `main` (Markdown-only and docs edits are ignored) automatically runs [`.github/workflows/release-windows.yml`](.github/workflows/release-windows.yml) on `windows-latest`:
+### Project map and releases
 
-1. Compares `VERSION` against existing `vX.Y.Z` tags and GitHub Releases, auto-incrementing the patch version if already released (or use manual **Actions → Run workflow** to pick `patch`, `minor`, `major`, or an explicit tag).
-2. Syncs the version into `VERSION`, `Cargo.toml`, `apps/sage-desktop/tauri.conf.json`, and `ui/package.json`.
-3. Runs `ui` typecheck (`svelte-check`) + build and `cargo test --workspace`.
-4. Builds `Sage-vX.Y.Z-x64-setup.exe`, `Sage-vX.Y.Z-x64-portable.exe`, and `SHA256SUMS.txt`.
-5. Publishes the new GitHub Release `vX.Y.Z`.
+| Directory | Responsibility |
+| --- | --- |
+| [apps/sage-desktop](apps/sage-desktop) | Windows app lifecycle, tray, shortcuts, audio sessions, desktop commands and overlays. |
+| [crates](crates) | Rust libraries for parsing, policy, storage, timers, vision, provider connections and Windows input. |
+| [ui](ui) | Svelte and TypeScript views, microphone capture and audio playback. |
+| [docs](docs/README.md) | Architecture, data flow, interfaces, tests and the original design specification. |
+
+Maintainers can run `node scripts/bump-version.mjs patch` at the repository root to sync the version, manifests and lockfiles. The [Windows workflow](.github/workflows/release-windows.yml) checks the UI, runs workspace tests and packages the app. Code pushes to `main` trigger a release. Documentation-only pushes are excluded. See [Development and CI](docs/DEVELOPMENT_AND_CI.md) for tag handling and verification.

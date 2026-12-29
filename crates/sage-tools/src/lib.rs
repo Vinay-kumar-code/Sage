@@ -5,6 +5,8 @@ use sage_store::{NoteRecord, SageStore};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
+use std::io::Read;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use thiserror::Error;
@@ -87,17 +89,15 @@ pub fn calculate(expression: &str) -> Result<serde_json::Value, ToolError> {
 }
 
 pub fn resolve_website_url(target: &str, aliases: &BTreeMap<String, String>) -> Result<String, ToolError> {
-    let key = target.trim().to_lowercase();
-    let candidate = aliases
-        .get(&key)
-        .cloned()
-        .unwrap_or_else(|| {
-            if target.starts_with("http://") || target.starts_with("https://") {
-                target.trim().to_string()
-            } else {
-                format!("https://{}", target.trim())
-            }
-        });
+    let target = target.trim();
+    let key = target.to_ascii_lowercase();
+    let candidate = aliases.get(&key).cloned().unwrap_or_else(|| {
+        if target.contains("://") {
+            target.to_owned()
+        } else {
+            format!("https://{target}")
+        }
+    });
     let parsed = url::Url::parse(&candidate)
         .map_err(|e| ToolError::InvalidInput(format!("Invalid URL: {e}")))?;
     if parsed.scheme() != "https" && parsed.scheme() != "http" {
@@ -105,6 +105,9 @@ pub fn resolve_website_url(target: &str, aliases: &BTreeMap<String, String>) -> 
             "Unsupported URL scheme '{}'. Only https/http are allowed.",
             parsed.scheme()
         )));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ToolError::InvalidInput("Do not include credentials in URLs.".into()));
     }
     Ok(parsed.to_string())
 }
@@ -147,14 +150,19 @@ pub fn list_directory(dir: &Path, approved_folders: &[String]) -> Result<Vec<ser
 
 pub fn read_text_file(path: &Path, approved_folders: &[String], max_bytes: usize) -> Result<serde_json::Value, ToolError> {
     let safe = ensure_within_approved(path, approved_folders)?;
-    let bytes = std::fs::read(&safe)?;
-    let truncated = bytes.len() > max_bytes;
-    let slice = if truncated { &bytes[..max_bytes] } else { &bytes[..] };
-    let text = String::from_utf8_lossy(slice).to_string();
+    let file = std::fs::File::open(&safe)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(ToolError::InvalidInput("Select a regular text file.".into()));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes as u64).read_to_end(&mut bytes)?;
+    let truncated = metadata.len() > bytes.len() as u64;
+    let text = String::from_utf8_lossy(&bytes);
     Ok(json!({
         "path": safe.to_string_lossy(),
         "truncated": truncated,
-        "totalBytes": bytes.len(),
+        "totalBytes": metadata.len(),
         "content": text,
     }))
 }
@@ -176,6 +184,11 @@ pub fn save_note_append(
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ToolError::InvalidInput("Invalid note filename.".into()))?;
+    if clean_name != filename || filename.contains(['/', '\\', ':'])
+        || !filename.to_ascii_lowercase().ends_with(".md") || filename.len() <= 3
+    {
+        return Err(ToolError::InvalidInput("Use a single Markdown filename such as Focus.md.".into()));
+    }
     let payload_hash = sha256_hex(&format!("{clean_name}::{trimmed}"));
 
     if let Some(existing) = store.check_idempotency(request_id)? {
@@ -189,6 +202,7 @@ pub fn save_note_append(
 
     std::fs::create_dir_all(notes_dir)?;
     let full_path = notes_dir.join(clean_name);
+    reject_note_link(&full_path)?;
     let previous = if full_path.exists() {
         Some(std::fs::read_to_string(&full_path)?)
     } else {
@@ -227,6 +241,14 @@ pub fn save_note_append(
     Ok(result)
 }
 
+fn reject_note_link(path: &Path) -> Result<(), ToolError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if !m.is_file() => Err(ToolError::PathBlocked("Notes must be regular files.".into())),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
 pub fn undo_note_append(store: &SageStore, undo_token: &str) -> Result<String, ToolError> {
     let mut rec = store
         .get_note_record(undo_token)?
@@ -234,7 +256,8 @@ pub fn undo_note_append(store: &SageStore, undo_token: &str) -> Result<String, T
     if rec.undone {
         return Ok("Note edit was already undone.".into());
     }
-    let current = std::fs::read_to_string(&rec.path).unwrap_or_default();
+    reject_note_link(Path::new(&rec.path))?;
+    let current = std::fs::read_to_string(&rec.path)?;
     if sha256_hex(&current) != rec.post_hash {
         return Err(ToolError::InvalidInput(
             "File changed since Sage wrote to it. Refusing unsafe undo.".into(),
@@ -263,7 +286,7 @@ pub fn write_clipboard_text(text: &str) -> Result<(), ToolError> {
 fn http_client() -> Result<reqwest::Client, ToolError> {
     Ok(reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
-        .user_agent("SageDesktop/0.1")
+        .user_agent(concat!("SageDesktop/", env!("CARGO_PKG_VERSION")))
         .build()?)
 }
 
@@ -299,14 +322,82 @@ pub async fn web_search(query: &str, limit: usize, local_only: bool) -> Result<s
     Ok(json!({ "query": query, "results": results }))
 }
 
+// Only the general web fetcher uses this rule. Configured local MCP and Hermes servers
+// have their own access checks and do not go through this path.
+fn public_address(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(addr) => {
+            let [a, b, c, _] = addr.octets();
+            !(addr.is_private() || addr.is_loopback() || addr.is_link_local()
+                || addr.is_documentation() || a == 0 || a >= 224
+                || (a == 100 && (64..=127).contains(&b))
+                || (a == 198 && matches!(b, 18 | 19))
+                || (a == 192 && matches!((b, c), (0, 0) | (88, 99))))
+        }
+        IpAddr::V6(addr) => {
+            let [a, b, ..] = addr.segments();
+            (0x2000..=0x3fff).contains(&a)
+                && a != 0x2002 && !(a == 0x2001 && (b < 0x200 || b == 0xdb8))
+                && !(0x3ff0..=0x3fff).contains(&a)
+        }
+    }
+}
+
+async fn fetch_public_html(mut url: url::Url) -> Result<(url::Url, Vec<u8>, bool), ToolError> {
+    const MAX_BYTES: usize = 2 * 1024 * 1024;
+    for _ in 0..=5 {
+        if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty() || url.password().is_some() {
+            return Err(ToolError::InvalidInput("Expected a public HTTP(S) URL without credentials.".into()));
+        }
+        let port = url.port_or_known_default().ok_or_else(|| ToolError::InvalidInput("Missing port".into()))?;
+        let addresses = match url.host() {
+            Some(url::Host::Ipv4(ip)) => vec![SocketAddr::new(ip.into(), port)],
+            Some(url::Host::Ipv6(ip)) => vec![SocketAddr::new(ip.into(), port)],
+            Some(url::Host::Domain(name)) => tokio::net::lookup_host((name, port)).await?.collect(),
+            None => return Err(ToolError::InvalidInput("Missing host".into())),
+        };
+        if addresses.is_empty() || !addresses.iter().all(|a| public_address(a.ip())) {
+            return Err(ToolError::PathBlocked("Web fetch requires a public address.".into()));
+        }
+        // Bind this request to the checked answers. Validate every redirect separately.
+        let mut client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(concat!("SageDesktop/", env!("CARGO_PKG_VERSION")));
+        if let Some(domain) = url.domain() {
+            client = client.resolve_to_addrs(domain, &addresses);
+        }
+        let mut response = client.build()?.get(url.clone()).send().await?.error_for_status()?;
+        if response.status().is_redirection() {
+            url = response.headers().get(reqwest::header::LOCATION).and_then(|h| h.to_str().ok())
+                .and_then(|location| url.join(location).ok())
+                .ok_or_else(|| ToolError::InvalidInput("Invalid redirect".into()))?;
+            continue;
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            let remaining = MAX_BYTES - body.len();
+            body.extend_from_slice(&chunk[..remaining.min(chunk.len())]);
+            if chunk.len() > remaining {
+                return Ok((url, body, true));
+            }
+        }
+        return Ok((url, body, false));
+    }
+    Err(ToolError::InvalidInput("Too many redirects".into()))
+}
+
 pub async fn fetch_webpage(raw_url: &str, max_chars: usize, local_only: bool) -> Result<serde_json::Value, ToolError> {
     if local_only {
         return Err(ToolError::LocalOnlyBlocked("Web fetch blocked in Local only mode.".into()));
     }
     let safe_url = resolve_website_url(raw_url, &BTreeMap::new())?;
-    let html = http_client()?.get(&safe_url).send().await?.text().await?;
-    let text = strip_html_tags(&html);
-    let truncated = text.chars().count() > max_chars;
+    let url = url::Url::parse(&safe_url).map_err(|e| ToolError::InvalidInput(e.to_string()))?;
+    let (url, bytes, capped) = tokio::time::timeout(Duration::from_secs(15), fetch_public_html(url))
+        .await.map_err(|_| ToolError::InvalidInput("Web fetch timed out".into()))??;
+    let text = strip_html_tags(&String::from_utf8_lossy(&bytes));
+    let safe_url = url.as_str();
+    let truncated = capped || text.chars().count() > max_chars;
     let body: String = text.chars().take(max_chars).collect();
     Ok(json!({ "url": safe_url, "truncated": truncated, "content": body }))
 }
@@ -608,14 +699,36 @@ mod tests {
     }
 
     #[test]
+    fn public_address_filter_covers_both_ip_families() {
+        for ip in ["127.0.0.1", "10.0.0.1", "172.16.0.1", "192.168.1.1", "100.64.1.1",
+                   "169.254.1.1", "::1", "::ffff:127.0.0.1", "fd00::1", "fe80::1"] {
+            assert!(!public_address(ip.parse().unwrap()), "{ip}");
+        }
+        assert!(public_address("8.8.8.8".parse().unwrap()));
+        assert!(public_address("2606:4700:4700::1111".parse().unwrap()));
+    }
+
+    #[test]
     fn note_append_idempotency_and_undo() {
         let store = SageStore::open_in_memory().unwrap();
         let dir = std::env::temp_dir().join(format!("sage-note-test-{}", Utc::now().timestamp_nanos_opt().unwrap_or(0)));
+        for name in ["../other.md", "file.exe", "note:stream.md"] {
+            assert!(save_note_append(&store, "bad", &dir, name, "Test").is_err());
+        }
         let r1 = save_note_append(&store, "req-note-1", &dir, "Focus.md", "Plan sprint").unwrap();
         let r2 = save_note_append(&store, "req-note-1", &dir, "Focus.md", "Plan sprint").unwrap();
         assert_eq!(r1["undoToken"], r2["undoToken"]);
         let content = std::fs::read_to_string(dir.join("Focus.md")).unwrap();
         assert_eq!(content.matches("Plan sprint").count(), 1);
+        let preview = read_text_file(&dir.join("Focus.md"), &[dir.to_string_lossy().into_owned()], 4).unwrap();
+        assert_eq!(preview["content"], "Plan");
+        assert_eq!(preview["totalBytes"], content.len());
+        assert_eq!(preview["truncated"], true);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("Focus.md"), dir.join("Link.md")).unwrap();
+            assert!(save_note_append(&store, "link", &dir, "Link.md", "Test").is_err());
+        }
         let tok = r1["undoToken"].as_str().unwrap();
         undo_note_append(&store, tok).unwrap();
         assert!(!dir.join("Focus.md").exists());

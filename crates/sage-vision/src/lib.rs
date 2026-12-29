@@ -136,6 +136,10 @@ impl ShareSessionState {
     pub fn stop(&mut self, reason: &str, queue: &mut NewestFrameQueue) {
         self.active = false;
         self.mode = "none".to_string();
+        self.source = None;
+        self.recipient_model = None;
+        self.started_at = None;
+        self.frames_sent = 0;
         self.stop_reason = Some(reason.to_string());
         queue.flush();
     }

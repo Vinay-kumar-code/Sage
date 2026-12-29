@@ -536,6 +536,22 @@ pub struct TaskRun {
     pub updated_at: DateTime<Utc>,
 }
 
+impl TaskRun {
+    pub fn resolve_approval(&mut self, id: &str, status: StepStatus, detail: &str) {
+        if let Some(step) = self.steps.iter_mut().find(|s| s.approval_id.as_deref() == Some(id)) {
+            step.approval_id = None;
+            step.status = status;
+            step.detail = detail.to_string();
+            self.updated_at = Utc::now();
+            self.status = if self.steps.iter().any(|s| s.status == StepStatus::NeedsApproval) {
+                StepStatus::NeedsApproval
+            } else {
+                status
+            };
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeSnapshot {

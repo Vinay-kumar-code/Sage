@@ -19,13 +19,13 @@ sequenceDiagram
 
     User->>OS: Ctrl+Alt+J
     OS->>OS: mask_alt_menu_key()
-    OS->>Tray: Open compact-ai + emit sage:toggle-live("start")
+    OS->>Tray: Request voice session
     Tray-->>UI: sage:toggle-live("start")
     UI->>Live: invoke("live_start")
-    Live->>DB: Load instructions + workspace memories (limit <= 24, max 400 chars ea)
+    Live->>DB: Load instructions and selected memories (none in private chat)
     Live->>G: Connect v1beta -> v1alpha (fallback: full -> builtin -> minimal)
     G-->>Live: setupComplete
-    Live-->>UI: sage:live-event (connected)
+    Live-->>UI: Open compact-ai and send sage:live-event (ready)
     UI->>UI: startMicCapture (pcm-processor.js -> 16 kHz Int16 PCM)
     loop Active conversation
         UI->>Live: invoke("live_send_audio", base64 chunk ~100 ms)
@@ -72,7 +72,10 @@ flowchart TD
 
 ```mermaid
 flowchart LR
-    Trigger["Ctrl+Alt+G / AI bar / inspect_screen / toggle_live_screen_vision"] --> GDI["Win32 GDI BitBlt + GetDIBits (max_width=1280, JPEG q72)"]
+    Trigger["Ctrl+Alt+G or AI bar"] --> UI["Main window selects current context"]
+    UI --> Bind["Reuse Live or connect with microphone off"]
+    Bind --> GDI
+    Tool["Live inspection or sharing tool"] --> GDI["Win32 GDI BitBlt + GetDIBits (max_width=1280, JPEG q72)"]
     GDI --> Diff["FrameFilter (Adler-32 dedup, 2 s cadence; forced on inspect_screen)"]
     Diff --> Live["realtimeInput.video -> Gemini Live WS"]
     Diff --> Preview["sage:screen-frame -> ChatView thumbnail"]
@@ -97,7 +100,7 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-    Input["ChatView composer / slash command"] --> Parse["sage_core::parse_local_intent() (21 intents)"]
+    Input["ChatView composer / slash command"] --> Parse["sage_core::parse_local_intent()"]
     Parse --> Route{"LocalIntent::ModelQuery?"}
     Route -- "Yes" --> Forward["Send text to active Gemini Live session"]
     Route -- "No" --> Auth["tools::authorize_chat()"]

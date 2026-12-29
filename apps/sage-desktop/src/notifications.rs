@@ -114,7 +114,9 @@ pub fn push_toast(
         "alert_info"
     };
     // Emit sound once on the main hidden WebView (always warm) to avoid double-chime races.
-    let sound = if app.get_webview_window("main").is_some() {
+    let sound = if category == "timer" && !state.settings.lock().unwrap().focus.timer_chime_enabled {
+        None
+    } else if app.get_webview_window("main").is_some() {
         let _ = app.emit_to("main", "sage:chime", sound_kind);
         None
     } else {

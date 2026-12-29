@@ -90,7 +90,11 @@ pub struct PowerConfirmChallenge {
 }
 
 #[tauri::command]
-pub fn get_bootstrap(state: State<'_, Arc<AppState>>) -> Result<BootstrapPayload, String> {
+pub fn get_bootstrap(
+    state: State<'_, Arc<AppState>>,
+    session_id: Option<String>,
+    private_mode: Option<bool>,
+) -> Result<BootstrapPayload, String> {
     let mut settings = state.settings.lock().expect("settings lock").clone();
     let tool_descriptors = crate::tools::descriptors(&state);
     for descriptor in &tool_descriptors {
@@ -114,6 +118,7 @@ pub fn get_bootstrap(state: State<'_, Arc<AppState>>) -> Result<BootstrapPayload
     let layouts = state.store.list_layouts().map_err(|e| e.to_string())?;
     let key_statuses = state.store.list_key_statuses();
     let sessions = state.store.list_sessions().map_err(|e| e.to_string())?;
+    state.discard_approvals(|p| p.request.expires_at.is_some_and(|end| end <= Utc::now()));
     let tasks = state.store.list_task_runs().map_err(|e| e.to_string())?;
     let mcp_servers = state.store.list_mcp_servers().map_err(|e| e.to_string())?;
     let hermes_runs = state.store.list_hermes_runs(None).map_err(|e| e.to_string())?;
@@ -129,7 +134,8 @@ pub fn get_bootstrap(state: State<'_, Arc<AppState>>) -> Result<BootstrapPayload
         .lock()
         .expect("apr lock")
         .values()
-        .cloned()
+        .filter(|p| session_id.as_ref() == Some(&p.run.session_id) && p.private == private_mode.unwrap_or(false))
+        .map(|p| p.request.clone())
         .collect();
 
     Ok(BootstrapPayload {
@@ -177,6 +183,12 @@ pub async fn save_settings(
     state: State<'_, Arc<AppState>>,
     new_settings: AppSettings,
 ) -> Result<ThemePalette, String> {
+    if sage_store::SageStore::offline_required() && !new_settings.providers.local_only {
+        return Err("SAGE_LOCAL_ONLY enforces Offline mode. Remove it and restart Sage to go online.".into());
+    }
+    let mut new_settings = new_settings;
+    new_settings.focus.eye_care_interval_secs = new_settings.focus.eye_care_interval_secs.max(60);
+    new_settings.focus.eye_care_break_secs = new_settings.focus.eye_care_break_secs.max(5);
     if state.is_eye_care_blackout() && !new_settings.focus.strict_eye_care_enabled {
         return Err("Cannot disable 20-20-20 Eye Care during an active break.".into());
     }
@@ -370,7 +382,9 @@ pub fn clear_session(
     session_id: String,
     private_mode: bool,
 ) -> Result<(), String> {
+    state.discard_approvals(|p| p.run.session_id == session_id && p.private == private_mode);
     if private_mode {
+        state.private_audit.lock().unwrap().remove(&session_id);
         state
             .private_messages
             .lock()
@@ -439,8 +453,8 @@ pub async fn send_chat_message(
             created_at: now,
             updated_at: now,
         };
-        let _ = state.store.upsert_session(&sess);
-        let _ = state.store.save_message(&user_msg, false);
+        state.store.upsert_session(&sess).map_err(|e| e.to_string())?;
+        state.store.save_message(&user_msg, false).map_err(|e| e.to_string())?;
     }
 
     let intent = parse_local_intent(&payload.text);
@@ -470,7 +484,7 @@ pub async fn send_chat_message(
         LocalIntent::Help => {
             "Local commands work offline without API keys:\n- `Start a 25-minute timer` (or `and save my plan: ...`)\n- `/stopwatch`, `/pomodoro 25/5`, `/202020` (start 20-20-20 eye care)\n- `/hide-timers`, `/show-timers`, `pause all timers`, `resume all timers`, `stop all timers`\n- `sqrt(144) + 25 * 4` or `/calc ...`\n- `/time` or `/status`\n- `/note <text>` to preview appending to Focus.md\n- `/search`, `/weather`, `/wiki` (blocked in Offline mode)\n- `/open <app or https://url>`\n- `/widget <description>` to open the widget builder\n- `/stop` for emergency stop · configure voice and dictation shortcuts in Settings".to_string()
         }
-        LocalIntent::StopAllControl => state.emergency_stop_all(),
+        LocalIntent::StopAllControl => state.emergency_stop_all(&app),
         LocalIntent::DateTime => {
             let dt = sage_tools::get_current_datetime(None);
             format!(
@@ -568,6 +582,7 @@ pub async fn send_chat_message(
             refresh_tray_menu(&app, state.inner());
             format!("Stopped {n} timer(s). Strict 20-20-20 eye breaks are excluded from Stop all timers.")
         }
+        LocalIntent::InvalidTimer => "Use a positive duration such as /timer 30s, /timer 10m or /timer 1h30m. No timer started.".into(),
         LocalIntent::StartTimer { label, duration_secs, note_text } => {
             let run_id = sage_core::new_id("run");
             let req_id = sage_core::new_id("req");
@@ -582,7 +597,7 @@ pub async fn send_chat_message(
                 id: sage_core::new_id("stp"),
                 run_id: run_id.clone(),
                 seq: 1,
-                title: format!("Timer running ({}m)", duration_secs / 60),
+                title: format!("Timer running ({})", format_secs(duration_secs)),
                 tool_name: "start_timer".into(),
                 status: StepStatus::Completed,
                 detail: format!("{} remaining", format_secs(timer.remaining_secs)),
@@ -622,7 +637,6 @@ pub async fn send_chat_message(
                             editable: true,
                         },
                     );
-                    state.pending_approvals.lock().expect("apr lock").insert(apr.id.clone(), apr.clone());
                     steps.push(TaskStep {
                         id: step_id,
                         run_id: run_id.clone(),
@@ -630,7 +644,7 @@ pub async fn send_chat_message(
                         title: "Append note to Focus.md".into(),
                         tool_name: "save_note".into(),
                         status: StepStatus::NeedsApproval,
-                        detail: text,
+                        detail: "Awaiting note approval.".into(),
                         undo_token: None,
                         approval_id: Some(apr.id.clone()),
                     });
@@ -649,7 +663,6 @@ pub async fn send_chat_message(
                 created_at: now,
                 updated_at: Utc::now(),
             };
-            let _ = state.store.save_task_run(&run);
             task_run = Some(run);
             msg
         }
@@ -681,7 +694,6 @@ pub async fn send_chat_message(
                     editable: true,
                 },
             );
-            state.pending_approvals.lock().expect("apr lock").insert(apr.id.clone(), apr.clone());
             let run = TaskRun {
                 id: run_id.clone(),
                 session_id: payload.session_id.clone(),
@@ -696,14 +708,13 @@ pub async fn send_chat_message(
                     title: format!("Append to {filename}"),
                     tool_name: "save_note".into(),
                     status: StepStatus::NeedsApproval,
-                    detail: content,
+                    detail: "Awaiting note approval.".into(),
                     undo_token: None,
                     approval_id: Some(apr.id.clone()),
                 }],
                 created_at: now,
                 updated_at: Utc::now(),
             };
-            let _ = state.store.save_task_run(&run);
             approval = Some(apr);
             task_run = Some(run);
             format!("Preview ready for `{filename}`. Choose Allow once, Edit, or Skip.")
@@ -799,7 +810,7 @@ pub async fn send_chat_message(
             } else {
                 // Drop MutexGuard before awaiting the channel send so the future stays Send.
                 let live_handle = state.live.lock().expect("live lock").clone();
-                if let Some(handle) = live_handle {
+                if let Some(handle) = live_handle.filter(|h| h.session_id == payload.session_id && h.private == payload.private_mode) {
                     route_label = format!("Gemini Live ({})", handle.model);
                     match handle.tx.send(LiveOutgoing::Text { text: prompt }).await {
                         Ok(()) => "Sent to your active Gemini Live session. Listen for the spoken reply or live transcript.".to_string(),
@@ -812,6 +823,22 @@ pub async fn send_chat_message(
             }
         }
     };
+
+    if let Some(run) = &task_run {
+        if !payload.private_mode {
+            state.store.save_task_run(run).map_err(|e| e.to_string())?;
+        }
+        if let Some(request) = &approval {
+            state.pending_approvals.lock().unwrap().insert(request.id.clone(), crate::state::PendingNote {
+                request: request.clone(),
+                run: run.clone(),
+                private: payload.private_mode,
+            });
+        }
+    }
+    if payload.private_mode {
+        task_run = None;
+    }
 
     let assistant_msg = ChatMessage {
         id: sage_core::new_id("msg"),
@@ -833,7 +860,7 @@ pub async fn send_chat_message(
             .or_default()
             .push(assistant_msg.clone());
     } else {
-        let _ = state.store.save_message(&assistant_msg, false);
+        state.store.save_message(&assistant_msg, false).map_err(|e| e.to_string())?;
     }
 
     let focus = state.focus.lock().expect("focus lock").snapshot();
@@ -857,77 +884,55 @@ pub fn decide_approval(
     decision: ApprovalDecision,
     edited_text: Option<String>,
 ) -> Result<String, String> {
-    let mut apr = state
-        .pending_approvals
-        .lock()
-        .expect("apr lock")
-        .remove(&approval_id)
-        .ok_or_else(|| "Approval request not found or already resolved.".to_string())?;
-
-    if decision == ApprovalDecision::Skip || decision == ApprovalDecision::Deny {
-        let _ = state.store.append_audit(&AuditEntry {
-            id: sage_core::new_id("aud"),
-            session_id: Some(state.active_session_id.lock().unwrap().clone()),
-            timestamp: Utc::now(),
-            source: "approval".into(),
-            action: apr.tool_name,
-            decision: format!("{decision:?}"),
-            duration_ms: 0,
-            status: "skipped".into(),
-            summary: format!("User chose {decision:?}. No file or target was modified."),
-        });
-        let _ = app.emit("sage:state-changed", ());
-        return Ok("Skipped. No changes were written.".into());
-    }
-
-    if let Some(new_text) = edited_text {
-        if apr.editable {
-            apr.preview = new_text.clone();
-            if let Some(obj) = apr.arguments.as_object_mut() {
-                obj.insert("content".into(), serde_json::json!(new_text));
-            }
+    let pending = state.pending_approvals.lock().unwrap().remove(&approval_id)
+        .ok_or("Approval request not found or already resolved.")?;
+    let apr = &pending.request;
+    let skipped = matches!(decision, ApprovalDecision::Skip | ApprovalDecision::Deny);
+    let result: Result<String, String> = (|| {
+        if skipped {
+            return Ok("Skipped. No changes were written.".into());
         }
-    }
-
-    if apr.expires_at.is_some_and(|deadline| deadline < Utc::now())
-        || state.policy.lock().unwrap().mode(&apr.tool_name)
-            == sage_core::ToolPermissionMode::Disabled
-    {
-        return Err("Approval expired or tool disabled.".into());
-    }
-    if apr.tool_name == "save_note" {
-        let settings = state.settings.lock().expect("settings lock").clone();
-        let filename = apr.arguments["filename"].as_str().unwrap_or("Focus.md");
-        let content = apr.arguments["content"].as_str().unwrap_or(&apr.preview);
-        let res = sage_tools::save_note_append(
-            &state.store,
-            &apr.id,
-            Path::new(&settings.notes_dir),
-            filename,
-            content,
-        )
-        .map_err(|e| e.to_string())?;
-        let _ = state.store.append_audit(&AuditEntry {
-            id: sage_core::new_id("aud"),
-            session_id: Some(state.active_session_id.lock().unwrap().clone()),
-            timestamp: Utc::now(),
-            source: "approval".into(),
-            action: "save_note".into(),
-            decision: "allow_once".into(),
-            duration_ms: 0,
-            status: "ok".into(),
-            summary: format!("Appended note to {filename}."),
-        });
-        let _ = app.emit("sage:state-changed", ());
-        return Ok(format!(
-            "Saved to {} (undo token: {}).",
-            res["path"].as_str().unwrap_or(filename),
-            res["undoToken"].as_str().unwrap_or("")
-        ));
-    }
-
+        if decision != ApprovalDecision::AllowOnce || apr.tool_name != "save_note" {
+            return Err("This action requires a one-time note approval.".into());
+        }
+        if apr.expires_at.is_some_and(|end| end <= Utc::now())
+            || state.policy.lock().unwrap().mode("save_note") == sage_core::ToolPermissionMode::Disabled
+            || state.cua.lock().unwrap().emergency_stopped
+        {
+            return Err("Approval expired, tool disabled or Sage stopped.".into());
+        }
+        let dir = state.settings.lock().unwrap().notes_dir.clone();
+        let filename = apr.arguments["filename"].as_str().ok_or("Missing note filename.")?;
+        if apr.target != format!("{dir}/{filename}") {
+            return Err("Notes folder changed. Review a fresh request before saving.".into());
+        }
+        let content = edited_text.as_deref().filter(|_| apr.editable).unwrap_or(&apr.preview);
+        let res = sage_tools::save_note_append(&state.store, &apr.id, Path::new(&dir), filename, content)
+            .map_err(|e| e.to_string())?;
+        Ok(format!("Saved to {} (undo token: {}).",
+            res["path"].as_str().unwrap_or(filename), res["undoToken"].as_str().unwrap_or("")))
+    })();
+    let (status, label, detail) = match &result {
+        Err(_) => (StepStatus::Failed, "failed", "Note approval failed."),
+        Ok(_) if skipped => (StepStatus::Skipped, "skipped", "Note skipped."),
+        Ok(_) => (StepStatus::Completed, "ok", "Note saved."),
+    };
+    state.record_audit(AuditEntry {
+        id: sage_core::new_id("aud"),
+        session_id: Some(pending.run.session_id.clone()),
+        timestamp: Utc::now(),
+        source: "approval".into(),
+        action: apr.tool_name.clone(),
+        decision: format!("{decision:?}"),
+        duration_ms: 0,
+        status: label.into(),
+        summary: detail.into(),
+    }, pending.private);
+    let saved = pending.finish(&state.store, status, detail);
     let _ = app.emit("sage:state-changed", ());
-    Ok(format!("Approved '{}'.", apr.title))
+    let message = result?;
+    saved.map_err(|e| format!("{message} Could not update task history: {e}"))?;
+    Ok(message)
 }
 
 #[tauri::command]
@@ -977,6 +982,7 @@ pub fn delete_session(
     state: State<'_, Arc<AppState>>,
     session_id: String,
 ) -> Result<(), String> {
+    state.discard_approvals(|p| p.run.session_id == session_id);
     state.private_messages.lock().unwrap().remove(&session_id);
     state.private_audit.lock().unwrap().remove(&session_id);
     state
@@ -1029,19 +1035,6 @@ pub async fn start_native_screen_share(
     state: State<'_, Arc<AppState>>,
     all_monitors: Option<bool>,
 ) -> Result<serde_json::Value, String> {
-    if state.live.lock().unwrap().is_none() {
-        let s = state.settings.lock().unwrap().clone();
-        let sid = state.active_session_id.lock().unwrap().clone();
-        start_live_session(
-            app.clone(),
-            state.inner().clone(),
-            Some(sid),
-            s.active_workspace,
-            false,
-            vec![],
-        )
-        .await?;
-    }
     crate::vision::start_native_screen_share(&app, state.inner(), all_monitors.unwrap_or(false))
         .await
 }
@@ -1086,7 +1079,7 @@ pub fn test_system_alert(
 
 #[tauri::command]
 pub fn emergency_stop(app: AppHandle, state: State<'_, Arc<AppState>>) -> String {
-    let msg = state.emergency_stop_all();
+    let msg = state.emergency_stop_all(&app);
     refresh_tray_menu(&app, state.inner());
     let _ = app.emit("sage:state-changed", ());
     msg
@@ -2138,6 +2131,7 @@ pub async fn live_send_video(
     tx.try_send(LiveOutgoing::Video {
         data,
         mime_type: mime_type.unwrap_or_else(|| "image/jpeg".to_string()),
+        cancel: None,
     })
     .map_err(|_| "Video frame dropped or Gemini Live session closed.".to_string())
 }
@@ -2389,8 +2383,19 @@ pub fn export_profile(state: State<'_, Arc<AppState>>) -> Result<serde_json::Val
 }
 
 #[tauri::command]
-pub fn open_local_path(path: String) -> Result<String, String> {
-    open_path_or_uri(&path)
+pub fn open_local_path(state: State<'_, Arc<AppState>>, path: String) -> Result<String, String> {
+    let settings = state.settings.lock().unwrap().clone();
+    let mut roots = settings.approved_folders;
+    roots.extend([settings.notes_dir, settings.output_dir]);
+    let safe = sage_tools::ensure_within_approved(Path::new(&path), &roots)
+        .map_err(|e| e.to_string())?;
+    let extension = safe.extension().and_then(|s| s.to_str()).unwrap_or_default().to_ascii_lowercase();
+    let supported_file = safe.is_file() && matches!(extension.as_str(),
+        "txt" | "md" | "json" | "jpg" | "jpeg" | "png" | "webp");
+    if !safe.is_dir() && !supported_file {
+        return Err("Select an approved folder, note, export or image.".into());
+    }
+    open_path_or_uri(&safe.to_string_lossy())
 }
 
 #[tauri::command]
@@ -2427,27 +2432,19 @@ pub fn dictation_stats(
 
 #[tauri::command]
 pub fn export_dictations(state: State<'_, Arc<AppState>>) -> Result<serde_json::Value, String> {
-    let records = state
-        .store
-        .list_dictations(None, 500)
-        .map_err(|e| e.to_string())?;
-    let stats = state.store.dictation_stats().map_err(|e| e.to_string())?;
     let out_dir = crate::tools::resolved_output_dir(&state);
     std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
     let path = out_dir.join(format!(
-        "dictations_{}.json",
-        chrono::Local::now().format("%Y%m%d_%H%M%S")
+        "dictations_{}.json", chrono::Local::now().format("%Y%m%d_%H%M%S_%f")
     ));
-    let payload = serde_json::json!({
-        "exportedAt": Utc::now().to_rfc3339(),
-        "stats": stats,
-        "records": records,
-    });
-    std::fs::write(&path, serde_json::to_string_pretty(&payload).unwrap_or_default())
-        .map_err(|e| e.to_string())?;
+    let file = std::fs::File::create_new(&path).map_err(|e| e.to_string())?;
+    let count = state.store.write_dictation_export(std::io::BufWriter::new(file)).map_err(|e| {
+        let _ = std::fs::remove_file(&path);
+        e.to_string()
+    })?;
     Ok(serde_json::json!({
         "path": path.to_string_lossy(),
-        "count": records.len(),
+        "count": count,
     }))
 }
 

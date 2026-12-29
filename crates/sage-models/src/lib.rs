@@ -486,15 +486,17 @@ pub async fn list_gemini_live_models(
 
     let endpoint = url::Url::parse_with_params(
         "https://generativelanguage.googleapis.com/v1beta/models",
-        &[("key", api_key.trim()), ("pageSize", "100")],
+        &[("pageSize", "100")],
     )
     .map_err(|e| ModelError::Provider(e.to_string()))?;
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none())
         .build()?;
     let resp = client
         .get(endpoint)
+        .header("x-goog-api-key", api_key.trim())
         .send()
         .await
         .map_err(reqwest::Error::without_url)?;

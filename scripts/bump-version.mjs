@@ -4,7 +4,7 @@
  *   - VERSION
  *   - Cargo.toml ([workspace.package].version)
  *   - apps/sage-desktop/tauri.conf.json (version)
- *   - ui/package.json (version)
+ *   - ui/package.json and the npm and Cargo lockfiles
  *
  * Usage:
  *   node scripts/bump-version.mjs 0.2.0
@@ -68,5 +68,17 @@ const pkgPath = path.join(root, 'ui', 'package.json');
 const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
 pkg.version = next;
 fs.writeFileSync(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`);
+
+const npmLockPath = path.join(root, 'ui', 'package-lock.json');
+const npmLock = JSON.parse(fs.readFileSync(npmLockPath, 'utf8'));
+npmLock.version = npmLock.packages[''].version = next;
+fs.writeFileSync(npmLockPath, JSON.stringify(npmLock, null, 2) + '\n');
+
+const lockPath = path.join(root, 'Cargo.lock');
+const lock = fs.readFileSync(lockPath, 'utf8');
+fs.writeFileSync(lockPath, lock.replace(
+  /^(name = "sage-[^"]+"\r?\nversion = ")[^"]+(")/gm,
+  (_, prefix, suffix) => prefix + next + suffix
+));
 
 console.log(`Updated SAGE version: ${current} -> ${next}`);

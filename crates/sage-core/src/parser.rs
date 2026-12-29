@@ -6,6 +6,7 @@ pub enum LocalIntent {
     DateTime,
     SystemStatus,
     Calculate { expression: String },
+    InvalidTimer,
     StartTimer { label: String, duration_secs: u64, note_text: Option<String> },
     StartStopwatch { label: String },
     StartPomodoro { focus_mins: u32, break_mins: u32 },
@@ -38,6 +39,49 @@ pub fn parse_local_intent(input: &str) -> LocalIntent {
         return LocalIntent::StopAllControl;
     }
 
+    // Explicit commands take priority over keywords in their arguments.
+    let command = lower.split_whitespace().next().unwrap_or_default();
+    if lower.starts_with("/note ") {
+        return LocalIntent::SaveNote {
+            filename: "Focus.md".to_string(),
+            content: raw[6..].trim().to_string(),
+        };
+    }
+
+    if lower.starts_with("/search ") {
+        return LocalIntent::WebSearch {
+            query: raw[8..].trim().to_string(),
+        };
+    }
+    if lower.starts_with("/weather ") {
+        return LocalIntent::Weather {
+            location: raw[9..].trim().to_string(),
+        };
+    }
+    if lower.starts_with("/wiki ") {
+        return LocalIntent::Wikipedia {
+            topic: raw[6..].trim().to_string(),
+        };
+    }
+    if lower.starts_with("/open ") {
+        let target = raw[6..].trim().to_string();
+        if target.starts_with("http://") || target.starts_with("https://") || target.contains('.') {
+            return LocalIntent::OpenWebsite { target };
+        }
+        return LocalIntent::OpenApplication { name: target };
+    }
+    if command == "/widget" {
+        return LocalIntent::CreateWidgetPrompt { description: raw.to_string() };
+    }
+    if command == "/timer" {
+        return timer_intent(raw, &lower);
+    }
+    if command == "/stopwatch" {
+        let name = raw[command.len()..].trim();
+        return LocalIntent::StartStopwatch {
+            label: if name.is_empty() { "Stopwatch" } else { name }.to_string(),
+        };
+    }
     if lower.starts_with("/calc ") {
         return LocalIntent::Calculate {
             expression: raw[6..].trim().to_string(),
@@ -53,9 +97,9 @@ pub fn parse_local_intent(input: &str) -> LocalIntent {
             expression: raw[8..].trim_end_matches('?').trim().to_string(),
         };
     }
-    if looks_like_math(raw) && raw.chars().any(|c| "+-*/^%".contains(c) || c == '(') {
+    if looks_like_math(raw) && raw.chars().any(|c| "+-*/^%×÷".contains(c) || c == '(') {
         return LocalIntent::Calculate {
-            expression: raw.to_string(),
+            expression: raw.trim_end_matches('?').trim().to_string(),
         };
     }
 
@@ -112,20 +156,9 @@ pub fn parse_local_intent(input: &str) -> LocalIntent {
         };
     }
 
-    if lower.starts_with("/stopwatch")
-        || lower == "stopwatch"
-        || lower.contains("start a stopwatch")
-        || lower.contains("start stopwatch")
-    {
-        let label = raw
-            .strip_prefix("/stopwatch")
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Stopwatch")
-            .to_string();
-        return LocalIntent::StartStopwatch { label };
+    if lower == "stopwatch" || lower.contains("start a stopwatch") || lower.contains("start stopwatch") {
+        return LocalIntent::StartStopwatch { label: "Stopwatch".into() };
     }
-
     if lower.starts_with("/pomodoro") || lower.contains("pomodoro") {
         let (focus, brk) = parse_pomodoro_mins(&lower).unwrap_or((25, 5));
         return LocalIntent::StartPomodoro {
@@ -134,50 +167,10 @@ pub fn parse_local_intent(input: &str) -> LocalIntent {
         };
     }
 
-    if lower.starts_with("/timer") || (lower.contains("timer") && (lower.contains("start") || lower.contains("set"))) {
-        let secs = parse_duration_secs(&lower).unwrap_or(25 * 60);
-        let note_text = extract_note_clause(raw);
-        let label = if note_text.is_some() {
-            "Focus session".to_string()
-        } else {
-            "Timer".to_string()
-        };
-        return LocalIntent::StartTimer {
-            label,
-            duration_secs: secs,
-            note_text,
-        };
+    if lower.contains("timer") && (lower.contains("start") || lower.contains("set")) {
+        return timer_intent(raw, &lower);
     }
 
-    if lower.starts_with("/note ") {
-        return LocalIntent::SaveNote {
-            filename: "Focus.md".to_string(),
-            content: raw[6..].trim().to_string(),
-        };
-    }
-
-    if lower.starts_with("/search ") {
-        return LocalIntent::WebSearch {
-            query: raw[8..].trim().to_string(),
-        };
-    }
-    if lower.starts_with("/weather ") {
-        return LocalIntent::Weather {
-            location: raw[9..].trim().to_string(),
-        };
-    }
-    if lower.starts_with("/wiki ") {
-        return LocalIntent::Wikipedia {
-            topic: raw[6..].trim().to_string(),
-        };
-    }
-    if lower.starts_with("/open ") {
-        let target = raw[6..].trim().to_string();
-        if target.starts_with("http://") || target.starts_with("https://") || target.contains('.') {
-            return LocalIntent::OpenWebsite { target };
-        }
-        return LocalIntent::OpenApplication { name: target };
-    }
     if lower.starts_with("open ") {
         let target = raw[5..].trim().to_string();
         if target.starts_with("http://") || target.starts_with("https://") {
@@ -186,7 +179,7 @@ pub fn parse_local_intent(input: &str) -> LocalIntent {
         return LocalIntent::OpenApplication { name: target };
     }
 
-    if lower.contains("mute") && !lower.contains("unmute") {
+    if lower.split_whitespace().any(|word| word == "mute") && !lower.contains("unmute") {
         return LocalIntent::MediaControl {
             action: "mute".to_string(),
             value: None,
@@ -205,7 +198,7 @@ pub fn parse_local_intent(input: &str) -> LocalIntent {
         };
     }
 
-    if lower.starts_with("/widget ") || (lower.contains("floating") && lower.contains("panel")) {
+    if lower.contains("floating") && lower.contains("panel") {
         return LocalIntent::CreateWidgetPrompt {
             description: raw.to_string(),
         };
@@ -225,7 +218,7 @@ fn looks_like_math(s: &str) -> bool {
     let valid_chars = trimmed.chars().all(|c| {
         c.is_ascii_digit()
             || c.is_whitespace()
-            || "+-*/^%().,".contains(c)
+            || "+-*/^%×÷().,".contains(c)
             || c.is_ascii_alphabetic()
     });
     if !has_digit || !valid_chars {
@@ -244,29 +237,59 @@ fn looks_like_math(s: &str) -> bool {
         .all(|w| allowed.contains(&w.to_ascii_lowercase().as_str()))
 }
 
-fn parse_duration_secs(lower: &str) -> Option<u64> {
-    let tokens: Vec<&str> = lower
-        .split(|c: char| c.is_whitespace() || c == '-')
-        .filter(|t| !t.is_empty())
-        .collect();
-    for i in 0..tokens.len() {
-        if let Ok(num) = tokens[i].parse::<u64>() {
-            let unit = tokens.get(i + 1).copied().unwrap_or("");
-            if unit.starts_with("sec") || unit == "s" {
-                return Some(num);
-            }
-            if unit.starts_with("hour") || unit.starts_with("hr") || unit == "h" {
-                return Some(num.saturating_mul(3600));
-            }
-            if unit.starts_with("min") || unit == "m" {
-                return Some(num.saturating_mul(60));
-            }
-            if lower.starts_with("/timer ") {
-                return Some(num.saturating_mul(60));
-            }
+fn timer_intent(raw: &str, lower: &str) -> LocalIntent {
+    let note_text = extract_note_clause(raw);
+    let duration = lower.split("note:").next().unwrap_or(lower)
+        .split("save my plan:").next().unwrap_or(lower);
+    let Some(duration_secs) = parse_duration_secs(duration) else {
+        return LocalIntent::InvalidTimer;
+    };
+    LocalIntent::StartTimer {
+        label: if note_text.is_some() { "Focus session" } else { "Timer" }.into(),
+        duration_secs,
+        note_text,
+    }
+}
+
+fn parse_duration_secs(input: &str) -> Option<u64> {
+    let input = input.trim();
+    if input == "/timer" {
+        return Some(25 * 60);
+    }
+    let start = input.find(|c: char| c.is_ascii_digit())?;
+    if input.starts_with("/timer") && input[..start].trim() != "/timer" {
+        return None;
+    }
+    if input[..start].ends_with(['-', '.']) {
+        return None;
+    }
+    let mut rest = &input[start..];
+    let mut total = 0u64;
+    loop {
+        let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+        let count = rest[..end].parse::<u64>().ok()?;
+        rest = rest[end..].trim_start().trim_start_matches('-').trim_start();
+        let end = rest.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(rest.len());
+        let unit = &rest[..end];
+        let factor = match unit {
+            "s" | "sec" | "secs" | "second" | "seconds" => 1,
+            "m" | "min" | "mins" | "minute" | "minutes" => 60,
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3600,
+            "" if input.starts_with("/timer") && total == 0 && rest.is_empty() => 60,
+            "and" if input.starts_with("/timer") && total == 0 => 60,
+            _ => return None,
+        };
+        total = total.checked_add(count.checked_mul(factor)?)?;
+        rest = rest[end..].trim_start_matches([',', ' ']);
+        if rest.starts_with([':', '-', '.']) && rest.len() > 1 {
+            return None;
+        }
+        rest = rest.strip_prefix("and ").unwrap_or(rest).trim_start();
+        if !rest.starts_with(|c: char| c.is_ascii_digit()) {
+            break;
         }
     }
-    None
+    (total > 0).then_some(total)
 }
 
 fn parse_pomodoro_mins(lower: &str) -> Option<(u32, u32)> {
@@ -302,6 +325,28 @@ fn extract_note_clause(raw: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timer_units_and_rejected_durations() {
+        for (input, expected) in [
+            ("/timer 10m", 600), ("/timer 30s", 30), ("/timer 2", 120),
+            ("/timer 1h30m", 5400), ("set a timer for 1 minute and 5 seconds", 65),
+            ("/timer 10m note: read for 2 hours", 600), ("/timer", 1500),
+        ] {
+            assert!(matches!(parse_local_intent(input), LocalIntent::StartTimer {duration_secs, ..} if duration_secs == expected), "{input}");
+        }
+        for input in ["/timer 10x", "/timer 1:30", "/timer 1h -5m", "/timer -1m", "/timer 0s", "/timer 1.5m", "/timer 18446744073709551615h"] {
+            assert_eq!(parse_local_intent(input), LocalIntent::InvalidTimer);
+        }
+    }
+
+    #[test]
+    fn command_text_is_not_a_second_command() {
+        assert!(matches!(parse_local_intent("/note start a 10 minute timer for eye care"), LocalIntent::SaveNote { .. }));
+        assert!(matches!(parse_local_intent("/search current time"), LocalIntent::WebSearch { .. }));
+        assert!(matches!(parse_local_intent("commute"), LocalIntent::ModelQuery { .. }));
+        assert_eq!(parse_local_intent("2 × 3?"), LocalIntent::Calculate { expression: "2 × 3".into() });
+    }
 
     #[test]
     fn parses_timer_and_note_request() {

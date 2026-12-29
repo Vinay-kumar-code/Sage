@@ -22,19 +22,19 @@ pub fn stop_native_screen_share(state: &AppState) {
 /// Captures a single full-screen JPEG frame in native Rust and pushes it straight into Gemini Live
 /// without requiring the user to click a button or pick a source.
 pub async fn capture_and_send_once(
-    app: &AppHandle,
+    _app: &AppHandle,
     state: &Arc<AppState>,
     all_monitors: bool,
 ) -> Result<Value, String> {
     if state.settings.lock().unwrap().providers.local_only {
         return Err("Offline mode is enabled. Turn it off before inspecting the screen.".into());
     }
-    let tx = state
+    let live = state
         .live
         .lock()
         .unwrap()
         .as_ref()
-        .map(|h| h.tx.clone())
+        .cloned()
         .ok_or_else(|| "Start Gemini Live before inspecting the screen.".to_string())?;
 
     let (jpeg, w, h, ox, oy) = tokio::task::spawn_blocking(move || {
@@ -45,14 +45,16 @@ pub async fn capture_and_send_once(
 
     let b64 = STANDARD.encode(&jpeg);
     let _ = state.frame_filter.lock().unwrap().accept(&jpeg, true);
-    tx.try_send(LiveOutgoing::Video {
-        data: b64.clone(),
+    if live.cancel.is_cancelled() {
+        return Err("Screen inspection cancelled.".into());
+    }
+    live.tx.try_send(LiveOutgoing::Video {
+        cancel: Some(live.cancel),
+        data: b64,
         mime_type: "image/jpeg".to_string(),
     })
     .map_err(|_| "Could not deliver screen frame to Gemini Live.".to_string())?;
 
-    let preview_url = format!("data:image/jpeg;base64,{b64}");
-    let _ = app.emit_to("main", "sage:screen-frame", preview_url);
     Ok(json!({
         "ok": true,
         "mode": "single_frame",
@@ -78,31 +80,55 @@ pub async fn start_native_screen_share(
     if state.is_eye_care_blackout() {
         return Err("Screen sharing is unavailable during a 20-20-20 rest blackout.".into());
     }
-    let (tx, model) = {
+    // Reserve this session before the blocking grab so Stop can cancel even the first frame.
+    let (tx, model, cancel) = {
         let guard = state.live.lock().unwrap();
-        let Some(handle) = guard.as_ref() else {
-            return Err("Start Gemini Live before starting screen sharing.".into());
-        };
-        (handle.tx.clone(), handle.model.clone())
+        let handle = guard.as_ref().ok_or("Start Gemini Live before starting screen sharing.")?;
+        let cancel = Arc::new(handle.cancel.child_token());
+        let mut slot = state.native_share_cancel.lock().unwrap();
+        if let Some(previous) = slot.replace(cancel.clone()) {
+            previous.cancel();
+        }
+        let mut share = state.share.lock().unwrap();
+        share.stop("restarting", &mut state.frame_queue.lock().unwrap());
+        (handle.tx.clone(), handle.model.clone(), cancel)
     };
-
-    // Replace any existing native capture loop cleanly.
-    stop_native_screen_share(state);
-    *state.frame_filter.lock().unwrap() = Default::default();
-
-    // Capture the first frame immediately so Gemini can see the screen right away.
-    let (first_jpeg, fw, fh, ox, oy) = tokio::task::spawn_blocking(move || {
+    let result = tokio::task::spawn_blocking(move || {
         sage_windows::capture_screen_jpeg_bytes(CAPTURE_MAX_WIDTH, CAPTURE_QUALITY, all_monitors)
     })
     .await
-    .map_err(|e| format!("Screen capture task failed: {e}"))??;
+    .map_err(|e| format!("Screen capture task failed: {e}"))
+    .and_then(|result| result);
+    let (first_jpeg, fw, fh, ox, oy) = match result {
+        Ok(frame) => frame,
+        Err(error) => {
+            end_capture(app, state, &cancel);
+            return Err(error);
+        }
+    };
 
     let title = if all_monitors {
         "All monitors (native)".to_string()
     } else {
         "Primary screen (native)".to_string()
     };
+    let first_b64 = STANDARD.encode(&first_jpeg);
     {
+        let slot = state.native_share_cancel.lock().unwrap();
+        if cancel.is_cancelled() || !slot.as_ref().is_some_and(|c| Arc::ptr_eq(c, &cancel)) {
+            return Err("Screen sharing cancelled.".into());
+        }
+        *state.frame_filter.lock().unwrap() = Default::default();
+        if tx.try_send(LiveOutgoing::Video {
+            data: first_b64.clone(),
+            mime_type: "image/jpeg".into(),
+            cancel: Some((*cancel).clone()),
+        }).is_err() {
+            drop(slot);
+            end_capture(app, state, &cancel);
+            return Err("Could not deliver the first screen frame to Gemini Live.".into());
+        }
+        state.frame_filter.lock().unwrap().accept(&first_jpeg, true);
         let mut share = state.share.lock().unwrap();
         share.active = true;
         share.mode = "live".into();
@@ -126,16 +152,7 @@ pub async fn start_native_screen_share(
         share.stop_reason = None;
     }
 
-    let first_b64 = STANDARD.encode(&first_jpeg);
-    let _ = state.frame_filter.lock().unwrap().accept(&first_jpeg, true);
-    let _ = tx.try_send(LiveOutgoing::Video {
-        data: first_b64.clone(),
-        mime_type: "image/jpeg".to_string(),
-    });
     let _ = app.emit_to("main", "sage:screen-frame", format!("data:image/jpeg;base64,{first_b64}"));
-
-    let cancel = Arc::new(CancellationToken::new());
-    *state.native_share_cancel.lock().unwrap() = Some(Arc::clone(&cancel));
     crate::tray::refresh_tray_menu(app, state);
     let _ = app.emit("sage:state-changed", ());
 
@@ -152,18 +169,9 @@ pub async fn start_native_screen_share(
             if loop_state.is_eye_care_blackout() {
                 break;
             }
-            let maybe_tx = {
-                let live_guard = loop_state.live.lock().unwrap();
-                let active = loop_state.share.lock().unwrap().active;
-                if active {
-                    live_guard.as_ref().map(|h| h.tx.clone())
-                } else {
-                    None
-                }
-            };
-            let Some(tx) = maybe_tx else {
+            if !loop_state.share.lock().unwrap().active || tx.is_closed() {
                 break;
-            };
+            }
             let captured = tokio::task::spawn_blocking(move || {
                 sage_windows::capture_screen_jpeg_bytes(
                     CAPTURE_MAX_WIDTH,
@@ -173,9 +181,11 @@ pub async fn start_native_screen_share(
             })
             .await;
             let Ok(Ok((jpeg, _, _, _, _))) = captured else {
-                continue;
+                let _ = loop_app.emit_to("main", "sage:notice", "Capture failed. Screen sharing stopped.");
+                break;
             };
-            if loop_cancel.is_cancelled() {
+            let slot = loop_state.native_share_cancel.lock().unwrap();
+            if loop_cancel.is_cancelled() || !slot.as_ref().is_some_and(|c| Arc::ptr_eq(c, &loop_cancel)) {
                 break;
             }
             if !loop_state.frame_filter.lock().unwrap().accept(&jpeg, false) {
@@ -185,6 +195,7 @@ pub async fn start_native_screen_share(
             if tx
                 .try_send(LiveOutgoing::Video {
                     data: b64.clone(),
+                    cancel: Some((*loop_cancel).clone()),
                     mime_type: "image/jpeg".to_string(),
                 })
                 .is_err()
@@ -192,6 +203,7 @@ pub async fn start_native_screen_share(
                 break;
             }
             loop_state.share.lock().unwrap().frames_sent += 1;
+            drop(slot);
             let _ = loop_app.emit_to(
                 "main",
                 "sage:screen-frame",
@@ -199,27 +211,7 @@ pub async fn start_native_screen_share(
             );
         }
 
-        // Only clear global state if this loop still owns the cancel token.
-        let mut slot = loop_state.native_share_cancel.lock().unwrap();
-        let still_owner = slot
-            .as_ref()
-            .map(|c| Arc::ptr_eq(c, &loop_cancel))
-            .unwrap_or(false);
-        if still_owner {
-            *slot = None;
-        }
-        drop(slot);
-        if !loop_cancel.is_cancelled() {
-            let mut share = loop_state.share.lock().unwrap();
-            let mut q = loop_state.frame_queue.lock().unwrap();
-            if share.active {
-                share.stop("native_share_ended", &mut q);
-            }
-            drop(q);
-            drop(share);
-            crate::tray::refresh_tray_menu(&loop_app, &loop_state);
-            let _ = loop_app.emit("sage:state-changed", ());
-        }
+        end_capture(&loop_app, &loop_state, &loop_cancel);
     });
 
     Ok(json!({
@@ -231,4 +223,18 @@ pub async fn start_native_screen_share(
         "recipientModel": model,
         "note": "Full-screen live vision is now streaming automatically every 2 seconds (changed frames only)."
     }))
+}
+
+fn end_capture(app: &AppHandle, state: &Arc<AppState>, cancel: &Arc<CancellationToken>) {
+    {
+        let mut slot = state.native_share_cancel.lock().unwrap();
+        if !slot.as_ref().is_some_and(|c| Arc::ptr_eq(c, cancel)) {
+            return;
+        }
+        cancel.cancel();
+        *slot = None;
+        state.share.lock().unwrap().stop("native_share_ended", &mut state.frame_queue.lock().unwrap());
+    }
+    crate::tray::refresh_tray_menu(app, state);
+    let _ = app.emit("sage:state-changed", ());
 }

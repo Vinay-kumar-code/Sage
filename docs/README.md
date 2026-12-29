@@ -1,6 +1,6 @@
 # Sage Engineering Documentation
 
-Software engineering documentation for **Sage** (`dev.sage.desktop`, v1.2.1), a Windows 11 desktop AI assistant built with **Rust**, **Tauri 2**, and **Svelte 5 / TypeScript**.
+Software engineering documentation for **Sage** (`dev.sage.desktop`), a Windows 11 desktop AI assistant built with **Rust**, **Tauri 2**, and **Svelte 5 / TypeScript**.
 
 ## Document Index
 
@@ -8,8 +8,8 @@ Software engineering documentation for **Sage** (`dev.sage.desktop`, v1.2.1), a 
 | --- | --- |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Workspace structure, Cargo crate dependency DAG, all 14 crates and `apps/sage-desktop`, multi-window UI host, security boundaries, and spec-vs-implementation summary |
 | [DATA_FLOW.md](DATA_FLOW.md) | End-to-end diagrams for Gemini Live voice, dictation/translation, screen share & visual guides, CUA & emergency stop, Normal/Turbo/Offline policy, 20-20-20 blackout, Hermes, MCP, and theme propagation |
-| [DATA_MODEL_AND_APIS.md](DATA_MODEL_AND_APIS.md) | SQLite schema (14 tables, triggers, migrations), Credential Manager vault, 53 built-in Live tools, Hermes & MCP contracts, all 119 Tauri `invoke` commands, and 19 `sage:*` events |
-| [DEVELOPMENT_AND_CI.md](DEVELOPMENT_AND_CI.md) | Local dev workflow, version bumping, Windows release pipeline, 75-test matrix, Windows Settings catalog coverage, and gaps versus the original specification |
+| [DATA_MODEL_AND_APIS.md](DATA_MODEL_AND_APIS.md) | SQLite schema (14 tables, triggers, migrations), Credential Manager vault, 53 built-in Live tools, Hermes & MCP contracts, all 119 Tauri `invoke` commands, and 21 `sage:*` events |
+| [DEVELOPMENT_AND_CI.md](DEVELOPMENT_AND_CI.md) | Local dev workflow, version bumping, Windows release pipeline, test coverage by component, Windows Settings catalog coverage, and gaps versus the original specification |
 | [SAGE.md](SAGE.md) | Original Revision 2 product and engineering design specification (retained as historical baseline) |
 
 ## System at a Glance

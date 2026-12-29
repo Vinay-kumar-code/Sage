@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { version as appVersion } from '../../../package.json';
   import type {
     AppSettings,
     DictationStats,
@@ -155,7 +156,7 @@
   let activeCat = $state('All');
 
   const previewRuntime: RuntimeSnapshot = {
-    version: '1.2.1',
+    version: appVersion,
     voiceState: 'listening',
     controlMode: 'default',
     liveActive: true,
@@ -521,7 +522,7 @@
       <label class="row"><input type="checkbox" bind:checked={settings.voice.pasteMultiline}/>Preserve newlines via paste (Ctrl+V)</label>
       <label class="row"><input type="checkbox" bind:checked={settings.voice.chimeEnabled}/>Play dictation chimes</label>
       <label class="row"><input type="checkbox" bind:checked={settings.voice.speakCompletions}/>Speak Hermes completion alerts</label>
-      <label class="row"><input type="checkbox" bind:checked={settings.focus.timerChimeEnabled}/>Play eye break chimes</label>
+      <label class="row"><input type="checkbox" bind:checked={settings.focus.timerChimeEnabled}/>Play timer and eye break chimes</label>
     </div>
     <details>
       <summary>Microphone and model IDs</summary>
@@ -610,7 +611,7 @@
       </label>
       <label class="row">
         <input type="checkbox" bind:checked={settings.focus.timerChimeEnabled}/>
-        Play chime when break starts and ends
+        Play timer and eye break chimes
       </label>
       <div></div>
       <label class="field">Work interval (minutes)

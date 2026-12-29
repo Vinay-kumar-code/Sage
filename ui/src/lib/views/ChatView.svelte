@@ -45,6 +45,7 @@
     liveModel: string;
     liveActive: boolean;
     liveConnecting: boolean;
+    micConnected: boolean;
     micMuted: boolean;
     micLevel: number;
     sharingActive: boolean;
@@ -99,6 +100,7 @@
     liveModel,
     liveActive,
     liveConnecting,
+    micConnected,
     micMuted,
     micLevel,
     sharingActive,
@@ -336,11 +338,11 @@
       <button
         class={['btn btn-sm btn-pill', { 'btn-danger': liveActive, 'btn-primary': !liveActive }]}
         onclick={onToggleLive}
-        disabled={localOnly || liveConnecting || dictating}
+        disabled={localOnly || dictating}
         title={shortcuts.voiceToggle}
       >
         <Icon name={liveActive ? 'stop' : 'mic'} size={13} />
-        {liveConnecting ? '…' : liveActive ? 'End voice' : 'Voice'}
+        {liveConnecting ? 'Cancel' : liveActive ? 'End Live' : 'Voice'}
       </button>
 
       <button
@@ -386,7 +388,7 @@
         </button>
       {/if}
 
-      <button class={['btn btn-sm btn-pill', { 'btn-primary': privateMode }]} onclick={onTogglePrivate} title="Private chat does not save history or tool logs to disk">
+      <button class={['btn btn-sm btn-pill', { 'btn-primary': privateMode }]} onclick={onTogglePrivate} title="Chat messages and tool history stay in memory. Dictations, saved notes and external actions are separate.">
         <Icon name="shield" size={13} />
       </button>
 
@@ -490,7 +492,7 @@
           class="input"
           placeholder="Search transcripts (literal text)…"
           bind:value={dictSearch}
-          oninput={() => onSearchDictations(dictSearch)}
+          oninput={(e) => onSearchDictations(e.currentTarget.value)}
         />
       </div>
       <div class="dict-list">
@@ -528,7 +530,7 @@
           <div>
             <strong>{liveActive ? 'Gemini Live connected' : 'Screen sharing active'}</strong>
             <div class="subtle">
-              {micMuted ? 'Mic muted' : 'Streaming 16 kHz PCM'} · {sharingActive ? 'Full-screen share active (2s dedup)' : 'Screen share off'} · {shortcuts.voiceToggle}
+              {!micConnected ? 'Mic off' : micMuted ? 'Mic muted' : 'Streaming 16 kHz PCM'} · {sharingActive ? 'Full-screen share active (2s dedup)' : 'Screen share off'} · {shortcuts.voiceToggle}
             </div>
           </div>
         </div>
@@ -783,7 +785,7 @@
       type="button"
       class={['btn btn-sm btn-pill', { 'btn-danger': liveActive }]}
       onclick={onToggleLive}
-      disabled={localOnly || liveConnecting || dictating}
+      disabled={localOnly || dictating}
       title={shortcuts.voiceToggle}
     >
       <Icon name={liveActive ? 'stop' : 'mic'} size={14} />

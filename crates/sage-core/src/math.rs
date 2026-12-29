@@ -165,6 +165,9 @@ impl Parser {
     }
 
     fn parse_unary(&mut self, depth: usize) -> Result<f64, MathError> {
+        if depth > MAX_DEPTH {
+            return Err(MathError::TooDeep);
+        }
         match self.peek() {
             Some(Token::Plus) => {
                 self.next();
@@ -324,6 +327,14 @@ mod tests {
         assert_eq!(
             eval_expression("exec(1)"),
             Err(MathError::UnsupportedFunction("exec".to_string()))
+        );
+    }
+
+    #[test]
+    fn repeated_signs_respect_nesting_limit() {
+        assert_eq!(
+            eval_expression(&format!("{}1", "-".repeat(10000))),
+            Err(MathError::TooDeep)
         );
     }
 }

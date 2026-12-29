@@ -164,11 +164,7 @@ jobs:
       - name: Run Rust workspace unit tests
         shell: bash
         run: |
-          if [ -f Cargo.lock ]; then
-            cargo test --workspace --locked
-          else
-            cargo test --workspace
-          fi
+          cargo test --workspace --locked
 
       - name: Build Tauri Windows x64 installer & executable
         shell: bash
@@ -227,7 +223,7 @@ jobs:
           VNAME: ${{ steps.meta.outputs.version_name }}
         run: |
           set -euo pipefail
-          NOTES=$(printf '%s\n\n### Windows 11 Downloads\n- **Sage-v%s-x64-setup.exe** — Recommended installer (adds Start Menu entry & optional sign-in launch).\n- **Sage-v%s-x64-portable.exe** — Standalone single executable (no installer needed).\n- **SHA256SUMS.txt** — Checksums to verify downloads.\n\nAll API keys stay client-side inside Windows Credential Manager (**Settings → Connections**). No secrets are bundled inside the build.\n' \
+          NOTES=$(printf '%s\n\n### Windows 11 Downloads\n- **Sage-v%s-x64-setup.exe** — Recommended installer (adds Start Menu entry & optional sign-in launch).\n- **Sage-v%s-x64-portable.exe** — Standalone single executable (no installer needed).\n- **SHA256SUMS.txt** — Checksums to verify downloads.\n\nConfigure optional services in **Connections → API Keys Vault**. Sage stores saved keys in Windows Credential Manager and uses them to authenticate requests to the selected services.\n' \
             "Automated Sage Windows 11 x64 release for \`${TAG}\`." \
             "$VNAME" "$VNAME")
 

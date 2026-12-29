@@ -385,7 +385,11 @@ impl FocusScheduler {
     }
 
     pub fn remove_timer(&mut self, id: &str) -> bool {
-        self.timers.remove(id).is_some()
+        let Some(timer) = self.timers.remove(id) else {
+            return false;
+        };
+        self.request_index.remove(&timer.request_id);
+        true
     }
 
     pub fn find_latest_active_id(&self, kind: Option<TimerKind>) -> Option<String> {
@@ -668,6 +672,8 @@ mod tests {
         let t2 = sched.start_countdown("r1", "Focus", 1500, TimerKind::Countdown).unwrap();
         assert_eq!(t1.id, t2.id);
         assert!(sched.start_countdown("r1", "Focus", 600, TimerKind::Countdown).is_err());
+        assert!(sched.remove_timer(&t1.id));
+        assert!(sched.start_countdown("r1", "Focus", 600, TimerKind::Countdown).is_ok());
     }
 
     #[test]

@@ -357,6 +357,10 @@ impl SageStore {
         )
     }
 
+    pub fn offline_required() -> bool {
+        std::env::var("SAGE_LOCAL_ONLY").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "on" | "yes"))
+    }
+
     pub fn load_settings(&self) -> Result<AppSettings, StoreError> {
         let mut settings = match self.get_kv("app_settings")? {
             Some(json) => {
@@ -395,6 +399,24 @@ impl SageStore {
             }
             None => {
                 let mut s = AppSettings::default();
+                let env = |key: &str| std::env::var(key).ok().map(|v| v.trim().to_string()).filter(|s| !s.is_empty());
+                if let Some(value) = env("SAGE_GEMINI_LIVE_MODEL") {
+                    s.providers.gemini_live_model = value;
+                }
+                if let Some(value) = env("SAGE_GEMINI_LIVE_API_VERSION").filter(|v| matches!(v.as_str(), "v1alpha" | "v1beta" | "auto")) {
+                    s.providers.gemini_live_api_version = value;
+                }
+                if let Some(value) = env("HERMES_PROFILE") {
+                    s.providers.hermes_profile = value;
+                }
+                if let Some(value) = env("SAGE_ACCENT_COLOR").filter(|c| c.len() == 7 && c.starts_with('#') && c[1..].bytes().all(|b| b.is_ascii_hexdigit())) {
+                    s.appearance.accent_color = value;
+                }
+                if let Some(value) = env("SAGE_THEME_MODE") {
+                    if let Ok(mode) = serde_json::from_value(serde_json::Value::String(value)) {
+                        s.appearance.theme_mode = mode;
+                    }
+                }
                 s.notes_dir = Self::default_notes_dir().to_string_lossy().to_string();
                 s.output_dir = self.data_dir.join("Outputs").to_string_lossy().to_string();
                 s.approved_folders = vec![s.notes_dir.clone(), s.output_dir.clone()];
@@ -415,6 +437,9 @@ impl SageStore {
         if settings.output_dir.is_empty() {
             settings.output_dir = self.data_dir.join("Outputs").to_string_lossy().to_string();
         }
+        settings.providers.local_only |= Self::offline_required();
+        settings.focus.eye_care_interval_secs = settings.focus.eye_care_interval_secs.max(60);
+        settings.focus.eye_care_break_secs = settings.focus.eye_care_break_secs.max(5);
         Ok(settings)
     }
 
@@ -588,6 +613,28 @@ impl SageStore {
              ON CONFLICT(id) DO UPDATE SET payload_json = excluded.payload_json, updated_at = excluded.updated_at",
             params![run.id, serde_json::to_string(run)?, run.updated_at.to_rfc3339()],
         )?;
+        Ok(())
+    }
+
+    /// Approval tokens live in memory. After restart there is nothing left to approve.
+    pub fn cancel_orphaned_approvals(&self) -> Result<(), StoreError> {
+        let stale = {
+            let conn = self.conn.lock().expect("store lock");
+            let mut stmt = conn.prepare("SELECT payload_json FROM task_runs WHERE payload_json LIKE '%needs_approval%'")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        for json in stale {
+            let Ok(mut run) = serde_json::from_str::<TaskRun>(&json) else { continue };
+            if run.status != sage_core::StepStatus::NeedsApproval || run.source != "local" {
+                continue;
+            }
+            let ids: Vec<_> = run.steps.iter().filter_map(|s| s.approval_id.clone()).collect();
+            for id in ids {
+                run.resolve_approval(&id, sage_core::StepStatus::Cancelled, "Approval expired on restart.");
+            }
+            self.save_task_run(&run)?;
+        }
         Ok(())
     }
 
@@ -914,15 +961,7 @@ impl SageStore {
         Ok(())
     }
 
-    pub fn list_dictations(
-        &self,
-        query: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<DictationRecord>, StoreError> {
-        let conn = self.conn.lock().expect("store lock");
-        let cap = limit.clamp(1, 500) as i64;
-        let q = query.map(str::trim).unwrap_or("");
-        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<DictationRecord> {
+    fn dictation_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DictationRecord> {
             let ts: String = r.get(1)?;
             Ok(DictationRecord {
                 id: r.get(0)?,
@@ -936,14 +975,43 @@ impl SageStore {
                 word_count: r.get::<_, i64>(6)? as usize,
                 inserted: r.get::<_, i32>(7)? != 0,
             })
-        };
+    }
+
+    /// Export one consistent snapshot, without the UI page limit or a second copy of all transcripts.
+    pub fn write_dictation_export(&self, mut out: impl std::io::Write) -> Result<usize, StoreError> {
+        let conn = self.conn.lock().expect("store lock");
+        let stats = Self::read_dictation_stats(&conn)?;
+        write!(out, "{{\"exportedAt\":\"{}\",\"stats\":", Utc::now().to_rfc3339())?;
+        serde_json::to_writer(&mut out, &stats)?;
+        out.write_all(b",\"records\":[")?;
+        let mut stmt = conn.prepare(
+            "SELECT id, created_at, text, mode, target_lang, duration_ms, word_count, inserted
+             FROM dictations ORDER BY created_at DESC, rowid DESC",
+        )?;
+        for (i, row) in stmt.query_map([], Self::dictation_row)?.enumerate() {
+            if i > 0 { out.write_all(b",")?; }
+            serde_json::to_writer(&mut out, &row?)?;
+        }
+        out.write_all(b"]}\n")?;
+        out.flush()?;
+        Ok(stats.total_records)
+    }
+
+    pub fn list_dictations(
+        &self,
+        query: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<DictationRecord>, StoreError> {
+        let conn = self.conn.lock().expect("store lock");
+        let cap = limit.clamp(1, 500) as i64;
+        let q = query.map(str::trim).unwrap_or("");
         let mut out = Vec::new();
         if q.is_empty() {
             let mut stmt = conn.prepare(
                 "SELECT id, created_at, text, mode, target_lang, duration_ms, word_count, inserted
                  FROM dictations ORDER BY created_at DESC, rowid DESC LIMIT ?1",
             )?;
-            let rows = stmt.query_map(params![cap], map_row)?;
+            let rows = stmt.query_map(params![cap], Self::dictation_row)?;
             for row in rows {
                 out.push(row?);
             }
@@ -953,7 +1021,7 @@ impl SageStore {
                  FROM dictations WHERE instr(lower(text), lower(?1)) > 0
                  ORDER BY created_at DESC, rowid DESC LIMIT ?2",
             )?;
-            let rows = stmt.query_map(params![q, cap], map_row)?;
+            let rows = stmt.query_map(params![q, cap], Self::dictation_row)?;
             for row in rows {
                 out.push(row?);
             }
@@ -975,6 +1043,10 @@ impl SageStore {
 
     pub fn dictation_stats(&self) -> Result<DictationStats, StoreError> {
         let conn = self.conn.lock().expect("store lock");
+        Self::read_dictation_stats(&conn)
+    }
+
+    fn read_dictation_stats(conn: &Connection) -> Result<DictationStats, StoreError> {
         let (total_records, total_words, total_duration_ms, inserted_count): (i64, i64, i64, i64) =
             conn.query_row(
                 "SELECT COUNT(*), COALESCE(SUM(word_count), 0), COALESCE(SUM(duration_ms), 0), COALESCE(SUM(inserted), 0)
@@ -1280,6 +1352,45 @@ mod tests {
         store.save_idempotency("req-1", "hash-a", "{\"ok\":true}").unwrap();
         let found = store.check_idempotency("req-1").unwrap().unwrap();
         assert_eq!(found.payload_hash, "hash-a");
+    }
+
+    #[test]
+    fn export_includes_all_retained_dictations_and_valid_stats() {
+        let store = SageStore::open_in_memory().unwrap();
+        for n in 0..503 {
+            store.save_dictation(&DictationRecord {
+                id: n.to_string(), created_at: Utc::now(), text: "first\n\"second\"".into(),
+                mode: "smart".into(), target_lang: None, duration_ms: 1000, word_count: 2, inserted: true,
+            }).unwrap();
+        }
+        assert_eq!(store.list_dictations(None, 1000).unwrap().len(), 500);
+        let mut bytes = Vec::new();
+        assert_eq!(store.write_dictation_export(&mut bytes).unwrap(), 500);
+        let data: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(data["stats"]["totalRecords"], 500);
+        assert_eq!(data["records"].as_array().unwrap().len(), 500);
+        assert_eq!(data["records"][499]["id"], "3");
+    }
+
+    #[test]
+    fn restart_cancels_only_unresolved_note_steps() {
+        use sage_core::{StepStatus, TaskStep};
+        let store = SageStore::open_in_memory().unwrap();
+        let run = TaskRun {
+            id: "run".into(), session_id: "a".into(), title: "note".into(), source: "local".into(),
+            status: StepStatus::NeedsApproval, route_label: "Local".into(),
+            steps: vec![TaskStep { id: "step".into(), run_id: "run".into(), seq: 1,
+                title: "save".into(), tool_name: "save_note".into(), status: StepStatus::NeedsApproval,
+                detail: "draft".into(), undo_token: None, approval_id: Some("approval".into()) }],
+            created_at: Utc::now(), updated_at: Utc::now(),
+        };
+        store.save_task_run(&run).unwrap();
+        store.cancel_orphaned_approvals().unwrap();
+        let saved = store.list_task_runs().unwrap().pop().unwrap();
+        assert_eq!(saved.status, StepStatus::Cancelled);
+        assert_eq!(saved.steps[0].status, StepStatus::Cancelled);
+        assert!(saved.steps[0].approval_id.is_none());
+        assert!(!saved.steps[0].detail.contains("draft"));
     }
 
     #[test]

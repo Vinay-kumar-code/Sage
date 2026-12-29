@@ -331,6 +331,9 @@ impl CuaCoordinator {
         self.status.active_window_title = fg_title.clone();
         self.status.active_process_name = fg_proc.clone();
 
+        #[cfg(windows)]
+        let is_sensitive_field = is_sensitive_field
+            || (matches!(action, CuaAction::TypeText { .. }) && sage_windows::dictation_target().is_none());
         let check = self.validate_action(action, &fg_proc_str, frame_age_ms, is_sensitive_field);
         if !check.allowed {
             let metrics = sage_windows::get_screen_metrics();
@@ -846,7 +849,7 @@ fn win32_press_keys(keys: &[String]) -> Result<String, String> {
 }
 
 pub fn needs_clipboard_paste(text: &str, paste_multiline: bool) -> bool {
-    paste_multiline && (text.len() > 240 || text.contains(['\n', '\r', '\t']))
+    paste_multiline && (text.chars().nth(240).is_some() || text.contains(['\n', '\r', '\t']))
 }
 
 /// Inserts dictated text into the original focused field.
@@ -858,6 +861,16 @@ pub fn insert_dictation(
     copy_to_clipboard: bool,
     paste_multiline: bool,
 ) -> Result<String, String> {
+    insert_dictation_if_active(target, text, copy_to_clipboard, paste_multiline, || true)
+}
+
+pub fn insert_dictation_if_active(
+    target: sage_windows::DictationTarget,
+    text: &str,
+    copy_to_clipboard: bool,
+    paste_multiline: bool,
+    active: impl Fn() -> bool,
+) -> Result<String, String> {
     if text.is_empty() {
         return Err("Transcript is empty.".into());
     }
@@ -865,7 +878,7 @@ pub fn insert_dictation(
     if !sage_windows::wait_for_modifiers_released(1200) {
         return Err("A modifier key stayed held down. Copy the transcript from Sage.".into());
     }
-    if !sage_windows::can_insert(target) {
+    if !active() || !sage_windows::can_insert(target) {
         return Err("Focus changed before insertion. Copy the transcript from Sage.".into());
     }
     // If Alt accidentally opened the browser/app menu bar, dismiss menu mode first.
@@ -874,6 +887,9 @@ pub fn insert_dictation(
         std::thread::sleep(std::time::Duration::from_millis(40));
     }
 
+    if !active() || !sage_windows::can_insert(target) || sage_windows::target_in_menu_mode(target) {
+        return Err("Focus or menu state changed. Copy the transcript from Sage.".into());
+    }
     if needs_clipboard_paste(text, paste_multiline) {
         let mut cb = arboard::Clipboard::new()
             .map_err(|e| format!("Clipboard unavailable for paste: {e}"))?;
@@ -884,11 +900,11 @@ pub fn insert_dictation(
         };
         cb.set_text(text.to_string())
             .map_err(|e| format!("Could not write clipboard for paste: {e}"))?;
-        let verified = cb.get_text().ok().as_deref() == Some(text);
         let seq = sage_windows::clipboard_sequence_number();
+        let verified = cb.get_text().ok().as_deref() == Some(text);
         if !verified || !sage_windows::can_insert(target) {
             if let Some(prev) = previous {
-                if sage_windows::clipboard_sequence_number() == seq {
+                if verified && sage_windows::clipboard_sequence_number() == seq {
                     let _ = cb.set_text(prev);
                 }
             }
@@ -896,7 +912,14 @@ pub fn insert_dictation(
         }
         drop(cb);
         std::thread::sleep(std::time::Duration::from_millis(35));
-        let pressed = win32_press_keys(&["ctrl".into(), "v".into()]);
+        let pressed = if active() && sage_windows::can_insert(target)
+            && !sage_windows::target_in_menu_mode(target)
+            && sage_windows::clipboard_sequence_number() == seq
+        {
+            win32_press_keys(&["ctrl".into(), "v".into()])
+        } else {
+            Err("Focus or clipboard changed before paste.".into())
+        };
         if let Some(prev) = previous {
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_millis(650));
@@ -931,6 +954,7 @@ mod tests {
         assert!(needs_clipboard_paste("col1\tcol2", true));
         assert!(!needs_clipboard_paste("line 1\nline 2", false));
         assert!(needs_clipboard_paste(&"a".repeat(241), true));
+        assert!(!needs_clipboard_paste(&"界".repeat(240), true));
         assert!(needs_clipboard_paste(&"a".repeat(4001), true));
     }
 

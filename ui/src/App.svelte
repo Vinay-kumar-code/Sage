@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { version as appVersion } from '../package.json';
   import { onMount } from 'svelte';
   import { applyPaletteToDom, invokeCmd, isTauri, listenEvent } from './lib/api';
   import {
@@ -164,7 +165,7 @@
   });
 
   let runtime: RuntimeSnapshot = $state({
-    version: '0.1.2',
+    version: appVersion,
     voiceState: 'ready',
     controlMode: 'default',
     liveActive: false,
@@ -203,7 +204,7 @@
   let cuaStatus: BootstrapPayload['cua'] = $state({
     driverKind: 'win32_sendinput',
     connected: true,
-    version: '0.1.2',
+    version: appVersion,
     mode: 'default',
     supportedActions: [],
     targetApp: null,
@@ -272,12 +273,24 @@
     }
   }
 
+  let hydration = 0;
+  let liveAttempt = 0;
+  let dictQuery = '';
+  let dictRequest = 0;
+  let micConnected = $state(false);
+
   async function hydrate() {
     if (!isTauri()) {
       previewBanner = true;
       return;
     }
-    const b = await invokeCmd<BootstrapPayload>('get_bootstrap');
+    const ticket = ++hydration;
+    const requestedPrivate = privateMode;
+    const requestedSession = sessionId;
+    const b = await invokeCmd<BootstrapPayload>('get_bootstrap', {
+      sessionId: viewMode === 'main' ? sessionId : null, privateMode
+    });
+    if (ticket !== hydration || privateMode !== requestedPrivate || sessionId !== requestedSession) return;
     settings = b.settings;
     palette = b.palette;
     runtime = b.runtime;
@@ -292,9 +305,10 @@
       if (!b.runtime.liveActive && micCtrl) {
         micCtrl.stop();
         micCtrl = null;
+        micConnected = false;
         pcmPlayer.interrupt();
       }
-      if (!b.runtime.sharingActive && sharingActive) {
+      if (!b.runtime.sharingActive) {
         sharingActive = false;
         screenPreviewUrl = '';
       }
@@ -327,24 +341,25 @@
     toolDescriptors = b.toolDescriptors;
     approvals = b.pendingApprovals;
 
-    const requestedPrivate = privateMode;
-    const requestedSession = sessionId;
+    const request = ++dictRequest;
     const [cat, bTools, mems, msgs, dicts, dStats, sAudit] = await Promise.all([
       invokeCmd<{ entries: WindowsSettingEntry[]; report: SettingsCoverageReport }>('get_settings_catalog'),
       invokeCmd<McpToolInfo[]>('list_builtin_mcp_tools'),
       invokeCmd<MemoryEntry[]>('list_memories', { workspace: settings.activeWorkspace, query: null }),
       invokeCmd<ChatMessage[]>('get_messages', { sessionId, privateMode }),
-      invokeCmd<DictationRecord[]>('list_dictations', { query: null, limit: 200 }),
+      invokeCmd<DictationRecord[]>('list_dictations', { query: dictQuery.trim() || null, limit: 500 }),
       invokeCmd<DictationStats>('dictation_stats'),
       invokeCmd<AuditEntry[]>('list_session_audit', { sessionId, privateMode, limit: 200 })
     ]);
+    if (ticket !== hydration || privateMode !== requestedPrivate || sessionId !== requestedSession) return;
     settingsCatalog = cat.entries;
     coverage = cat.report;
     builtinTools = bTools;
     memories = mems;
-    dictations = dicts;
-    dictationStats = dStats;
-    if (privateMode !== requestedPrivate || sessionId !== requestedSession) return;
+    if (request === dictRequest) {
+      dictations = dicts;
+      dictationStats = dStats;
+    }
     sessionAudit = sAudit;
     const transient = messages.filter(m => m.id.startsWith('live_') && m.sessionId === sessionId);
     messages = [...msgs, ...transient];
@@ -413,18 +428,24 @@
 
   async function refreshSessionAudit() {
     if (!isTauri()) return;
-    sessionAudit = await invokeCmd<AuditEntry[]>('list_session_audit', {
+    const current = sessionId;
+    const isPrivate = privateMode;
+    const entries = await invokeCmd<AuditEntry[]>('list_session_audit', {
       sessionId,
       privateMode,
       limit: 200
     }).catch(() => sessionAudit);
+    if (sessionId === current && privateMode === isPrivate) sessionAudit = entries;
   }
 
   async function selectSession(id: string) {
-    if (liveActive) await stopLive();
+    if (liveActive || liveConnecting) await stopLive();
     privateMode = false;
     sessionId = id;
+    approvals = [];
+    dictQuery = '';
     messages = [];
+    sessionAudit = [];
     liveInputDraft = '';
     liveOutputDraft = '';
     if (isTauri()) {
@@ -434,9 +455,11 @@
   }
 
   async function newSession() {
-    if (liveActive) await stopLive();
+    if (liveActive || liveConnecting) await stopLive();
     const id = `sess_${Date.now()}`;
     sessionId = id;
+    approvals = [];
+    dictQuery = '';
     messages = [];
     sessionAudit = [];
     liveInputDraft = '';
@@ -476,6 +499,11 @@
       flash('Screen sharing runs inside the Windows desktop app.');
       return;
     }
+    if (viewMode === 'compact') {
+      const { emitTo } = await import('@tauri-apps/api/event');
+      await emitTo('main', 'sage:vision', 'toggle');
+      return;
+    }
     if (runtime.sharingActive || sharingActive) {
       await invokeCmd('stop_sharing').catch(() => {});
       sharingActive = false;
@@ -484,26 +512,30 @@
       return;
     }
     try {
+      if (!liveActive && !(await startLive(false))) return;
       await invokeCmd('start_native_screen_share', { allMonitors: false });
-      sharingActive = true;
-      flash('Full-screen share started automatically.');
+      await hydrate();
+      if (sharingActive) flash('Sharing the primary screen.');
     } catch (e) {
       flash(String(e));
     }
   }
 
-  async function refreshDictations(query = '') {
+  async function refreshDictations(query = dictQuery) {
+    dictQuery = query;
+    const request = ++dictRequest;
     if (!isTauri()) return;
     const [list, stats] = await Promise.all([
-      invokeCmd<DictationRecord[]>('list_dictations', { query: query.trim() || null, limit: 200 }),
+      invokeCmd<DictationRecord[]>('list_dictations', { query: query.trim() || null, limit: 500 }),
       invokeCmd<DictationStats>('dictation_stats')
     ]);
+    if (request !== dictRequest) return;
     dictations = list;
     dictationStats = stats;
   }
 
   async function toggleDictation() {
-    try { await invokeCmd('toggle_dictation'); }
+    try { await invokeCmd(dictating && dictation.mode === 'translate' ? 'toggle_translate' : 'toggle_dictation'); }
     catch (e) {
       dictation = { phase: 'error', mode: 'dictation', message: String(e), preview: '' };
       flash(String(e));
@@ -569,7 +601,7 @@
     } catch (e) { flash(String(e)); }
   }
 
-  async function startLive(): Promise<boolean> {
+  async function startLive(captureMic = true): Promise<boolean> {
     if (!isTauri()) {
       flash('Gemini Live runs inside the Windows desktop app.');
       return false;
@@ -580,6 +612,7 @@
     }
     if (liveActive || liveConnecting) return liveActive;
 
+    const attempt = ++liveAttempt;
     liveConnecting = true;
     try {
       const info = await invokeCmd<{ model: string; apiVersion: string; setupMode: string }>('live_start', {
@@ -588,10 +621,15 @@
         privateMode,
         excludedMemoryIds
       });
+      if (attempt !== liveAttempt) return false;
       liveActive = true;
       liveInputDraft = '';
       liveOutputDraft = '';
 
+      if (!captureMic) {
+        flash('Live started without the microphone.');
+        return true;
+      }
       try {
         const microphone = await startMicCapture(
           settings.voice.echoSuppression,
@@ -601,11 +639,14 @@
           (rms) => {
             micLevel = rms;
           },
-          () => micMuted, settings.voice.inputDevice, () => stopLive()
+          () => micMuted || attempt !== liveAttempt, settings.voice.inputDevice,
+          () => { if (attempt === liveAttempt) void stopLive(); }
         );
-        if (!liveActive) { microphone.stop(); return false; }
+        if (!liveActive || attempt !== liveAttempt) { microphone.stop(); return false; }
         micCtrl = microphone;
+        micConnected = true;
       } catch (micErr) {
+        if (attempt !== liveAttempt) return false;
         flash(`Connected to ${info.model}, but microphone failed: ${String(micErr)}. Check Windows microphone permissions.`);
       }
 
@@ -614,21 +655,25 @@
           ? `Live connected: ${info.model} (${info.apiVersion})`
           : `Live connected: ${info.model} (${info.apiVersion}, minimal setup)`
       );
-      await hydrate();
-      return true;
+      await hydrate().catch(e => flash(String(e)));
+      return attempt === liveAttempt && liveActive;
     } catch (e) {
+      if (attempt !== liveAttempt) return false;
       liveActive = false;
       flash(String(e));
       return false;
     } finally {
-      liveConnecting = false;
+      if (attempt === liveAttempt) liveConnecting = false;
     }
   }
 
   async function stopLive() {
+    ++liveAttempt;
+    liveConnecting = false;
     flushLiveDrafts();
     micCtrl?.stop();
     micCtrl = null;
+    micConnected = false;
     micLevel = 0;
     screenPreviewUrl = '';
     sharingActive = false;
@@ -705,9 +750,12 @@
         flash(ev.message);
         break;
       case 'closed':
+        ++liveAttempt;
+        liveConnecting = false;
         flushLiveDrafts();
         micCtrl?.stop();
         micCtrl = null;
+        micConnected = false;
         micLevel = 0;
         screenPreviewUrl = '';
         sharingActive = false;
@@ -728,7 +776,7 @@
       const combo = settings.shortcuts.voiceToggle.toLowerCase().split('+').map(k => k.trim()).sort().join('+');
       if (!e.repeat && !shortcutsStatus.voice_toggle?.startsWith('Registered') && keys === combo) {
         e.preventDefault();
-        if (liveActive) stopLive();
+        if (liveActive || liveConnecting) stopLive();
         else startLive();
       }
     };
@@ -794,7 +842,10 @@
         cleanups.push(await listenEvent<string>('sage:notice', flash));
         cleanups.push(await listenEvent<HermesRunRecord>('sage:hermes', updateHermes));
         cleanups.push(await listenEvent<string>('sage:chime', value => chime(value)));
-        cleanups.push(await listenEvent<string>('sage:screen-frame', (url) => { screenPreviewUrl = url; sharingActive = true; }));
+        cleanups.push(await listenEvent<boolean>('sage:ptt', held => {
+          if (held && micCtrl) pcmPlayer.interrupt();
+        }));
+        cleanups.push(await listenEvent<string>('sage:screen-frame', (url) => { if (liveActive) screenPreviewUrl = url; }));
         cleanups.push(await listenEvent<string>('sage:audit-changed', (sid) => { if (!sid || sid === sessionId) refreshSessionAudit().catch(() => {}); }));
         cleanups.push(await listenEvent<void>('sage:dictations-changed', () => { refreshDictations().catch(() => {}); }));
         cleanups.push(await listenEvent<string>('sage:vision', action => {
@@ -815,7 +866,7 @@
             } else if (action === 'stop') {
               stopLive();
             } else {
-              if (liveActive) stopLive();
+              if (liveActive || liveConnecting) stopLive();
               else startLive();
             }
           })
@@ -841,24 +892,19 @@
       ];
       return;
     }
+    const sentSession = sessionId;
+    const sentPrivate = privateMode;
     sending = true;
     try {
       const res = await invokeCmd<{
-        userMessage: ChatMessage;
-        assistantMessage: ChatMessage;
-        taskRun: TaskRun | null;
-        approval: ApprovalRequest | null;
         navigateTo: string | null;
-        focus: FocusSnapshot;
       }>('send_chat_message', {
         payload: { sessionId, text, workspace: settings.activeWorkspace, privateMode, excludedMemoryIds }
       });
-      messages = [...messages, res.userMessage, res.assistantMessage];
-      focus = res.focus;
-      if (res.taskRun) tasks = [res.taskRun, ...tasks];
-      if (res.approval) approvals = [...approvals, res.approval];
+      if (sentSession !== sessionId || sentPrivate !== privateMode) return;
+      // The state-changed event may have loaded these IDs before the command returned.
       if (res.navigateTo) tab = res.navigateTo as Tab;
-      await refreshSessionAudit().catch(() => {});
+      await hydrate();
     } catch (e) {
       flash(String(e));
     } finally {
@@ -869,10 +915,11 @@
   async function decideApproval(apr: ApprovalRequest, decision: 'allow_once' | 'skip' | 'deny', edited?: string) {
     try {
       const msg = await invokeCmd<string>('decide_approval', { approvalId: apr.id, decision, editedText: edited ?? null });
-      approvals = approvals.filter((a) => a.id !== apr.id);
       flash(msg);
     } catch (e) {
       flash(String(e));
+    } finally {
+      await hydrate().catch(e => flash(String(e)));
     }
   }
 
@@ -1003,12 +1050,12 @@
         <button
           class={['btn btn-sm btn-pill', { 'btn-primary': !liveActive, 'btn-danger': liveActive }]}
           style="width:100%;"
-          onclick={() => (liveActive ? stopLive() : startLive())}
-          disabled={settings.providers.localOnly || liveConnecting || dictating}
+          onclick={() => (liveActive || liveConnecting ? stopLive() : startLive())}
+          disabled={settings.providers.localOnly || dictating}
           title={settings.shortcuts.voiceToggle}
         >
           <Icon name={liveActive ? 'stop' : 'mic'} size={13} />
-          <span class="nav-label">{dictating ? "Dictation active" : liveActive ? 'End Live' : 'Voice · ' + settings.shortcuts.voiceToggle}</span>
+          <span class="nav-label">{dictating ? "Dictation active" : liveConnecting ? 'Cancel' : liveActive ? 'End Live' : 'Voice · ' + settings.shortcuts.voiceToggle}</span>
         </button>
         <div class="row" style="gap:4px;">
           <button
@@ -1052,7 +1099,9 @@
             <button class="btn" onclick={() => visionRequest = ''}>Cancel</button>
           </div>
         {/if}
+        {#key sessionId + String(privateMode)}
         <ChatView
+          {micConnected}
           shortcuts={settings.shortcuts}
           toolMode={settings.toolExecutionMode}
           {dictation}
@@ -1075,8 +1124,10 @@
           onDeleteDictation={async (id) => { await invokeCmd('delete_dictation', { id }); await refreshDictations(); }}
           onClearDictations={async () => { await invokeCmd('clear_dictations'); await refreshDictations(); flash('Dictation history cleared.'); }}
           onExportDictations={async () => {
-            const res = await invokeCmd<{ path: string; count: number }>('export_dictations');
-            flash(`Exported ${res.count} dictations to ${res.path}`);
+            try {
+              const res = await invokeCmd<{ path: string; count: number }>('export_dictations');
+              flash(`Exported ${res.count} dictations to ${res.path}`);
+            } catch (e) { flash(String(e)); }
           }}
           onInspect={() => toggleScreenShare(true)}
           {messages}
@@ -1099,15 +1150,26 @@
           tools={toolDescriptors}
           {sending}
           onSend={sendChat}
-          onClear={async () => { messages = []; sessionAudit = []; liveInputDraft = ''; liveOutputDraft = ''; if (isTauri()) await invokeCmd('clear_session', { sessionId, privateMode }); }}
-          onTogglePrivate={async () => { if (liveActive) await stopLive(); privateMode = !privateMode; messages = []; sessionAudit = []; liveInputDraft = liveOutputDraft = ""; }}
-          onToggleMemory={async (id) => { if (liveActive) await stopLive(); excludedMemoryIds = excludedMemoryIds.includes(id) ? excludedMemoryIds.filter((x) => x !== id) : [...excludedMemoryIds, id]; }}
+          onClear={async () => {
+            if (liveActive || liveConnecting) await stopLive();
+            if (isTauri()) await invokeCmd('clear_session', { sessionId, privateMode });
+            messages = []; sessionAudit = []; approvals = []; liveInputDraft = liveOutputDraft = '';
+            await hydrate();
+          }}
+          onTogglePrivate={async () => {
+            if (liveActive || liveConnecting) await stopLive();
+            privateMode = !privateMode;
+            dictQuery = ''; approvals = []; messages = []; sessionAudit = []; liveInputDraft = liveOutputDraft = '';
+            await hydrate();
+          }}
+          onToggleMemory={async (id) => { if (liveActive || liveConnecting) await stopLive(); excludedMemoryIds = excludedMemoryIds.includes(id) ? excludedMemoryIds.filter((x) => x !== id) : [...excludedMemoryIds, id]; }}
           onDecideApproval={decideApproval}
           onSetControlMode={async (mode: ControlMode) => { if (isTauri()) runtime = await invokeCmd<RuntimeSnapshot>('set_control_mode', { mode }); else runtime = { ...runtime, controlMode: mode }; }}
-          onToggleLive={() => (liveActive ? stopLive() : startLive())}
+          onToggleLive={() => (liveActive || liveConnecting ? stopLive() : startLive())}
           onToggleMute={toggleMute}
           onToggleScreenShare={() => toggleScreenShare()}
         />
+        {/key}
       {:else if tab === 'tasks'}
         <TasksView
           {tasks}
@@ -1189,7 +1251,7 @@
           workspace={settings.activeWorkspace}
           {memories}
           instructions={settings.assistantInstructions}
-          onChangeWorkspace={async (ws) => { if (liveActive) await stopLive(); settings = { ...settings, activeWorkspace: ws }; await saveSettings(settings); memories = await invokeCmd<MemoryEntry[]>('list_memories', { workspace: ws, query: null }); }}
+          onChangeWorkspace={async (ws) => { if (liveActive || liveConnecting) await stopLive(); settings = { ...settings, activeWorkspace: ws }; await saveSettings(settings); memories = await invokeCmd<MemoryEntry[]>('list_memories', { workspace: ws, query: null }); }}
           onSaveMemory={async (category, content, pinned) => { await invokeCmd('save_memory', { workspace: settings.activeWorkspace, category, content, pinned, privateMode }); memories = await invokeCmd<MemoryEntry[]>('list_memories', { workspace: settings.activeWorkspace, query: null }); }}
           onPin={async (id,pinned) => {await invokeCmd('pin_memory',{workspace:settings.activeWorkspace,id,pinned}); await hydrate();}}
           limit={settings.memoryLimit}

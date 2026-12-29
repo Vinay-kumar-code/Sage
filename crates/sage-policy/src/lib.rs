@@ -165,7 +165,7 @@ impl PolicyEngine {
         target: &str,
     ) -> PolicyOutcome {
         // Strict eye care can never be dismissed or disabled via tools/models during blackout.
-        if tool_name == "toggle_eye_care_20_20_20" {
+        if matches!(tool_name, "toggle_eye_care_20_20_20" | "start_eye_care_timer") {
             if self.strict_blackout_active {
                 return PolicyOutcome::Deny {
                     reason: "Strict 20-20-20 blackout is active and cannot be dismissed by tools.".to_string(),
@@ -348,36 +348,12 @@ fn approval_title(tool_name: &str, target: &str) -> String {
 }
 
 pub fn redact_secrets(text: &str) -> String {
-    let mut out = text.to_string();
-    for prefix in ["AIza", "sk-or-", "sk-", "hf_", "ghp_", "gho_"] {
-        while let Some(start) = out.find(prefix) {
-            let end = out[start..]
-                .find(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == ',' || c == '&')
-                .map(|i| start + i)
-                .unwrap_or(out.len());
-            if end - start >= 12 {
-                out.replace_range(start..end, "[REDACTED]");
-            } else {
-                break;
-            }
-        }
-    }
-    if out.contains("Bearer ") {
-        let mut rebuilt = String::with_capacity(out.len());
-        let mut rest = out.as_str();
-        while let Some(idx) = rest.find("Bearer ") {
-            rebuilt.push_str(&rest[..idx + 7]);
-            let after = &rest[idx + 7..];
-            let end = after
-                .find(|c: char| c.is_whitespace() || c == '"' || c == '\'')
-                .unwrap_or(after.len());
-            rebuilt.push_str("[REDACTED]");
-            rest = &after[end..];
-        }
-        rebuilt.push_str(rest);
-        out = rebuilt;
-    }
-    out
+    static SECRET: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i:\b(bearer[ \t]+))[a-zA-Z0-9_~.+/=-]+|(?:AIza|AQ\.|ya29\.|sk-|hf_|gh[pousr]_|github_pat_|AKIA)[a-zA-Z0-9_.-]{8,}"
+        ).expect("valid redaction pattern")
+    });
+    SECRET.replace_all(text, "$1[REDACTED]").into_owned()
 }
 
 pub fn hash_scope_binding(server_id: &str, tool_name: &str, schema_json: &str) -> String {
@@ -432,6 +408,12 @@ mod tests {
         }
         engine.strict_blackout_active = true;
         assert_eq!(engine.live_mode("world_clock"), Disabled);
+    }
+
+    #[test]
+    fn masks_multiple_credentials_after_short_prefixes() {
+        let raw = "sk- demo sk-abcdefgh123 bEaReR abc+/=, github_pat_12345678 AQ.abcdefgh ya29.abcdefgh AKIA12345678";
+        assert_eq!(redact_secrets(raw), "sk- demo [REDACTED] bEaReR [REDACTED], [REDACTED] [REDACTED] [REDACTED] [REDACTED]");
     }
 
     #[test]
