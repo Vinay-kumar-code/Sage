@@ -63,12 +63,29 @@ pub fn parse_local_intent(input: &str) -> LocalIntent {
             topic: raw[6..].trim().to_string(),
         };
     }
-    if lower.starts_with("/open ") {
-        let target = raw[6..].trim().to_string();
-        if target.starts_with("http://") || target.starts_with("https://") || target.contains('.') {
-            return LocalIntent::OpenWebsite { target };
+    if let Some(rest) = lower
+        .strip_prefix("/open ")
+        .or_else(|| lower.strip_prefix("open "))
+    {
+        let target = raw[raw.len() - rest.len()..].trim();
+        let normalized = rest.trim();
+        let host = normalized.split(['/', '?', '#']).next().unwrap_or_default();
+        let executable = normalized.ends_with(".exe") || normalized.ends_with(".lnk");
+        if normalized.starts_with("http://")
+            || normalized.starts_with("https://")
+            || (!executable
+                && host.contains('.')
+                && !host.contains([' ', '\\', '@'])
+                && !host.starts_with('.')
+                && !host.ends_with('.'))
+        {
+            return LocalIntent::OpenWebsite {
+                target: target.to_string(),
+            };
         }
-        return LocalIntent::OpenApplication { name: target };
+        return LocalIntent::OpenApplication {
+            name: target.to_string(),
+        };
     }
     if command == "/widget" {
         return LocalIntent::CreateWidgetPrompt { description: raw.to_string() };
@@ -169,14 +186,6 @@ pub fn parse_local_intent(input: &str) -> LocalIntent {
 
     if lower.contains("timer") && (lower.contains("start") || lower.contains("set")) {
         return timer_intent(raw, &lower);
-    }
-
-    if lower.starts_with("open ") {
-        let target = raw[5..].trim().to_string();
-        if target.starts_with("http://") || target.starts_with("https://") {
-            return LocalIntent::OpenWebsite { target };
-        }
-        return LocalIntent::OpenApplication { name: target };
     }
 
     if lower.split_whitespace().any(|word| word == "mute") && !lower.contains("unmute") {
@@ -325,6 +334,24 @@ fn extract_note_clause(raw: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_routes_app_names_and_domains_consistently() {
+        for prefix in ["open ", "/open "] {
+            for app in ["Notepad.EXE", "My app.lnk"] {
+                assert_eq!(
+                    parse_local_intent(&format!("{prefix}{app}")),
+                    LocalIntent::OpenApplication { name: app.into() }
+                );
+            }
+            for url in ["HTTPS://example.org/File.exe", "example.org/Timer?start=1"] {
+                assert_eq!(
+                    parse_local_intent(&format!("{prefix}{url}")),
+                    LocalIntent::OpenWebsite { target: url.into() }
+                );
+            }
+        }
+    }
 
     #[test]
     fn timer_units_and_rejected_durations() {

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import type {
     AppSettings,
     ControlMode,
@@ -41,7 +41,7 @@
     onCuaSelfTest: () => void;
     onCuaListWindows: () => Promise<WindowInfo[]>;
     onCuaFocusWindow: (query: string, hwnd?: number) => Promise<CuaExecutionResult>;
-    onCuaExecute: (action: Record<string, unknown>) => Promise<CuaExecutionResult>;
+    onCuaExecute: (action: Record<string, unknown>, target?: WindowInfo) => Promise<CuaExecutionResult>;
     onCuaClearGrant: () => void;
     onPreviewGuide: (kind: 'pointer' | 'arrow' | 'spotlight') => Promise<void>;
     onClearGuide: () => Promise<void>;
@@ -100,6 +100,26 @@
   let testY = $state(400);
   let testText = $state('');
 
+  let typingTimer = $state<number | null>(null);
+  function cancelTypingTest() {
+    if (typingTimer !== null) clearTimeout(typingTimer);
+    typingTimer = null;
+    cuaMsg = 'Typing test cancelled.';
+  }
+  onDestroy(cancelTypingTest);
+
+  function testTyping(target: WindowInfo) {
+    if (typingTimer !== null || !testText) return;
+    const text = testText;
+    const started = Date.now();
+    cuaMsg = 'Focus a text field in “' + target.title + '” within 4 seconds.';
+    typingTimer = window.setTimeout(() => {
+      typingTimer = null;
+      if (Date.now() - started > 4800) return cancelTypingTest();
+      void runCua({ action: 'type_text', text }, target);
+    }, 4000);
+  }
+
   const voices = ['Puck', 'Charon', 'Kore', 'Fenrir', 'Aoede', 'Zephyr'];
 
   onMount(() => {
@@ -141,9 +161,9 @@
     }
   }
 
-  async function runCua(action: Record<string, unknown>) {
+  async function runCua(action: Record<string, unknown>, target?: WindowInfo) {
     try {
-      const res = await onCuaExecute(action);
+      const res = await onCuaExecute(action, target);
       cuaMsg = `${res.outcome}: ${res.summary}`;
     } catch (e) {
       cuaMsg = String(e);
@@ -334,11 +354,16 @@
       <input class="input mono" type="number" bind:value={testY} style="width:90px;" aria-label="Y coordinate" placeholder="Y" />
       <button class="btn btn-sm btn-pill" onclick={() => runCua({ action: 'move', x: testX, y: testY })}>Move cursor</button>
       <button class="btn btn-sm btn-pill" onclick={() => runCua({ action: 'click', x: testX, y: testY, button: 'left' })}>Click</button>
-      <input class="input" bind:value={testText} style="flex:1; min-width:150px;" placeholder="Type text into focused window…" />
-      <button class="btn btn-sm btn-pill" disabled={!testText} onclick={() => runCua({ action: 'type_text', text: testText })}>Type</button>
+      <input class="input" bind:value={testText} disabled={typingTimer !== null} aria-label="Test text" style="flex:1; min-width:150px;" placeholder="Test text for a window below…" />
+      {#if typingTimer !== null}
+        <button class="btn btn-sm btn-danger" onclick={cancelTypingTest}>Cancel typing</button>
+      {/if}
     </div>
 
-    {#if cuaMsg}<div class="badge badge-accent">{cuaMsg}</div>{/if}
+    {#if testText && typingTimer === null}
+      <div class="subtle">Choose Observe windows, then Type in 4s beside the intended window. Focus a plain text field in that window before the test starts.</div>
+    {/if}
+    {#if cuaMsg}<div role="status" class="subtle">{cuaMsg}</div>{/if}
 
     {#if openWindows.length > 0}
       <div class="win-list">
@@ -348,6 +373,9 @@
               <strong style="font-size:12.5px;">{w.title}</strong>
               <div class="subtle mono">{w.processName || 'app'} · {w.width}×{w.height} @ ({w.x},{w.y}) {w.isForeground ? '· ACTIVE' : ''}</div>
             </div>
+            {#if testText && !w.isForeground}
+              <button class="btn btn-sm btn-pill" disabled={typingTimer !== null} onclick={() => testTyping(w)}>Type in 4s</button>
+            {/if}
             <button class="btn btn-sm btn-pill" onclick={async () => { const r = await onCuaFocusWindow(w.title, w.hwnd); cuaMsg = r.summary; }}>Focus</button>
           </div>
         {/each}

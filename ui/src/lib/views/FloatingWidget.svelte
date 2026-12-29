@@ -1,4 +1,6 @@
 <script lang="ts">
+  import WidgetMeters from './WidgetMeters.svelte';
+  import WidgetFrame from './WidgetFrame.svelte';
   import { onMount } from 'svelte';
   import type { FocusSnapshot, WidgetRecord } from '../types';
   import { formatDuration } from '../api';
@@ -6,15 +8,17 @@
   interface Props {
     widget: WidgetRecord | null;
     focus: FocusSnapshot;
-    srcdoc: string;
-    onToggleTask: (widgetId: string, blockId: string, idx: number, rev: number) => void;
-    onSaveText: (widgetId: string, blockId: string, text: string, rev: number) => void;
+    themeVersion: number;
+    error: string;
+    onToggleTask: (widgetId: string, blockId: string, idx: number, rev: number) => Promise<boolean>;
+    onSaveText: (widgetId: string, blockId: string, text: string, rev: number) => Promise<boolean>;
     onToggleLock: (widget: WidgetRecord) => void;
     onClose: () => void;
   }
 
-  let { widget, focus, srcdoc, onToggleTask, onSaveText, onToggleLock, onClose }: Props = $props();
+  let { widget, focus, themeVersion, error, onToggleTask, onSaveText, onToggleLock, onClose }: Props = $props();
 
+  const custom = $derived(!widget || widget.kind === 'html');
   let nowStr = $state(new Date().toLocaleTimeString());
   let textDrafts: Record<string, string> = $state({});
 
@@ -37,12 +41,11 @@
 </script>
 
 <div class="panel-root" style={`opacity: ${widget?.window.opacity ?? 0.96};`}>
-  <div class="float-panel">
-    <div class="panel-head" data-tauri-drag-region>
-      <strong class="title" data-tauri-drag-region>{widget ? widget.title : 'Widget'}</strong>
+  <div class={["float-panel", { custom }]}>
+    <div class={["panel-head", { locked: widget?.window.locked }]} data-tauri-drag-region={!widget?.window.locked || undefined}>
+      <strong class="title" data-tauri-drag-region={!widget?.window.locked || undefined}>{widget ? widget.title : 'Widget'}</strong>
       <div class="head-actions">
         {#if widget}
-          <span class="subtle">v{widget.revision}</span>
           <button
             class="chip-btn"
             onclick={() => onToggleLock(widget)}
@@ -55,9 +58,8 @@
       </div>
     </div>
 
-    {#if !widget}
-      <div class="subtle" style="padding:12px 0;">Widget was removed or has not loaded yet.</div>
-    {:else}
+    {#if error}<div role="alert">{error}</div>{/if}
+    {#if widget}
       <div class="blocks">
         {#each widget.blocks as b}
           {#if b.kind === 'clock'}
@@ -72,14 +74,17 @@
             </div>
           {:else if b.kind === 'checklist'}
             <ul class="checklist">
-              {#each b.items as it, idx}
+              {#each b.items as it, idx (it.id)}
                 <li>
                   <label class={['check-row', { 'done': it.done }]}>
                     <input
                       type="checkbox"
                       checked={it.done}
                       disabled={widget.window.locked}
-                      onchange={() => onToggleTask(widget.id, b.id, idx, widget.revision)}
+                      onchange={async (event) => {
+                        const input = event.currentTarget;
+                        if (!await onToggleTask(widget.id, b.id, idx, widget.revision)) input.checked = it.done;
+                      }}
                     />
                     <span>{it.text}</span>
                   </label>
@@ -101,10 +106,9 @@
                 <div class="row" style="justify-content:flex-end;">
                   <button
                     class="btn btn-sm btn-primary"
-                    onclick={() => {
+                    onclick={async () => {
                       const val = textDrafts[b.id];
-                      onSaveText(widget.id, b.id, val, widget.revision);
-                      delete textDrafts[b.id];
+                      if (await onSaveText(widget.id, b.id, val, widget.revision) && textDrafts[b.id] === val) delete textDrafts[b.id];
                     }}
                   >
                     Save note
@@ -119,12 +123,10 @@
               <thead><tr>{#each b.headers as h}<th>{h}</th>{/each}</tr></thead>
               <tbody>{#each b.rows as r}<tr>{#each r as cell}<td>{cell}</td>{/each}</tr>{/each}</tbody>
             </table>
-          {:else if b.kind === 'html'}
-            {#if srcdoc}
-              <iframe title={widget.title} sandbox="" {srcdoc} class="html-frame"></iframe>
-            {:else}
-              <div class="subtle">Preparing sandboxed view…</div>
-            {/if}
+          {:else if b.kind === 'audio_meter' || b.kind === 'resource_graph'}
+              {#key b.kind}<WidgetMeters kind={b.kind} />{/key}
+            {:else if b.kind === 'html'}
+            <WidgetFrame title={widget.title} html={b.html} css={b.css} {themeVersion} floating />
           {/if}
         {/each}
       </div>
@@ -136,7 +138,7 @@
   .panel-root {
     width: 100%;
     height: 100vh;
-    padding: 5px;
+    padding: 0;
     background: transparent;
   }
   .float-panel {
@@ -147,13 +149,32 @@
     gap: 8px;
     padding: 11px 13px;
     border-radius: 18px;
-    border: 1px solid rgba(255, 255, 255, 0.16);
-    background: rgba(12, 18, 22, 0.80);
-    backdrop-filter: blur(26px) saturate(180%);
-    -webkit-backdrop-filter: blur(26px) saturate(180%);
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.44), inset 0 1px 0 rgba(255, 255, 255, 0.15);
+    border: 1px solid var(--border-strong);
+    background: var(--bg-panel-strong);
+    box-shadow: var(--glass-highlight);
     overflow: hidden;
+    overflow-wrap: anywhere;
   }
+  /* Only the user's card paints this area. Keep its drag handle outside the iframe. */
+  .float-panel.custom {
+    background: transparent;
+    padding: 0;
+    gap: 3px;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+  }
+  .custom .panel-head {
+    align-self: flex-start;
+    max-width: 100%;
+    padding: 2px 6px 2px 10px;
+    border-radius: var(--radius-pill);
+    background: var(--bg-panel-strong);
+    opacity: 0;
+  }
+  .custom:hover .panel-head, .custom:focus-within .panel-head { opacity: 1; }
+  .panel-head.locked { cursor: default; }
+  [role="alert"] { color: var(--danger); background: var(--bg); font-size: 12px; }
   .panel-head {
     display: flex;
     align-items: center;
@@ -204,13 +225,14 @@
   }
   .blocks {
     flex: 1;
-    overflow-y: auto;
+    min-height: 0;
+    overflow: auto;
     display: flex;
     flex-direction: column;
     gap: 8px;
   }
   .big-num {
-    font-size: 26px;
+    font-size: clamp(18px, 7.5vw, 26px);
     font-weight: 700;
     color: var(--sage-accent);
     text-align: center;
@@ -257,13 +279,5 @@
     border: 1px solid var(--border);
     padding: 4px 6px;
     text-align: left;
-  }
-  .html-frame {
-    width: 100%;
-    flex: 1;
-    min-height: 120px;
-    border: 0;
-    border-radius: 8px;
-    background: transparent;
   }
 </style>

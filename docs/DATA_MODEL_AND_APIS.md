@@ -175,7 +175,7 @@ Namespaced deterministically as `mcp_<sanitized_42>_<sha256_16>` (≤64 chars).
 | Screen, Vision & Overlay | `start_native_screen_share`, `start_sharing_metadata`, `stop_sharing`, `take_screenshot`, `generate_image`, `apply_annotation_op`, `list_annotations`, `clear_guide_overlay`, `preview_guide_demo` |
 | CUA & Windows | `cua_list_windows`, `cua_screen_info`, `cua_focus_window`, `cua_grant_app`, `cua_clear_grant`, `cua_execute`, `cua_self_test`, `list_apps`, `save_app_alias`, `launch_app`, `get_settings_catalog`, `open_windows_setting`, `sample_system`, `media_control`, `request_power_action`, `confirm_power_action` |
 | Focus, Timers & Eye Care | `get_focus_snapshot`, `start_timer`, `start_stopwatch`, `start_pomodoro`, `manage_timer`, `pause_all_timers`, `resume_all_timers`, `stop_all_timers`, `dismiss_timer`, `set_timer_pills_hidden`, `set_strict_eye_care`, `control_eye_care`, `reset_eye_care`, `set_eye_care_pill_hidden` |
-| Widgets & Layouts | `list_widgets`, `save_widget`, `delete_widget`, `open_widget_window`, `unlock_all_panels`, `update_widget_task`, `toggle_widget_task`, `update_widget_text`, `undo_widget`, `redo_widget`, `render_widget_srcdoc`, `save_layout` |
+| Widgets & Layouts | `list_widgets`, `save_widget`, `delete_widget`, `open_widget_window`, `unlock_all_panels`, `update_widget_task`, `toggle_widget_task`, `update_widget_text`, `undo_widget`, `redo_widget`, `render_widget_srcdoc`, `widget_load`, `get_widget_snapshot`, `save_layout`, `restore_layout` |
 | Memory | `list_memories`, `save_memory`, `pin_memory`, `delete_memory`, `clear_memories` |
 | Vault, MCP & Hermes | `list_key_statuses`, `save_secret`, `delete_secret`, `list_builtin_mcp_tools`, `call_builtin_mcp_tool`, `list_mcp_servers`, `save_mcp_server`, `delete_mcp_server`, `probe_mcp`, `hermes_capabilities`, `delegate_to_hermes`, `list_hermes_runs`, `manage_hermes` |
 | Notifications (`notifications.rs` + test) | `get_system_toasts`, `dismiss_system_toast`, `test_system_alert` |
@@ -184,7 +184,7 @@ Namespaced deterministically as `mcp_<sanitized_42>_<sha256_16>` (≤64 chars).
 
 ## 5. Rust → UI Tauri Events (21 Emitted)
 
-`sage:annotations`, `sage:audit-changed`, `sage:bar-style`, `sage:chime`, `sage:dictation`, `sage:dictations-changed`, `sage:focus-tick`, `sage:hermes`, `sage:live-event`, `sage:navigate`, `sage:notice`, `sage:ptt`, `sage:vision`, `sage:screen-frame`, `sage:state-changed`, `sage:theme`, `sage:timer-events`, `sage:toast-sound`, `sage:toasts`, `sage:toggle-live`, `sage:widgets-changed`.
+`sage:annotations`, `sage:audit-changed`, `sage:bar-style`, `sage:chime`, `sage:dictation`, `sage:dictations-changed`, `sage:focus-tick`, `sage:hermes`, `sage:live-event`, `sage:navigate`, `sage:notice`, `sage:ptt`, `sage:vision`, `sage:screen-frame`, `sage:state-changed`, `sage:theme`, `sage:timer-events`, `sage:toast-sound`, `sage:toasts`, `sage:toggle-live`, `sage:widgets-changed`, `sage:widget-level`.
 
 The main window handles `sage:vision` so screen sharing uses the selected session, privacy mode and excluded memories. `sage:ptt` reports the interrupt shortcut press and release during Live.
 

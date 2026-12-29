@@ -293,6 +293,38 @@ pub fn resolve_app_launch(query: &str, catalog: &[AppEntry]) -> AppLaunchResult 
             matches: exact,
         };
     }
+    // An executable name is still resolved against the trusted catalog, never launched as a path.
+    if let Some(stem) = q.strip_suffix(".exe").or_else(|| q.strip_suffix(".lnk")) {
+        let apps: Vec<_> = catalog
+            .iter()
+            .filter(|entry| {
+                entry.name.to_lowercase() == stem
+                    || entry
+                        .path
+                        .rsplit(['/', '\\'])
+                        .next()
+                        .is_some_and(|file| file.eq_ignore_ascii_case(&q))
+            })
+            .cloned()
+            .collect();
+        return match apps.len() {
+            0 => AppLaunchResult {
+                status: "not_found".into(),
+                message: format!("No app matched '{query}'."),
+                matches: apps,
+            },
+            1 => AppLaunchResult {
+                status: "found".into(),
+                message: format!("Matched {}", apps[0].name),
+                matches: apps,
+            },
+            _ => AppLaunchResult {
+                status: "chooser_required".into(),
+                message: format!("Multiple entries matched '{query}'. Choose one."),
+                matches: apps,
+            },
+        };
+    }
     let partial: Vec<AppEntry> = catalog
         .iter()
         .filter(|a| a.name.to_lowercase().contains(&q))
@@ -408,22 +440,25 @@ fn shared_system() -> &'static Mutex<System> {
     })
 }
 
-pub fn sample_system_status() -> SystemStatusSnapshot {
-    let (cpu, ram_used, ram_total, ram_pct) = {
-        let mut sys = shared_system().lock().unwrap_or_else(|e| e.into_inner());
-        sys.refresh_cpu_usage();
-        sys.refresh_memory();
-        let cpu = sys.global_cpu_usage();
-        let ram_total = sys.total_memory() as f64 / 1_073_741_824.0;
-        let ram_used = sys.used_memory() as f64 / 1_073_741_824.0;
-        let ram_pct = if ram_total > 0.0 {
-            ((ram_used / ram_total) * 100.0) as f32
-        } else {
-            0.0
-        };
-        (cpu, ram_used, ram_total, ram_pct)
+// Widgets only need CPU and memory. Avoid enumerating disks, network interfaces
+// and sensors for every meter update.
+pub fn sample_load() -> (f32, f64, f64, f32) {
+    let mut sys = shared_system().lock().unwrap_or_else(|e| e.into_inner());
+    sys.refresh_cpu_usage();
+    sys.refresh_memory();
+    let cpu = sys.global_cpu_usage();
+    let ram_total = sys.total_memory() as f64 / 1_073_741_824.0;
+    let ram_used = sys.used_memory() as f64 / 1_073_741_824.0;
+    let ram_pct = if ram_total > 0.0 {
+        ((ram_used / ram_total) * 100.0) as f32
+    } else {
+        0.0
     };
+    (cpu, ram_used, ram_total, ram_pct)
+}
 
+pub fn sample_system_status() -> SystemStatusSnapshot {
+    let (cpu, ram_used, ram_total, ram_pct) = sample_load();
     let disks = Disks::new_with_refreshed_list();
     let mut disk_total = 0.0f64;
     let mut disk_avail = 0.0f64;
@@ -761,29 +796,69 @@ pub fn list_open_windows() -> Vec<WindowInfo> {
     }
 }
 
-pub fn focus_window_by_query(query: &str, hwnd_opt: Option<isize>) -> Result<WindowInfo, String> {
+fn resolve_window(
+    windows: Vec<WindowInfo>,
+    query: &str,
+    hwnd: Option<isize>,
+) -> Result<WindowInfo, String> {
     let q = query.trim().to_lowercase();
-    let windows = list_open_windows();
-    let target = if let Some(h) = hwnd_opt {
-        windows.into_iter().find(|w| w.hwnd == h)
-    } else if !q.is_empty() {
-        windows.into_iter().find(|w| {
-            w.title.to_lowercase().contains(&q) || w.process_name.to_lowercase().contains(&q)
-        })
-    } else {
-        None
-    };
+    let mut best = None;
+    let mut rank = 0;
+    let mut tied = false;
+    for w in windows {
+        let title = w.title.to_lowercase();
+        let process = w.process_name.to_lowercase();
+        let score = if let Some(h) = hwnd {
+            if h != w.hwnd {
+                continue;
+            }
+            4
+        } else if q.is_empty() {
+            break;
+        } else if title.trim() == q {
+            3
+        } else if process == q || process.strip_suffix(".exe") == Some(q.as_str()) {
+            2
+        } else if title.contains(&q) || process.contains(&q) {
+            1
+        } else {
+            continue;
+        };
+        if score > rank {
+            rank = score;
+            best = Some(w);
+            tied = false;
+        } else if score == rank {
+            tied = true;
+        }
+    }
+    if tied {
+        return Err("More than one window matches. Use a unique window title.".into());
+    }
+    best.ok_or_else(|| format!("No visible window matched '{query}'."))
+}
+
+pub fn focus_window_by_query(query: &str, hwnd_opt: Option<isize>) -> Result<WindowInfo, String> {
+    focus_window_scoped(query, hwnd_opt, None)
+}
+
+pub fn focus_window_scoped(
+    query: &str,
+    hwnd_opt: Option<isize>,
+    allowed: Option<&str>,
+) -> Result<WindowInfo, String> {
+    let win = resolve_window(list_open_windows(), query, hwnd_opt)?;
+    if allowed.is_some_and(|p| p.is_empty() || !p.eq_ignore_ascii_case(&win.process_name)) {
+        return Err("That window is outside the current app lock.".into());
+    }
 
     #[cfg(windows)]
     {
         use windows_sys::Win32::Foundation::HWND;
         use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId,
-            IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE,
-        };
-        let Some(win) = target else {
-            return Err(format!("No visible window matched '{query}'."));
+            BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
+            SetForegroundWindow, ShowWindow, SW_RESTORE,
         };
         unsafe {
             let hwnd = win.hwnd as HWND;
@@ -798,31 +873,54 @@ pub fn focus_window_by_query(query: &str, hwnd_opt: Option<isize>) -> Result<Win
             };
             let target_tid = GetWindowThreadProcessId(hwnd, std::ptr::null_mut());
             let my_tid = GetCurrentThreadId();
-            let attach_fg = fg_tid != 0 && fg_tid != my_tid && AttachThreadInput(my_tid, fg_tid, 1) != 0;
-            let attach_target =
-                target_tid != 0 && target_tid != my_tid && target_tid != fg_tid && AttachThreadInput(my_tid, target_tid, 1) != 0;
+            let attach_fg =
+                fg_tid != 0 && fg_tid != my_tid && AttachThreadInput(my_tid, fg_tid, 1) != 0;
+            let attach_target = target_tid != 0
+                && target_tid != my_tid
+                && target_tid != fg_tid
+                && AttachThreadInput(my_tid, target_tid, 1) != 0;
             let _ = BringWindowToTop(hwnd);
-            let ok = SetForegroundWindow(hwnd);
+            let _ = SetForegroundWindow(hwnd);
             if attach_target {
                 AttachThreadInput(my_tid, target_tid, 0);
             }
             if attach_fg {
                 AttachThreadInput(my_tid, fg_tid, 0);
             }
-            if ok == 0 && GetForegroundWindow() != hwnd {
+            if GetForegroundWindow() != hwnd {
                 return Err(format!(
                     "Windows refused focus switch to '{}' ({}). Click the window once or check permissions.",
                     win.title, win.process_name
                 ));
             }
         }
-        Ok(win)
+        Ok(WindowInfo {
+            is_foreground: true,
+            ..win
+        })
     }
 
     #[cfg(not(windows))]
     {
-        let _ = target;
+        let _ = win;
         Err("Window focusing is only supported on Windows.".to_string())
+    }
+}
+
+/// Reject input on another window (including a popup covering the original point).
+pub fn window_at(x: i32, y: i32) -> isize {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::{
+            Foundation::POINT,
+            UI::WindowsAndMessaging::{GetAncestor, WindowFromPoint, GA_ROOT},
+        };
+        GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) as isize
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (x, y);
+        0
     }
 }
 
@@ -1274,11 +1372,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn focus_prefers_an_exact_title_and_never_guesses_between_windows() {
+        let w = |hwnd, title: &str| WindowInfo {
+            hwnd,
+            title: title.to_string(),
+            process_name: "chrome.exe".into(),
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+            is_foreground: false,
+        };
+        let windows = vec![w(1, "Budget archive"), w(2, "Budget")];
+        assert!(resolve_window(windows.clone(), "Chrome", None).is_err());
+        assert!(resolve_window(windows.clone(), "bud", None).is_err());
+        assert_eq!(
+            resolve_window(windows.clone(), "budget", None)
+                .unwrap()
+                .hwnd,
+            2
+        );
+        assert_eq!(
+            resolve_window(windows.clone(), "", Some(1)).unwrap().hwnd,
+            1
+        );
+        assert!(resolve_window(windows, "Budget", Some(3)).is_err());
+    }
+
+    #[test]
     fn duplicate_apps_require_chooser() {
         let apps = vec![
-            AppEntry { id: "1".into(), name: "Notes".into(), path: "C:\\a\\Notes.lnk".into(), source: "shortcut".into() },
-            AppEntry { id: "2".into(), name: "Notes".into(), path: "C:\\b\\Notes.lnk".into(), source: "shortcut".into() },
+            AppEntry {
+                id: "1".into(),
+                name: "Notes".into(),
+                path: "C:\\a\\Notes.lnk".into(),
+                source: "shortcut".into(),
+            },
+            AppEntry {
+                id: "2".into(),
+                name: "Notes".into(),
+                path: "C:\\b\\Notes.lnk".into(),
+                source: "shortcut".into(),
+            },
         ];
+        assert_eq!(
+            resolve_app_launch("notes.exe", &apps).status,
+            "chooser_required"
+        );
+        assert_eq!(resolve_app_launch("NOTES.EXE", &apps[..1]).status, "found");
+        assert_eq!(resolve_app_launch("note.exe", &apps).status, "not_found");
         let res = resolve_app_launch("notes", &apps);
         assert_eq!(res.status, "chooser_required");
         assert_eq!(res.matches.len(), 2);

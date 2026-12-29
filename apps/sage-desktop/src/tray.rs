@@ -704,6 +704,7 @@ fn handle_tray_menu_event(app: &AppHandle, id: &str) {
             refresh_tray_menu(app, &state);
         }
         "stop_sharing" => {
+            crate::vision::stop_native_screen_share(&state);
             let mut share = state.share.lock().expect("share lock");
             let mut q = state.frame_queue.lock().expect("q lock");
             share.stop("tray", &mut q);
@@ -721,18 +722,9 @@ fn handle_tray_menu_event(app: &AppHandle, id: &str) {
             }
         }
         "unlock_panels" => {
-            if let Ok(widgets) = state.store.list_widgets() {
-                for mut w in widgets {
-                    w.window.click_through = false;
-                    w.window.locked = false;
-                    let _ = state.store.save_widget(&w);
-                    if let Some(win) = app.get_webview_window(&format!("widget-{}", w.id)) {
-                        let _ = win.set_ignore_cursor_events(false);
-                    }
-                }
+            if let Err(e) = crate::widgets::unlock_panels(app, &state) {
+                let _ = app.emit_to("main", "sage:notice", e);
             }
-            let _ = app.emit("sage:widgets-changed", ());
-            let _ = app.emit("sage:state-changed", ());
         }
         "quit" => {
             state.emergency_stop_all(app);

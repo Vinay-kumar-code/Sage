@@ -13,6 +13,7 @@ mod state;
 mod tools;
 mod tray;
 mod vision;
+mod widgets;
 
 use sage_focus::EyeCarePhase;
 use state::AppState;
@@ -476,18 +477,21 @@ fn main() {
             commands::reset_eye_care,
             commands::stop_all_timers,
             commands::set_strict_eye_care,
-            commands::list_widgets,
-            commands::save_widget,
-            commands::update_widget_task,
-            commands::toggle_widget_task,
-            commands::update_widget_text,
-            commands::delete_widget,
-            commands::undo_widget,
-            commands::redo_widget,
-            commands::render_widget_srcdoc,
-            commands::save_layout,
-            commands::unlock_all_panels,
-            commands::open_widget_window,
+            widgets::get_widget_snapshot,
+            widgets::widget_load,
+            widgets::list_widgets,
+            widgets::save_widget,
+            widgets::update_widget_task,
+            widgets::toggle_widget_task,
+            widgets::update_widget_text,
+            widgets::delete_widget,
+            widgets::undo_widget,
+            widgets::redo_widget,
+            widgets::render_widget_srcdoc,
+            widgets::save_layout,
+            widgets::restore_layout,
+            widgets::unlock_all_panels,
+            widgets::open_widget_window,
             commands::show_window,
             commands::close_window,
             commands::list_apps,

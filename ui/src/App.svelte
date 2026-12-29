@@ -96,6 +96,8 @@
 
   if (initial.mode === 'compact' || initial.mode === 'widget' || initial.mode === 'timer_pill' || initial.mode === 'system_toast' || initial.mode === 'overlay') {
     document.documentElement.classList.add('transparent-window');
+  } else if (initial.mode === 'main') {
+    document.documentElement.classList.add('main-window');
   }
 
   let tab: Tab = $state('chat');
@@ -218,7 +220,24 @@
   let toolDescriptors: BootstrapPayload['toolDescriptors'] = $state([]);
   let settingsCatalog: WindowsSettingEntry[] = $state([]);
   let coverage: SettingsCoverageReport | null = $state(null);
-  let floatingSrcdoc = $state('');
+  let layouts: BootstrapPayload['layouts'] = $state([]);
+  let widgetError = $state('');
+  let widgetRequest = 0;
+  // Share only the level from an already running capture. Widgets never request audio.
+  const sharesLevel = $derived(viewMode === 'main' && isTauri()
+    && widgets.some(w => w.blocks.some(b => b.kind === 'audio_meter')));
+  $effect(() => {
+    if (!sharesLevel || !(micConnected || dictation.phase === 'listening') || micMuted) return;
+    let disposed = false;
+    let timer: number | undefined;
+    import('@tauri-apps/api/event').then(({emit}) => {
+      if (disposed) return;
+      timer = window.setInterval(() => {
+        void emit('sage:widget-level', micMuted ? 0 : micLevel).catch(() => {});
+      }, 180);
+    });
+    return () => { disposed = true; window.clearInterval(timer); };
+  });
 
   function flash(msg: string) {
     toast = msg;
@@ -256,22 +275,58 @@
     }
   }
 
-  async function refreshFloatingSrcdoc() {
-    if (viewMode !== 'widget' || !targetIdParam || !isTauri()) return;
-    const target = widgets.find((w) => w.id === targetIdParam);
-    const htmlBlock = target?.blocks.find((bl) => bl.kind === 'html');
-    if (htmlBlock && htmlBlock.kind === 'html') {
-      try {
-        floatingSrcdoc = await invokeCmd<string>('render_widget_srcdoc', {
-          html: htmlBlock.html,
-          css: htmlBlock.css
-        });
-      } catch {
-        floatingSrcdoc = '';
+  async function refreshWidgets() {
+    if (!isTauri() || (viewMode !== 'main' && viewMode !== 'widget')) return;
+    const ticket = ++widgetRequest;
+    try {
+      if (viewMode === 'widget') {
+        const snap = await invokeCmd<{ widget: WidgetRecord; focus: FocusSnapshot; palette: ThemePalette; reducedMotion: boolean }>(
+          'get_widget_snapshot', { id: targetIdParam }
+        );
+        if (ticket !== widgetRequest) return;
+        widgets = [snap.widget];
+        focus = snap.focus;
+        settings.appearance.reducedMotion = snap.reducedMotion;
+        palette = snap.palette;
+        applyPaletteToDom(palette, snap.reducedMotion);
+        return;
       }
-    } else {
-      floatingSrcdoc = '';
+      const next = await invokeCmd<WidgetRecord[]>('list_widgets');
+      if (ticket === widgetRequest) widgets = next;
+    } catch (e) { reportWidgetError(e); }
+  }
+
+  function reportWidgetError(e: unknown) {
+    if (viewMode === 'widget') widgetError = String(e);
+    else flash(String(e));
+  }
+
+  async function widgetAction<T>(action: () => Promise<T>): Promise<T | undefined> {
+    widgetError = '';
+    try { return await action(); }
+    catch (e) {
+      reportWidgetError(e);
+      await refreshWidgets();
+      return undefined;
     }
+  }
+
+  async function editWidget(cmd: string, args: Record<string, unknown>): Promise<boolean> {
+    return (await widgetAction(async () => {
+      const out = await invokeCmd<{ applied: boolean; conflict: string | null }>(cmd, args);
+      if (!out.applied) throw new Error(out.conflict ?? 'Widget changed. Review before retrying.');
+      return true;
+    })) ?? false;
+  }
+
+  async function saveWidget(widget: WidgetRecord) {
+    return widgetAction(() => invokeCmd<WidgetRecord>('save_widget', { widget }));
+  }
+
+  async function restoreEdit(id: string, cmd: 'undo_widget' | 'redo_widget') {
+    const result = await widgetAction(() => invokeCmd<WidgetRecord | null>(cmd, { id }));
+    if (result === null) flash(cmd === 'undo_widget' ? 'Nothing to undo.' : 'Nothing to redo.');
+    return Boolean(result);
   }
 
   let hydration = 0;
@@ -285,7 +340,9 @@
       previewBanner = true;
       return;
     }
+    if (viewMode === 'widget') return refreshWidgets();
     const ticket = ++hydration;
+    const widgetTicket = ++widgetRequest;
     const requestedPrivate = privateMode;
     const requestedSession = sessionId;
     const b = await invokeCmd<BootstrapPayload>('get_bootstrap', {
@@ -296,7 +353,8 @@
     palette = b.palette;
     runtime = b.runtime;
     focus = b.focus;
-    widgets = b.widgets;
+    if (widgetTicket === widgetRequest) widgets = b.widgets;
+    layouts = b.layouts;
     micMuted = b.audio.muted;
     liveActive = b.runtime.liveActive;
     sharingActive = b.runtime.sharingActive;
@@ -326,11 +384,6 @@
       systemToasts = await invokeCmd<SystemToastItem[]>('get_system_toasts').catch(() => []);
       return;
     }
-    if (viewMode === 'widget') {
-      await refreshFloatingSrcdoc();
-      return;
-    }
-
     keyStatuses = b.keyStatuses;
     sessions = b.sessions;
     tasks = b.tasks;
@@ -785,13 +838,12 @@
 
     (async () => {
       await detectTauriWindowLabel();
-      await hydrate().catch((e) => flash(String(e)));
+      await hydrate().catch(reportWidgetError);
 
       cleanups.push(
         await listenEvent<ThemePalette>('sage:theme', (p) => {
           palette = p;
           applyPaletteToDom(p, settings.appearance.reducedMotion);
-          refreshFloatingSrcdoc();
         })
       );
       cleanups.push(
@@ -800,11 +852,7 @@
         })
       );
       cleanups.push(
-        await listenEvent<void>('sage:widgets-changed', async () => {
-          if (!isTauri()) return;
-          widgets = await invokeCmd<WidgetRecord[]>('list_widgets').catch(() => widgets);
-          await refreshFloatingSrcdoc();
-        })
+        await listenEvent<void>('sage:widgets-changed', refreshWidgets)
       );
       cleanups.push(
         await listenEvent<string>('sage:navigate', (t) => {
@@ -1008,16 +1056,13 @@
   <FloatingWidget
     widget={activeWidget}
     {focus}
-    srcdoc={floatingSrcdoc}
-    onToggleTask={async (widgetId, blockId, idx, rev) => {
-      await invokeCmd('toggle_widget_task', { widgetId, blockId, itemIndex: idx, expectedRevision: rev }).catch(() => {});
-    }}
-    onSaveText={async (widgetId, blockId, value, rev) => {
-      await invokeCmd('update_widget_text', { widgetId, blockId, newValue: value, expectedRevision: rev }).catch(() => {});
-    }}
-    onToggleLock={async (w) => {
-      await invokeCmd('save_widget', { widget: { ...w, window: { ...w.window, locked: !w.window.locked } } }).catch(() => {});
-    }}
+    themeVersion={palette.version}
+    error={widgetError}
+    onToggleTask={(widgetId, blockId, itemIndex, expectedRevision) =>
+      editWidget('toggle_widget_task', { widgetId, blockId, itemIndex, expectedRevision })}
+    onSaveText={(widgetId, blockId, newValue, expectedRevision) =>
+      editWidget('update_widget_text', { widgetId, blockId, newValue, expectedRevision })}
+    onToggleLock={(w) => saveWidget({ ...w, window: { ...w.window, locked: !w.window.locked } })}
     onClose={closeSelf}
   />
 {:else if viewMode === 'blackout'}
@@ -1208,44 +1253,40 @@
         <WidgetsView
           {widgets}
           {focus}
-          onSaveWidget={async (w) => {
-            try {
-              await invokeCmd('save_widget', { widget: w });
-              flash('Widget saved.');
-              await hydrate();
-            } catch (e) {
-              flash(String(e));
-            }
+          themeVersion={palette.version}
+          {layouts}
+          onSaveWidget={saveWidget}
+          onUpdateTask={(widgetId, blockId, itemIndex, newText, expectedRevision) =>
+            editWidget('update_widget_task', { widgetId, blockId, itemIndex, newText, expectedRevision })}
+          onToggleTask={(widgetId, blockId, itemIndex, expectedRevision) =>
+            editWidget('toggle_widget_task', { widgetId, blockId, itemIndex, expectedRevision })}
+          onUpdateText={(widgetId, blockId, newValue, expectedRevision) =>
+            editWidget('update_widget_text', { widgetId, blockId, newValue, expectedRevision })}
+          onUndo={(id) => restoreEdit(id, 'undo_widget')}
+          onRedo={(id) => restoreEdit(id, 'redo_widget')}
+          onDelete={async (id) => { await widgetAction(() => invokeCmd('delete_widget', { id })); }}
+          onDetach={async (widget) => {
+            await widgetAction(async () => {
+              await invokeCmd('open_widget_window', { widget });
+              flash(`Floating ${widget.title}.`);
+            });
           }}
-          onUpdateTask={async (widgetId, blockId, idx, text, rev) => {
-            const out = await invokeCmd<{ applied: boolean; conflict: string | null }>('update_widget_task', { widgetId, blockId, itemIndex: idx, newText: text, expectedRevision: rev });
-            flash(out.applied ? 'Task updated without resetting timer.' : out.conflict ?? 'Conflict.');
-            await hydrate();
+          onUnlockAll={async () => {
+            const n = await widgetAction(() => invokeCmd<number>('unlock_all_panels'));
+            if (n !== undefined) flash(`Unlocked ${n} panel(s).`);
           }}
-          onToggleTask={async (widgetId, blockId, idx, rev) => {
-            const out = await invokeCmd<{ applied: boolean; conflict: string | null }>('toggle_widget_task', { widgetId, blockId, itemIndex: idx, expectedRevision: rev });
-            if (!out.applied && out.conflict) flash(out.conflict);
-            await hydrate();
-          }}
-          onUpdateText={async (widgetId, blockId, newValue, rev) => {
-            const out = await invokeCmd<{ applied: boolean; conflict: string | null }>('update_widget_text', { widgetId, blockId, newValue, expectedRevision: rev });
-            flash(out.applied ? 'Note saved.' : out.conflict ?? 'Conflict.');
-            await hydrate();
-          }}
-          onUndo={async (id) => { await invokeCmd('undo_widget', { id }); await hydrate(); }}
-          onRedo={async (id) => { await invokeCmd('redo_widget', { id }); await hydrate(); }}
-          onDelete={async (id) => { await invokeCmd('delete_widget', { id }); await hydrate(); }}
-          onDetach={async (w) => {
-            try {
-              await invokeCmd('open_widget_window', { widget: w });
-              flash(`Floating ${w.title}.`);
-            } catch (e) {
-              flash(String(e));
-            }
-          }}
-          onUnlockAll={async () => { const n = await invokeCmd<number>('unlock_all_panels'); flash(`Unlocked ${n} panel(s).`); await hydrate(); }}
           onRenderPreview={(html, css) => invokeCmd<string>('render_widget_srcdoc', { html, css })}
-          onSaveLayout={async (name) => { await invokeCmd('save_layout', { name }); flash(`Saved layout "${name}".`); }}
+          onSaveLayout={async (name) => {
+            const layout = await widgetAction(() => invokeCmd<BootstrapPayload['layouts'][number]>('save_layout', { name }));
+            if (layout) {
+              layouts = [layout, ...layouts.filter(l => l.name !== layout.name)];
+              flash(`Saved layout "${layout.name}".`);
+            }
+          }}
+          onRestoreLayout={async (name) => {
+            const n = await widgetAction(() => invokeCmd<number>('restore_layout', { name }));
+            if (n !== undefined) flash(n ? `Restored ${n} panel(s).` : 'No saved panels remain in this layout.');
+          }}
         />
       {:else if tab === 'memory'}
         <MemoryView
@@ -1292,7 +1333,7 @@
           }}
           onCuaListWindows={() => isTauri() ? invokeCmd<WindowInfo[]>('cua_list_windows') : Promise.resolve([])}
           onCuaFocusWindow={(query, hwnd) => invokeCmd<CuaExecutionResult>('cua_focus_window', { query, hwnd: hwnd ?? null })}
-          onCuaExecute={(action) => invokeCmd<CuaExecutionResult>('cua_execute', { action })}
+          onCuaExecute={(action, target) => invokeCmd<CuaExecutionResult>('cua_execute', { action, target })}
           onCuaClearGrant={async () => { runtime = await invokeCmd<RuntimeSnapshot>('cua_clear_grant'); cuaStatus = await invokeCmd('cua_self_test'); flash('Cleared app lock; back in Default unified mode.'); }}
           onPreviewGuide={async (kind) => {
             if (!isTauri()) { flash('Visual guide overlay runs in the Windows desktop app.'); return; }

@@ -194,10 +194,8 @@
     padding: 3px 6px 3px 10px;
     border-radius: 999px;
     border: 1px solid rgba(255, 255, 255, 0.16);
-    background: rgba(12, 18, 22, 0.80);
-    backdrop-filter: blur(24px) saturate(175%);
-    -webkit-backdrop-filter: blur(24px) saturate(175%);
-    box-shadow: 0 7px 20px rgba(0, 0, 0, 0.38), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+    background: var(--bg-panel-strong);
+    box-shadow: var(--glass-highlight);
     overflow: hidden;
     user-select: none;
   }
@@ -209,12 +207,12 @@
 
   .timer-pill.warn {
     border-color: rgba(244, 190, 88, 0.65);
-    box-shadow: 0 7px 20px rgba(0, 0, 0, 0.38), 0 0 16px rgba(244, 190, 88, 0.28);
+    box-shadow: inset 0 0 16px rgba(244, 190, 88, 0.28);
   }
 
   .timer-pill.done {
     border-color: var(--sage-accent-border);
-    box-shadow: 0 7px 20px rgba(0, 0, 0, 0.38), 0 0 18px rgba(var(--sage-accent-rgb), 0.36);
+    box-shadow: inset 0 0 18px rgba(var(--sage-accent-rgb), 0.36);
     animation: donePulse 1.2s ease-in-out infinite;
   }
 
@@ -268,7 +266,7 @@
   .readout {
     font-size: 13.5px;
     font-weight: 700;
-    color: #f3f9f8;
+    color: var(--text);
     letter-spacing: 0.02em;
     white-space: nowrap;
   }
@@ -288,7 +286,7 @@
     border-radius: 999px;
     border: 1px solid transparent;
     background: rgba(255, 255, 255, 0.08);
-    color: #e6f2f0;
+    color: var(--text);
     display: inline-flex;
     align-items: center;
     justify-content: center;

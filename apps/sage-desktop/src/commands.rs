@@ -15,10 +15,7 @@ use sage_models::{ConnectionTestResult, LiveModelInfo};
 use sage_overlay::{Annotation, AnnotationOp};
 use sage_store::{HermesRunRecord, McpServerConfig};
 use sage_vision::CaptureSource;
-use sage_widgets::{
-    build_isolated_srcdoc, toggle_checklist_item, update_checklist_item, update_text_block,
-    NamedLayout, UpdateOutcome, WidgetRecord,
-};
+use sage_widgets::{NamedLayout, WidgetRecord};
 use sage_windows::{
     build_settings_catalog, coverage_report, discover_apps, execute_power_action,
     media_control_action, open_path_or_uri, resolve_app_launch, sample_system_status, AppEntry,
@@ -27,7 +24,7 @@ use sage_windows::{
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_autostart::ManagerExt;
 
 #[derive(Debug, Clone, Serialize)]
@@ -1283,277 +1280,6 @@ pub fn set_strict_eye_care(
 }
 
 #[tauri::command]
-pub fn list_widgets(state: State<'_, Arc<AppState>>) -> Result<Vec<WidgetRecord>, String> {
-    state.store.list_widgets().map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub fn save_widget(
-    app: AppHandle,
-    state: State<'_, Arc<AppState>>,
-    mut widget: WidgetRecord,
-) -> Result<WidgetRecord, String> {
-    // Reject invalid HTML/CSS blocks without replacing working version.
-    for block in &widget.blocks {
-        if let sage_widgets::WidgetBlock::Html { html, css, .. } = block {
-            sage_widgets::sanitize_widget_html(html, css)?;
-        }
-    }
-    if let Ok(existing) = state.store.list_widgets() {
-        if let Some(prev) = existing.iter().find(|w| w.id == widget.id) {
-            state
-                .widget_history
-                .lock()
-                .expect("hist lock")
-                .record_before_edit(prev);
-        }
-    }
-    widget.revision += 1;
-    widget.updated_at = Utc::now();
-    state.store.save_widget(&widget).map_err(|e| e.to_string())?;
-    if let Some(win) = app.get_webview_window(&format!("widget-{}", widget.id)) {
-        let _ = win.set_always_on_top(widget.window.always_on_top);
-        let _ = win.set_ignore_cursor_events(widget.window.click_through);
-    }
-    let _ = app.emit("sage:widgets-changed", ());
-    let _ = app.emit("sage:state-changed", ());
-    Ok(widget)
-}
-
-#[tauri::command]
-pub fn update_widget_task(
-    app: AppHandle,
-    state: State<'_, Arc<AppState>>,
-    widget_id: String,
-    block_id: String,
-    item_index: usize,
-    new_text: String,
-    expected_revision: Option<u32>,
-) -> Result<UpdateOutcome, String> {
-    let widgets = state.store.list_widgets().map_err(|e| e.to_string())?;
-    let current = widgets
-        .into_iter()
-        .find(|w| w.id == widget_id)
-        .ok_or_else(|| "Widget not found.".to_string())?;
-    let outcome = update_checklist_item(&current, &block_id, item_index, new_text, expected_revision);
-    if outcome.applied {
-        state
-            .widget_history
-            .lock()
-            .expect("hist lock")
-            .record_before_edit(&current);
-        state
-            .store
-            .save_widget(&outcome.widget)
-            .map_err(|e| e.to_string())?;
-        let _ = app.emit("sage:widgets-changed", ());
-        let _ = app.emit("sage:state-changed", ());
-    }
-    Ok(outcome)
-}
-
-#[tauri::command]
-pub fn toggle_widget_task(
-    app: AppHandle,
-    state: State<'_, Arc<AppState>>,
-    widget_id: String,
-    block_id: String,
-    item_index: usize,
-    expected_revision: Option<u32>,
-) -> Result<UpdateOutcome, String> {
-    let widgets = state.store.list_widgets().map_err(|e| e.to_string())?;
-    let current = widgets
-        .into_iter()
-        .find(|w| w.id == widget_id)
-        .ok_or_else(|| "Widget not found.".to_string())?;
-    let outcome = toggle_checklist_item(&current, &block_id, item_index, expected_revision);
-    if outcome.applied {
-        state
-            .widget_history
-            .lock()
-            .expect("hist lock")
-            .record_before_edit(&current);
-        state
-            .store
-            .save_widget(&outcome.widget)
-            .map_err(|e| e.to_string())?;
-        let _ = app.emit("sage:widgets-changed", ());
-        let _ = app.emit("sage:state-changed", ());
-    }
-    Ok(outcome)
-}
-
-#[tauri::command]
-pub fn update_widget_text(
-    app: AppHandle,
-    state: State<'_, Arc<AppState>>,
-    widget_id: String,
-    block_id: String,
-    new_value: String,
-    expected_revision: Option<u32>,
-) -> Result<UpdateOutcome, String> {
-    let widgets = state.store.list_widgets().map_err(|e| e.to_string())?;
-    let current = widgets
-        .into_iter()
-        .find(|w| w.id == widget_id)
-        .ok_or_else(|| "Widget not found.".to_string())?;
-    let outcome = update_text_block(&current, &block_id, new_value, expected_revision);
-    if outcome.applied {
-        state
-            .widget_history
-            .lock()
-            .expect("hist lock")
-            .record_before_edit(&current);
-        state
-            .store
-            .save_widget(&outcome.widget)
-            .map_err(|e| e.to_string())?;
-        let _ = app.emit("sage:widgets-changed", ());
-        let _ = app.emit("sage:state-changed", ());
-    }
-    Ok(outcome)
-}
-
-#[tauri::command]
-pub fn delete_widget(
-    app: AppHandle,
-    state: State<'_, Arc<AppState>>,
-    id: String,
-) -> Result<(), String> {
-    state.store.delete_widget(&id).map_err(|e| e.to_string())?;
-    if let Some(w) = app.get_webview_window(&format!("widget-{id}")) {
-        let _ = w.close();
-    }
-    let _ = app.emit("sage:widgets-changed", ());
-    let _ = app.emit("sage:state-changed", ());
-    Ok(())
-}
-
-#[tauri::command]
-pub fn undo_widget(
-    app: AppHandle,
-    state: State<'_, Arc<AppState>>,
-    id: String,
-) -> Result<Option<WidgetRecord>, String> {
-    let current = state
-        .store
-        .list_widgets()
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .find(|w| w.id == id);
-    let Some(cur) = current else { return Ok(None) };
-    let prev = state.widget_history.lock().expect("hist lock").undo(&cur);
-    if let Some(ref w) = prev {
-        state.store.save_widget(w).map_err(|e| e.to_string())?;
-        let _ = app.emit("sage:widgets-changed", ());
-        let _ = app.emit("sage:state-changed", ());
-    }
-    Ok(prev)
-}
-
-#[tauri::command]
-pub fn redo_widget(
-    app: AppHandle,
-    state: State<'_, Arc<AppState>>,
-    id: String,
-) -> Result<Option<WidgetRecord>, String> {
-    let current = state
-        .store
-        .list_widgets()
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .find(|w| w.id == id);
-    let Some(cur) = current else { return Ok(None) };
-    let next = state.widget_history.lock().expect("hist lock").redo(&cur);
-    if let Some(ref w) = next {
-        state.store.save_widget(w).map_err(|e| e.to_string())?;
-        let _ = app.emit("sage:widgets-changed", ());
-        let _ = app.emit("sage:state-changed", ());
-    }
-    Ok(next)
-}
-
-#[tauri::command]
-pub fn render_widget_srcdoc(
-    state: State<'_, Arc<AppState>>,
-    html: String,
-    css: String,
-) -> Result<String, String> {
-    let settings = state.settings.lock().expect("settings lock").clone();
-    let tv = *state.theme_version.lock().expect("tv lock");
-    let palette = derive_palette(&settings.appearance.accent_color, settings.appearance.theme_mode, tv);
-    build_isolated_srcdoc(&html, &css, &palette)
-}
-
-#[tauri::command]
-pub fn save_layout(state: State<'_, Arc<AppState>>, name: String) -> Result<NamedLayout, String> {
-    let widgets = state.store.list_widgets().map_err(|e| e.to_string())?;
-    let layout = NamedLayout {
-        name,
-        widgets: widgets.into_iter().map(|w| (w.id, w.window)).collect(),
-        saved_at: Utc::now(),
-    };
-    state.store.save_layout(&layout).map_err(|e| e.to_string())?;
-    Ok(layout)
-}
-
-#[tauri::command]
-pub fn unlock_all_panels(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<usize, String> {
-    let widgets = state.store.list_widgets().map_err(|e| e.to_string())?;
-    let mut count = 0;
-    for mut w in widgets {
-        if w.window.click_through || w.window.locked {
-            w.window.click_through = false;
-            w.window.locked = false;
-            state.store.save_widget(&w).map_err(|e| e.to_string())?;
-            if let Some(win) = app.get_webview_window(&format!("widget-{}", w.id)) {
-                let _ = win.set_ignore_cursor_events(false);
-            }
-            count += 1;
-        }
-    }
-    let _ = app.emit("sage:state-changed", ());
-    Ok(count)
-}
-
-#[tauri::command]
-pub async fn open_widget_window(app: AppHandle, widget: WidgetRecord) -> Result<(), String> {
-    let label = format!("widget-{}", widget.id);
-    if let Some(win) = app.get_webview_window(&label) {
-        let _ = win.set_always_on_top(widget.window.always_on_top);
-        let _ = win.set_ignore_cursor_events(widget.window.click_through);
-        let _ = win.show();
-        let _ = win.unminimize();
-        let _ = win.set_focus();
-        return Ok(());
-    }
-    let widget_id_json = serde_json::to_string(&widget.id).unwrap_or_else(|_| "\"\"".into());
-    let init_script = format!(
-        "window.__SAGE_VIEW__ = 'widget'; window.__SAGE_WIDGET_ID__ = {widget_id_json};"
-    );
-    // Keep WebviewUrl::App clean ("index.html") so embedded asset lookup never breaks on Windows WebView2.
-    let url = WebviewUrl::App("index.html".into());
-    let w = widget.window.bounds_dip[2].clamp(240, 1200) as f64;
-    let h = widget.window.bounds_dip[3].clamp(150, 900) as f64;
-    let win = WebviewWindowBuilder::new(&app, &label, url)
-        .title(&widget.title)
-        .initialization_script(&init_script)
-        .inner_size(w, h)
-        .min_inner_size(220.0, 130.0)
-        .always_on_top(widget.window.always_on_top)
-        .decorations(false)
-        .transparent(true)
-        .shadow(false)
-        .resizable(true)
-        .skip_taskbar(true)
-        .center()
-        .build()
-        .map_err(|e| e.to_string())?;
-    let _ = win.set_ignore_cursor_events(widget.window.click_through);
-    Ok(())
-}
-
-#[tauri::command]
 pub async fn show_window(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
@@ -1877,12 +1603,26 @@ pub async fn cua_execute(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     action: sage_cua::CuaAction,
+    target: Option<sage_windows::WindowInfo>,
 ) -> Result<sage_cua::CuaExecutionResult, String> {
+    if state.is_eye_care_blackout() {
+        return Err("Desktop input is unavailable during a rest break.".into());
+    }
     let speed = state.settings.lock().unwrap().cursor_speed;
     let token = state.cancel_token.lock().unwrap().clone();
     let state_bg = Arc::clone(state.inner());
     let action_bg = action.clone();
-    let is_text_entry = matches!(action, sage_cua::CuaAction::TypeText { .. });
+    let expected_window = sage_cua::access::foreground();
+    if matches!(action, sage_cua::CuaAction::TypeText { .. }) {
+        let target = target.ok_or("Select a window for the typing test.")?;
+        let (title, process) = sage_windows::get_active_window_summary();
+        if target.hwnd != expected_window
+            || title.as_ref() != Some(&target.title)
+            || process.as_ref() != Some(&target.process_name)
+        {
+            return Err("Selected window is not active or changed. No text was sent.".into());
+        }
+    }
     let audit_action = match &action {
         sage_cua::CuaAction::FindControl { .. } => "find_control",
         sage_cua::CuaAction::ReadValue { .. } => "read_value",
@@ -1914,31 +1654,16 @@ pub async fn cua_execute(
                 };
             }
         };
-        let is_sensitive = if is_text_entry {
-            match sage_cua::access::password_focused() {
-                Ok(flag) => flag,
-                Err(err) => {
-                    let m = sage_windows::get_screen_metrics();
-                    let (fg_title, fg_proc) = sage_windows::get_active_window_summary();
-                    return sage_cua::CuaExecutionResult {
-                        ok: false,
-                        outcome: "blocked".into(),
-                        summary: err,
-                        foreground_window: fg_title,
-                        foreground_process: fg_proc,
-                        cursor_x: m.cursor_x,
-                        cursor_y: m.cursor_y,
-                    };
-                }
-            }
-        } else {
-            false
+        let active = || {
+            !token.is_cancelled()
+                && watch.active()
+                && expected_window != 0
+                && sage_cua::access::foreground() == expected_window
         };
-        let active = || !token.is_cancelled() && watch.active();
         state_bg.cua.lock().unwrap().execute_guarded(
             &action_bg,
             0,
-            is_sensitive,
+            false,
             &sage_cua::Motion {
                 speed,
                 active: &active,

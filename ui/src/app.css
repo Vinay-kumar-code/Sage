@@ -90,16 +90,21 @@ html, body, #app {
   margin: 0;
   padding: 0;
   font-family: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+  background: transparent;
+  color: var(--text);
+  font-size: 13.5px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* A new floating webview must never paint the main canvas, even before mount. */
+html.main-window {
   background-color: var(--bg);
   background-image:
     radial-gradient(62% 52% at 10% 8%, var(--bg-mesh-1), transparent 72%),
     radial-gradient(54% 48% at 92% 14%, var(--bg-mesh-2), transparent 72%),
     radial-gradient(60% 56% at 68% 96%, var(--bg-mesh-3), transparent 75%);
   background-attachment: fixed;
-  color: var(--text);
-  font-size: 13.5px;
-  line-height: 1.45;
-  -webkit-font-smoothing: antialiased;
 }
 
 html.transparent-window,

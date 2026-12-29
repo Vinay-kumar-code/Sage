@@ -27,8 +27,12 @@ impl Context {
         next.cancel=self.pending.lock().unwrap().get_or_insert_with(||self.cancel.child_token()).child_token();
         next
     }
-    pub fn interrupt(&self){
-        if let Some(old)=self.pending.lock().unwrap().take(){old.cancel()}
+    pub fn interrupt(&self) {
+        if let Some(old) = self.pending.lock().unwrap().take() {
+            old.cancel()
+        }
+        *self.vision.inspected.lock().unwrap() = None;
+        *self.vision.latest.lock().unwrap() = None;
     }
 }
 
@@ -52,12 +56,12 @@ pub fn extra(state: &AppState) -> Vec<Value> {
         ),
         declaration(
             "cua_controls",
-            "List visible accessible control names, roles and physical bounds in the active window. For browser page elements only set page=true. Query filters by substring.",
-            json!({"page":b,"query":s}), &[],
+            "List visible accessible control names, roles and physical bounds in the active window. For browser page elements only set page=true. Query filters by substring, role by exact role. Use nextOffset as offset for more results.",
+            json!({"page":b,"query":s,"role":s,"offset":{"type":"INTEGER"}}), &[],
         ),
         declaration(
             "cua_steps",
-            "Execute 1-6 local steps on exact named controls in the window read by cua_controls. Match page scope. Use role to disambiguate. Fill replaces a field. Guide tracks the target. For activation supply expect (required in sequences), the exact name of a NEW control that should appear. Never handle secrets.",
+            "Execute 1-6 local steps on exact named controls in the window read by cua_controls. Match page scope. Inspect again after navigation or switching tabs. Use role to disambiguate. Fill replaces a field. Guide marks the current target. For activation supply expect (required in sequences), the exact name of a NEW control that should appear. Never handle secrets.",
             json!({"page":b,"steps":{"type":"ARRAY","items":{"type":"OBJECT","properties":{
                 "action":{"type":"STRING","enum":["activate","fill","wait","guide"]},
                 "name":s,"role":s,"text":s,"expect":s},"required":["name","action"]}}}),
@@ -373,6 +377,20 @@ pub async fn confirm(app: &AppHandle, name: &str, preview: &str) -> Result<(), S
     }
 }
 
+/// Computer tools return a direct object while other Live tools wrap their result.
+pub fn result_status(output: &Value) -> &'static str {
+    if [output, &output["output"]]
+        .iter()
+        .any(|v| v.get("error").is_some_and(|e| !e.is_null()) || v["ok"] == false)
+    {
+        "blocked_or_failed"
+    } else if output["verified"] == false || output["output"]["verified"] == false {
+        "unverified"
+    } else {
+        "ok"
+    }
+}
+
 pub async fn execute(
     app: &AppHandle,
     state: &Arc<AppState>,
@@ -448,14 +466,7 @@ pub async fn execute(
             action: name.into(),
             decision: decision_label,
             duration_ms: start.elapsed().as_millis() as u64,
-            status: if output.get("error").is_some() {
-                "blocked_or_failed"
-            } else if output["output"]["verified"]==false {
-                "unverified"
-            } else {
-                "ok"
-            }
-            .into(),
+            status: result_status(&output).into(),
             summary: format!("{safe_summary} | args: {safe_args}"),
         },
         ctx.private,
@@ -729,6 +740,29 @@ pub fn allowed_folders(state: &AppState) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unverified_input_halts_direct_and_wrapped_results() {
+        for val in [
+            json!({"ok":true,"verified":false}),
+            json!({"output":{"verified":false}}),
+        ] {
+            assert_eq!(result_status(&val), "unverified");
+        }
+        assert_eq!(
+            result_status(&json!({"error":"changed"})),
+            "blocked_or_failed"
+        );
+        assert_eq!(
+            result_status(&json!({"output":{"ok":false}})),
+            "blocked_or_failed"
+        );
+        assert_eq!(
+            result_status(&json!({"output":{"error":"not ready"}})),
+            "blocked_or_failed"
+        );
+        assert_eq!(result_status(&json!({"ok":true,"verified":true})), "ok");
+    }
 
     #[test]
     fn gemini_preserves_property_names_and_normalizes_nested_types() {

@@ -725,7 +725,7 @@ pub fn sage_live_tool_declarations() -> serde_json::Value {
                 },
                 {
                     "name": "cua_click",
-                    "description": "Click in a recent screenshot using frame pixels by default.",
+                    "description": "Click inside the active window using a fresh image (under 2.5 seconds) in frame pixels by default. Prefer named controls.",
                     "parameters": {
                         "type": "OBJECT",
                         "properties": {
@@ -733,7 +733,7 @@ pub fn sage_live_tool_declarations() -> serde_json::Value {
                             "expect": {"type":"STRING","description":"Exact name of a new control expected after this action."},
                             "x": { "type": "INTEGER" },
                             "y": { "type": "INTEGER" },
-                            "button": { "type": "STRING", "description": "left, right, middle, or double" }
+                            "button": { "type": "STRING", "enum": ["left", "right", "middle", "double"] }
                         },
                         "required": ["x", "y"]
                     }
@@ -771,7 +771,7 @@ pub fn sage_live_tool_declarations() -> serde_json::Value {
                 },
                 {
                     "name": "cua_type_text",
-                    "description": "Type Unicode text into the focused window (never type passwords or secrets).",
+                    "description": "Type plain Unicode text in the focused field. Use separate key commands for Tab and Enter. Never type passwords or secrets.",
                     "parameters": {
                         "type": "OBJECT",
                         "properties": {

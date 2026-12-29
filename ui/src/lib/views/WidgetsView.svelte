@@ -1,17 +1,22 @@
 <script lang="ts">
+  import WidgetMeters from './WidgetMeters.svelte';
+  import WidgetFrame from './WidgetFrame.svelte';
   import { onMount } from 'svelte';
   import type { FocusSnapshot, WidgetRecord } from '../types';
   import { formatDuration } from '../api';
 
   interface Props {
     widgets: WidgetRecord[];
+    layouts: { name: string }[];
+    themeVersion: number;
+    onRestoreLayout: (name: string) => Promise<void>;
     focus: FocusSnapshot;
-    onSaveWidget: (w: WidgetRecord) => Promise<void>;
-    onUpdateTask: (widgetId: string, blockId: string, idx: number, text: string, rev: number) => Promise<void>;
-    onToggleTask: (widgetId: string, blockId: string, idx: number, rev: number) => Promise<void>;
-    onUpdateText: (widgetId: string, blockId: string, text: string, rev: number) => Promise<void>;
-    onUndo: (id: string) => Promise<void>;
-    onRedo: (id: string) => Promise<void>;
+    onSaveWidget: (w: WidgetRecord) => Promise<WidgetRecord | undefined>;
+    onUpdateTask: (widgetId: string, blockId: string, idx: number, text: string, rev: number) => Promise<boolean>;
+    onToggleTask: (widgetId: string, blockId: string, idx: number, rev: number) => Promise<boolean>;
+    onUpdateText: (widgetId: string, blockId: string, text: string, rev: number) => Promise<boolean>;
+    onUndo: (id: string) => Promise<boolean>;
+    onRedo: (id: string) => Promise<boolean>;
     onDelete: (id: string) => Promise<void>;
     onDetach: (w: WidgetRecord) => Promise<void>;
     onUnlockAll: () => Promise<void>;
@@ -20,7 +25,7 @@
   }
 
   let {
-    widgets,
+    widgets, layouts, themeVersion, onRestoreLayout,
     focus,
     onSaveWidget,
     onUpdateTask,
@@ -36,17 +41,19 @@
   }: Props = $props();
 
   let htmlDraft = $state('<div class="card"><h4>Study Focus</h4><p>Uses shared accent color automatically.</p></div>');
-  let cssDraft = $state('.card { border: 1px solid var(--sage-accent-border); border-radius: 10px; padding: 12px; background: rgba(25,33,31,0.9); } h4 { color: var(--sage-accent); margin: 0 0 6px; }');
+  let cssDraft = $state('.card { border: 1px solid var(--sage-accent-border); border-radius: 10px; padding: 12px; background: var(--sage-surface); color: var(--sage-text); } h4 { color: var(--sage-accent); margin: 0 0 6px; }');
   let htmlTitle = $state('Custom HTML card');
   let panelTitle = $state('Focus panel');
   let panelFirstTask = $state('Review open tasks');
-  let previewSrcdoc = $state('');
+  let previewVisible = $state(false);
   let previewError = $state('');
   let layoutName = $state('Study desk');
   let editingTask: Record<string, string> = $state({});
   let editingText: Record<string, string> = $state({});
   let newChecklistItem: Record<string, string> = $state({});
-  let cardPreviews: Record<string, string> = $state({});
+  let pinning = $state(false);
+  let showLoad = $state(false);
+  let showAudio = $state(false);
   let nowStr = $state(new Date().toLocaleTimeString());
 
   onMount(() => {
@@ -56,47 +63,28 @@
     return () => window.clearInterval(id);
   });
 
-  $effect(() => {
-    const htmlWidgets = widgets.filter((w) => w.blocks.some((b) => b.kind === 'html'));
-    for (const w of htmlWidgets) {
-      const block = w.blocks.find((b) => b.kind === 'html');
-      if (block && block.kind === 'html') {
-        const key = `${w.id}:${w.revision}`;
-        if (!(key in cardPreviews)) {
-          onRenderPreview(block.html, block.css)
-            .then((doc) => {
-              cardPreviews = { ...cardPreviews, [key]: doc };
-            })
-            .catch(() => {});
-        }
-      }
-    }
-  });
-
-  async function refreshPreview() {
-    previewError = '';
-    try {
-      previewSrcdoc = await onRenderPreview(htmlDraft, cssDraft);
-    } catch (e) {
-      previewError = String(e);
-    }
+  async function createHtmlWidget() {
+    if (pinning) return;
+    pinning = true;
+    try { await pinCard(); } finally { pinning = false; }
   }
 
-  async function createHtmlWidget() {
+  async function pinCard() {
+    const html = htmlDraft, css = cssDraft, title = htmlTitle.trim();
     previewError = '';
     try {
       // Validate markup before saving.
-      await onRenderPreview(htmlDraft, cssDraft);
+      await onRenderPreview(html, css);
     } catch (e) {
       previewError = String(e);
       return;
     }
     const id = `html-${Date.now()}`;
-    await onSaveWidget({
+    const saved = await onSaveWidget({
       id,
       revision: 0,
       kind: 'html',
-      title: htmlTitle.trim() || 'Custom card',
+      title: title || 'Custom card',
       window: {
         monitor: 'primary',
         boundsDip: [80, 120, 340, 240],
@@ -107,15 +95,16 @@
         visible: true
       },
       theme: 'inherit',
-      blocks: [{ kind: 'html', id: 'body', html: htmlDraft, css: cssDraft }],
+      blocks: [{ kind: 'html', id: 'body', html, css }],
       grants: [],
       updatedAt: new Date().toISOString()
     });
+    if (saved) await onDetach(saved);
   }
 
   async function createNativePanel() {
     const id = `panel-${Date.now()}`;
-    await onSaveWidget({
+    const saved = await onSaveWidget({
       id,
       revision: 0,
       kind: 'panel',
@@ -132,6 +121,8 @@
       theme: 'inherit',
       blocks: [
         { kind: 'clock', id: 'clock' },
+        ...(showLoad ? [{ kind: 'resource_graph' as const, id: 'load' }] : []),
+        ...(showAudio ? [{ kind: 'audio_meter' as const, id: 'mic' }] : []),
         { kind: 'timer', id: 'timer', binding: 'timer.focus.remaining' },
         { kind:'timer', id:'eye', binding:'timer.eyecare.remaining' },
         {
@@ -144,10 +135,10 @@
       grants: ['timer.focus.read','timer.eyecare.read'],
       updatedAt: new Date().toISOString()
     });
-    panelFirstTask = 'Review open tasks';
+    if (saved) panelFirstTask = 'Review open tasks';
   }
 
-  function addChecklistItem(w: WidgetRecord, blockId: string) {
+  async function addChecklistItem(w: WidgetRecord, blockId: string) {
     const key = `${w.id}:${blockId}`;
     const text = (newChecklistItem[key] ?? '').trim();
     if (!text) return;
@@ -159,8 +150,7 @@
           : b
       )
     };
-    delete newChecklistItem[key];
-    onSaveWidget(updated);
+    if (await onSaveWidget(updated) && newChecklistItem[key]?.trim() === text) delete newChecklistItem[key];
   }
 
   function removeChecklistItem(w: WidgetRecord, blockId: string, idx: number) {
@@ -173,6 +163,13 @@
       )
     };
     onSaveWidget(updated);
+  }
+
+  async function history(w: WidgetRecord, action: (id: string) => Promise<boolean>) {
+    if (!await action(w.id)) return;
+    for (const drafts of [editingTask, editingText]) {
+      for (const key of Object.keys(drafts)) if (key.startsWith(w.id + ':')) delete drafts[key];
+    }
   }
 
   function firstTimerLabel(widget: WidgetRecord): string {
@@ -193,8 +190,15 @@
       <p class="subtle" style="margin:2px 0 0;">Pin frameless panels on your desktop. Custom HTML runs in a sandboxed iframe with zero scripts or IPC.</p>
     </div>
     <div class="row-wrap">
+      {#if layouts.length}
+        <select class="input" aria-label="Saved layouts" value="" onchange={e => { layoutName = e.currentTarget.value; e.currentTarget.value = ''; }}>
+          <option value="" disabled>Saved layouts</option>
+          {#each layouts as layout}<option value={layout.name}>{layout.name}</option>{/each}
+        </select>
+      {/if}
       <input class="input" bind:value={layoutName} style="width:150px;" aria-label="Layout name" />
-      <button class="btn btn-sm" onclick={() => onSaveLayout(layoutName)}>Save layout</button>
+      <button class="btn btn-sm" disabled={!layoutName.trim()} onclick={() => onSaveLayout(layoutName)}>{layouts.some(l => l.name === layoutName.trim()) ? 'Update layout' : 'Save layout'}</button>
+      <button class="btn btn-sm" disabled={!layouts.some(l => l.name === layoutName.trim())} onclick={() => onRestoreLayout(layoutName.trim())}>Restore layout</button>
       <button class="btn btn-sm" onclick={onUnlockAll}>Unlock panels</button>
     </div>
   </div>
@@ -211,8 +215,8 @@
               <span class="badge" style="margin-left:6px;">{w.kind} · rev {w.revision}</span>
             </div>
             <div class="row-wrap">
-              <button class="btn btn-sm" onclick={async () => { await onUndo(w.id); editingTask = {}; editingText = {}; }}>Undo</button>
-              <button class="btn btn-sm" onclick={async () => { await onRedo(w.id); editingTask = {}; editingText = {}; }}>Redo</button>
+              <button class="btn btn-sm" onclick={() => history(w, onUndo)}>Undo</button>
+              <button class="btn btn-sm" onclick={() => history(w, onRedo)}>Redo</button>
               <button class="btn btn-sm btn-primary" onclick={() => onDetach(w)}>Float</button>
               <button class="btn btn-sm btn-danger" onclick={() => onDelete(w.id)}>Remove</button>
             </div>
@@ -236,6 +240,7 @@
             </label>
           </div>
 
+          <fieldset disabled={w.window.locked} class="stack-sm">
           {#each w.blocks as block}
             {#if block.kind === 'clock'}
               <div class="widget-timer mono">{nowStr}</div>
@@ -249,27 +254,30 @@
               </div>
             {:else if block.kind === 'checklist'}
               <div class="stack-xs">
-                {#each block.items as item, idx}
+                {#each block.items as item, idx (item.id)}
                   <div class="row">
                     <input
                       type="checkbox"
                       checked={item.done}
-                      onchange={() => onToggleTask(w.id, block.id, idx, w.revision)}
+                      onchange={async (event) => {
+                        const input = event.currentTarget;
+                        if (!await onToggleTask(w.id, block.id, idx, w.revision)) input.checked = item.done;
+                      }}
                       aria-label={`Mark ${item.text} done`}
                     />
                     <input
                       class="input"
                       style={item.done ? 'text-decoration:line-through; opacity:0.65;' : ''}
-                      value={editingTask[`${w.id}:${block.id}:${idx}`] ?? item.text}
-                      oninput={(e) => (editingTask[`${w.id}:${block.id}:${idx}`] = (e.currentTarget as HTMLInputElement).value)}
+                      value={editingTask[`${w.id}:${block.id}:${item.id}`] ?? item.text}
+                      oninput={(e) => (editingTask[`${w.id}:${block.id}:${item.id}`] = (e.currentTarget as HTMLInputElement).value)}
                       aria-label={`Checklist item ${idx + 1}`}
                     />
                     <button
                       class="btn btn-sm"
                       onclick={async () => {
-                        const k = `${w.id}:${block.id}:${idx}`;
-                        await onUpdateTask(w.id, block.id, idx, editingTask[k] ?? item.text, w.revision);
-                        delete editingTask[k];
+                        const k = `${w.id}:${block.id}:${item.id}`;
+                        const value = editingTask[k] ?? item.text;
+                        if (await onUpdateTask(w.id, block.id, idx, value, w.revision) && editingTask[k] === value) delete editingTask[k];
                       }}
                     >
                       Save
@@ -305,8 +313,8 @@
                       class="btn btn-sm"
                       onclick={async () => {
                         const k = `${w.id}:${block.id}`;
-                        await onUpdateText(w.id, block.id, editingText[k] ?? block.value, w.revision);
-                        delete editingText[k];
+                        const value = editingText[k] ?? block.value;
+                        if (await onUpdateText(w.id, block.id, value, w.revision) && editingText[k] === value) delete editingText[k];
                       }}
                     >
                       Save note
@@ -314,19 +322,26 @@
                   </div>
                 {/if}
               </div>
+            {:else if block.kind === 'markdown'}
+              <pre style="white-space:pre-wrap; overflow-wrap:anywhere;">{block.content}</pre>
+            {:else if block.kind === 'table'}
+              <div style="overflow:auto;">
+                <table>
+                  <thead><tr>{#each block.headers as header}<th>{header}</th>{/each}</tr></thead>
+                  <tbody>{#each block.rows as row}<tr>{#each row as cell}<td>{cell}</td>{/each}</tr>{/each}</tbody>
+                </table>
+              </div>
+            {:else if block.kind === 'audio_meter' || block.kind === 'resource_graph'}
+              {#key block.kind}<WidgetMeters kind={block.kind} />{/key}
             {:else if block.kind === 'html'}
-              {#if cardPreviews[`${w.id}:${w.revision}`]}
-                <iframe
-                  title={w.title}
-                  sandbox=""
-                  srcdoc={cardPreviews[`${w.id}:${w.revision}`]}
-                  class="preview-frame"
-                ></iframe>
-              {:else}
-                <div class="subtle">Sandboxed HTML/CSS block ({block.html.length} chars)</div>
-              {/if}
-            {/if}
+              <WidgetFrame title={w.title} html={block.html} css={block.css} {themeVersion}
+                onSave={async (html, css) => !!await onSaveWidget({
+                  ...w,
+                  blocks: w.blocks.map(b => b.kind === 'html' && b.id === block.id ? { ...b, html, css } : b)
+                })} />
+          {/if}
           {/each}
+          </fieldset>
         </article>
       {/each}
     </div>
@@ -346,6 +361,8 @@
         <label for="panel-task">First checklist item</label>
         <input id="panel-task" class="input" bind:value={panelFirstTask} />
       </div>
+      <label class="row"><input type="checkbox" bind:checked={showLoad} /> CPU and memory usage</label>
+      <label class="row"><input type="checkbox" bind:checked={showAudio} /> Mic level during Live or dictation</label>
       <div class="subtle">Includes live clock, bound active timer, interactive checklist, and editable notes.</div>
     </section>
 
@@ -353,8 +370,8 @@
       <div class="row" style="justify-content:space-between; flex-wrap:wrap;">
         <h3 style="margin:0;">Isolated HTML/CSS Builder</h3>
         <div class="row">
-          <button class="btn btn-sm" onclick={refreshPreview}>Preview</button>
-          <button class="btn btn-sm btn-primary" onclick={createHtmlWidget}>Pin widget</button>
+          <button class="btn btn-sm" onclick={() => { previewVisible = !previewVisible; previewError = ''; }}>{previewVisible ? 'Hide preview' : 'Preview'}</button>
+          <button class="btn btn-sm btn-primary" disabled={pinning} onclick={createHtmlWidget}>Pin widget</button>
         </div>
       </div>
       <input class="input" bind:value={htmlTitle} placeholder="Widget title" aria-label="Widget title" />
@@ -371,19 +388,20 @@
       {#if previewError}
         <div class="badge badge-danger">{previewError}</div>
       {/if}
-      {#if previewSrcdoc}
-        <iframe title="Isolated widget preview" sandbox="" srcdoc={previewSrcdoc} class="preview-frame"></iframe>
+      {#if previewVisible}
+        <WidgetFrame title="Isolated widget preview" html={htmlDraft} css={cssDraft} {themeVersion} />
       {/if}
     </section>
   </div>
 </div>
 
 <style>
+  fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
+  select.input { width: auto; max-width: 180px; }
   .stack { display: flex; flex-direction: column; gap: 14px; }
   .stack-sm { display: flex; flex-direction: column; gap: 10px; }
   .stack-xs { display: flex; flex-direction: column; gap: 6px; }
   .win-opts { font-size: 12px; gap: 10px; padding: 6px 8px; background: var(--bg-panel); border-radius: var(--radius-sm); }
   .widget-timer { font-size: 24px; font-weight: 700; color: var(--sage-accent); padding: 8px 12px; background: var(--bg-panel); border-radius: var(--radius-sm); text-align: center; }
   .widget-timer.dim { font-size: 14px; font-weight: 500; color: var(--text-muted); }
-  .preview-frame { width: 100%; height: 140px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: #0d1110; }
 </style>

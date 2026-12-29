@@ -170,7 +170,7 @@ impl CuaCoordinator {
             max_actions: max_actions.max(1),
             actions_used: 0,
             created_at: now,
-            expires_at: now + Duration::seconds(max_duration_secs.max(10) as i64),
+            expires_at: now + Duration::seconds(max_duration_secs.clamp(10, 86400) as i64),
             active: true,
         };
         self.status.target_app = Some(process_name);
@@ -205,6 +205,23 @@ impl CuaCoordinator {
                 outcome: "blocked".to_string(),
                 reason: "Emergency stop is active. Resume explicitly before executing actions.".to_string(),
             };
+        }
+
+        let invalid = match action {
+            CuaAction::Click { button, .. } => !matches!(
+                button.trim().to_ascii_lowercase().as_str(),
+                "left" | "right" | "middle" | "double" | "double_left"
+            ),
+            CuaAction::Scroll { x, y, delta_y } => x.is_some() != y.is_some() || *delta_y == 0,
+            CuaAction::TypeText { text } => {
+                text.is_empty() || text.len() > 4000 || text.chars().any(char::is_control)
+            }
+            CuaAction::PressKeys { keys } => !valid_key_chord(keys),
+            _ => false,
+        };
+        if invalid {
+            return CuaCheckResult { allowed: false, outcome:"blocked".into(),
+                reason:"Invalid input. Use a supported button, paired coordinates, nonzero wheel delta, plain text or a separate key shortcut.".into() };
         }
 
         let is_mutating = matches!(
@@ -297,8 +314,10 @@ impl CuaCoordinator {
             };
         }
 
-        if !grant.allowed_process.is_empty()
-            && !grant.allowed_process.eq_ignore_ascii_case(foreground_process)
+        if grant.allowed_process.trim().is_empty()
+            || !grant
+                .allowed_process
+                .eq_ignore_ascii_case(foreground_process)
         {
             grant.active = false;
             return CuaCheckResult {
@@ -339,7 +358,11 @@ impl CuaCoordinator {
 
         #[cfg(windows)]
         let is_sensitive_field = is_sensitive_field
-            || (matches!(action, CuaAction::TypeText { .. }) && sage_windows::dictation_target().is_none());
+            || (matches!(
+                action,
+                CuaAction::TypeText { .. } | CuaAction::PressKeys { .. }
+            ) && (sage_windows::dictation_target().is_none()
+                || access::password_focused().unwrap_or(true)));
         let check = self.validate_action(action, &fg_proc_str, frame_age_ms, is_sensitive_field);
         if !check.allowed {
             let metrics = sage_windows::get_screen_metrics();
@@ -368,7 +391,7 @@ impl CuaCoordinator {
                 })
             }
             CuaAction::FocusWindow { query, hwnd } => {
-                sage_windows::focus_window_by_query(query, *hwnd)
+                sage_windows::focus_window_scoped(query, *hwnd, self.grant.as_ref().map(|g| g.allowed_process.as_str()))
                     .map(|w| format!("Focused '{}' ({}).", w.title, w.process_name))
             }
             CuaAction::Move { x, y } => win32_move_cursor(*x, *y, motion),
@@ -378,8 +401,13 @@ impl CuaCoordinator {
                 win32_drag(*from_x, *from_y, *to_x, *to_y, motion)
             }
             CuaAction::TypeText { text } => {
-                if text.is_empty() || text.len()>4000 { return Err("Supply 1–4000 bytes of text.".into()) }
-                for chunk in text.chars().collect::<Vec<_>>().chunks(32) {
+                #[cfg(windows)]
+                let target = sage_windows::dictation_target().ok_or("Cannot verify focused text field.")?;
+                for chunk in text.chars().collect::<Vec<_>>().chunks(64) {
+                    #[cfg(windows)]
+                    if !sage_windows::can_insert(target) || access::password_focused()? {
+                        return Err("Focus changed or became sensitive. Check for partial input before continuing.".into());
+                    }
                     motion.check()?;
                     win32_type_text(&chunk.iter().collect::<String>())?;
                 }
@@ -429,8 +457,7 @@ impl CuaCoordinator {
 
     pub fn resume(&mut self) {
         self.emergency_stopped = false;
-        self.mode = ControlMode::Default;
-        self.status.mode = ControlMode::Default;
+        self.clear_grant();
     }
 
     pub fn disconnect(&mut self) {
@@ -600,6 +627,15 @@ fn vk_event(vk: u16, key_up: bool) -> windows_sys::Win32::UI::Input::KeyboardAnd
 
 #[cfg(windows)]
 fn win32_move_cursor(x: i32, y: i32, motion: &Motion<'_>) -> Result<String, String> {
+    let [ox, oy, w, h] = sage_windows::screen_area(true);
+    if x < ox
+        || y < oy
+        || x >= ox.saturating_add(w)
+        || y >= oy.saturating_add(h)
+        || sage_windows::window_at(x, y) == 0
+    {
+        return Err("Cursor target is outside the desktop.".into());
+    }
     use windows_sys::Win32::Foundation::POINT;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK,
@@ -620,12 +656,12 @@ fn win32_move_cursor(x: i32, y: i32, motion: &Motion<'_>) -> Result<String, Stri
                 let ix = cur.x + ((x - cur.x) as f64 * ease).round() as i32;
                 let iy = cur.y + ((y - cur.y) as f64 * ease).round() as i32;
                 let (nx, ny) = normalize_virtual_coords(ix, iy);
-                let _ = send_inputs(&[mouse_event(
+                send_inputs(&[mouse_event(
                     nx,
                     ny,
                     0,
                     MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-                )]);
+                )])?;
                 std::thread::sleep(std::time::Duration::from_millis(delay));
             }
         }
@@ -717,6 +753,9 @@ fn win32_drag(from_x: i32, from_y: i32, to_x: i32, to_y: i32, motion: &Motion<'_
         MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE,
         MOUSEEVENTF_VIRTUALDESK,
     };
+    if sage_windows::window_at(to_x, to_y) == 0 {
+        return Err("Drag destination is outside the display.".into());
+    }
     win32_move_cursor(from_x, from_y, motion)?;
     motion.check()?;
     send_inputs(&[mouse_event(0, 0, 0, MOUSEEVENTF_LEFTDOWN)])?;
@@ -787,6 +826,23 @@ fn win32_type_text(text: &str) -> Result<String, String> {
 #[cfg(not(windows))]
 fn win32_type_text(text: &str) -> Result<String, String> {
     Ok(format!("Dry-run type {} character(s).", text.chars().count()))
+}
+
+fn valid_key_chord(keys: &[String]) -> bool {
+    if !(1..=5).contains(&keys.len()) {
+        return false;
+    }
+    let mut seen = Vec::new();
+    for (i, name) in keys.iter().enumerate() {
+        let Some(vk) = map_virtual_key(name) else {
+            return false;
+        };
+        if seen.contains(&vk) || (i + 1 < keys.len() && !matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B)) {
+            return false;
+        }
+        seen.push(vk);
+    }
+    true
 }
 
 fn map_virtual_key(name: &str) -> Option<u16> {
@@ -1031,7 +1087,54 @@ mod tests {
     }
 
     #[test]
+    fn malformed_input_cannot_turn_into_a_left_click_or_a_submit() {
+        let mut cua = CuaCoordinator::default();
+        for action in [
+            CuaAction::Click {
+                x: 0,
+                y: 0,
+                button: "unknown".into(),
+            },
+            CuaAction::TypeText {
+                text: "text\nsubmit".into(),
+            },
+            CuaAction::TypeText {
+                text: "a\tb".into(),
+            },
+            CuaAction::Scroll {
+                delta_y: 1,
+                x: Some(3),
+                y: None,
+            },
+            CuaAction::Scroll {
+                delta_y: 0,
+                x: None,
+                y: None,
+            },
+            CuaAction::PressKeys { keys: vec![] },
+            CuaAction::PressKeys {
+                keys: vec!["tab".into(), "enter".into()],
+            },
+            CuaAction::PressKeys {
+                keys: vec!["ctrl".into(), "control".into(), "s".into()],
+            },
+        ] {
+            assert!(!cua.validate_action(&action, "chrome.exe", 0, false).allowed);
+        }
+        cua.grant_execute("".into(), "".into(), 5, u64::MAX);
+        assert!(
+            !cua.validate_action(&CuaAction::Move { x: 1, y: 1 }, "chrome.exe", 0, false)
+                .allowed
+        );
+    }
+
+    #[test]
     fn maps_common_keys() {
+        assert!(valid_key_chord(&[
+            "ctrl".into(),
+            "shift".into(),
+            "t".into()
+        ]));
         assert_eq!(map_virtual_key("ctrl"), Some(0x11));
         assert_eq!(map_virtual_key("alt"), Some(0x12));
         assert_eq!(map_virtual_key("j"), Some(0x4A));

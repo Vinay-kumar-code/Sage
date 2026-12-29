@@ -143,69 +143,172 @@ unsafe fn scan(
     Ok(result)
 }
 
-fn snapshot(client: &IUIAutomation2, hwnd: isize, page: bool) -> Result<Snapshot, String> {
+/// A window handle alone does not identify a tab. Copy the UI Automation runtime ID
+/// while still on the COM thread and release the provider-owned array on every path.
+fn document_id(el: &IUIAutomationElement) -> Result<Vec<i32>, String> {
+    use windows::Win32::System::Ole::*;
+    struct Array(*mut SAFEARRAY);
+    impl Drop for Array {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = SafeArrayDestroy(self.0);
+            }
+        }
+    }
+    unsafe {
+        let raw = el.GetRuntimeId().map_err(|e| e.to_string())?;
+        if raw.is_null() {
+            return Err("Missing browser document ID.".into());
+        }
+        let _owner = Array(raw);
+        if SafeArrayGetDim(raw) != 1 || SafeArrayGetElemsize(raw) != 4 {
+            return Err("Unsupported browser document ID.".into());
+        }
+        let lo = SafeArrayGetLBound(raw, 1).map_err(|e| e.to_string())?;
+        let hi = SafeArrayGetUBound(raw, 1).map_err(|e| e.to_string())?;
+        if lo > hi || hi.abs_diff(lo) >= 128 {
+            return Err("Invalid browser document ID.".into());
+        }
+        let mut id = vec![el.CurrentProcessId().map_err(|e| e.to_string())?];
+        for i in lo..=hi {
+            let mut n = 0i32;
+            SafeArrayGetElement(raw, &i, (&mut n as *mut i32).cast()).map_err(|e| e.to_string())?;
+            id.push(n);
+        }
+        Ok(id)
+    }
+}
+
+// A page may contain nested documents (iframes). Only a single top-level
+// document is acceptable. A split view with two visible roots is ambiguous.
+fn browser_root(
+    client: &IUIAutomation2,
+    window: &IUIAutomationElement,
+) -> Result<IUIAutomationElement, String> {
+    let (_, process) = sage_windows::get_active_window_summary();
+    if !matches!(
+        process.unwrap_or_default().to_ascii_lowercase().as_str(),
+        "msedge.exe" | "chrome.exe" | "brave.exe" | "firefox.exe" | "vivaldi.exe" | "opera.exe"
+    ) {
+        return Err("Focus a supported browser first.".into());
+    }
+    let mut docs = unsafe { scan(client, window, true) }
+        .map_err(|e| e.to_string())?
+        .elements;
+    if docs.len() == 1 {
+        return Ok(docs.remove(0));
+    }
+    if (2..=32).contains(&docs.len()) {
+        // Verify ancestry, never pick the largest rectangle or first visible frame.
+        let walker = unsafe { client.RawViewWalker() }.map_err(|e| e.to_string())?;
+        let mut top = None;
+        for doc in docs {
+            let mut ancestor = doc.clone();
+            let mut resolved = false;
+            for _ in 0..64 {
+                unsafe {
+                    ancestor = walker
+                        .GetParentElement(&ancestor)
+                        .map_err(|e| e.to_string())?;
+                    if client
+                        .CompareElements(&ancestor, window)
+                        .map_err(|e| e.to_string())?
+                        .as_bool()
+                    {
+                        if top.is_some() {
+                            return Err("Multiple visible pages. Focus a single page first.".into());
+                        }
+                        top = Some(doc);
+                        resolved = true;
+                        break;
+                    }
+                    if ancestor.CurrentControlType().map_err(|e| e.to_string())?
+                        == UIA_DocumentControlTypeId
+                    {
+                        resolved = true;
+                        break;
+                    }
+                }
+            }
+            if !resolved {
+                return Err("Cannot verify page ancestry.".into());
+            }
+        }
+        if let Some(doc) = top {
+            return Ok(doc);
+        }
+    }
+    Err("Could not isolate one visible browser document. Inspect the screen.".into())
+}
+
+fn snapshot(client: &IUIAutomation2, hwnd: isize, page: bool) -> Result<(Scope, Snapshot), String> {
     if hwnd == 0 || foreground() != hwnd {
         return Err("Foreground window changed.".into());
     }
     let mut root =
         unsafe { client.ElementFromHandle(HWND(hwnd as _)) }.map_err(|e| e.to_string())?;
-    if page {
-        let (_, process) = sage_windows::get_active_window_summary();
-        if !matches!(
-            process.unwrap_or_default().to_ascii_lowercase().as_str(),
-            "msedge.exe" | "chrome.exe" | "brave.exe" | "firefox.exe" | "vivaldi.exe" | "opera.exe"
-        ) {
-            return Err("Focus a supported browser first.".into());
-        }
-        // Only the active document. Exclude browser toolbar, address bar and other tabs.
-        let docs = unsafe { scan(client, &root, true) }.map_err(|e| e.to_string())?;
-        if docs.elements.len() != 1 {
-            return Err(
-                "Could not isolate one visible browser document. Inspect the screen.".into(),
-            );
-        }
-        root = docs.elements.into_iter().next().unwrap();
-    }
+    let document = if page {
+        root = browser_root(client, &root)?;
+        Some(document_id(&root)?)
+    } else {
+        None
+    };
     let list = unsafe { scan(client, &root, false) }.map_err(|e| e.to_string())?;
-    if foreground() != hwnd {
+    if foreground() != hwnd
+        || (page
+            && unsafe { root.CurrentIsOffscreen() }
+                .map_err(|e| e.to_string())?
+                .as_bool())
+    {
         return Err("Window changed while reading controls.".into());
     }
-    Ok(list)
+    Ok((
+        Scope {
+            window: hwnd,
+            document,
+        },
+        list,
+    ))
+}
+
+fn scoped(client: &IUIAutomation2, scope: &Scope) -> Result<Snapshot, String> {
+    let (now, snap) = snapshot(client, scope.window, scope.document.is_some())?;
+    scope.check(&now)?;
+    Ok(snap)
+}
+
+pub fn inspect(hwnd: isize, page: bool) -> Result<(Scope, Vec<Control>), String> {
+    with_client(|client| {
+        let (scope, snap) = snapshot(client, hwnd, page)?;
+        Ok((scope, snap.controls))
+    })
 }
 
 pub fn controls(hwnd: isize, page: bool, query: &str) -> Result<Vec<Control>, String> {
-    let filter = query.to_lowercase();
-    with_client(|client| {
-        Ok(snapshot(client, hwnd, page)?
-            .controls
-            .into_iter()
-            .filter(|c| c.name.to_lowercase().contains(&filter))
-            .take(60)
-            .collect())
-    })
+    let filter = query.trim().to_lowercase();
+    Ok(inspect(hwnd, page)?
+        .1
+        .into_iter()
+        .filter(|c| c.name.to_lowercase().contains(&filter))
+        .collect())
 }
 
 fn locate(
     client: &IUIAutomation2,
-    hwnd: isize,
-    page: bool,
+    scope: &Scope,
     step: &Step,
     active: &dyn Fn() -> bool,
 ) -> Result<(Control, IUIAutomationElement), String> {
     until(Duration::from_millis(1750), active, || {
-        let snap = snapshot(client, hwnd, page)?;
+        let snap = scoped(client, scope)?;
         let Some(control) = unique(&snap.controls, &step.name, &step.role)? else {
             return Ok(None);
         };
         if !control.enabled {
             return Ok(None);
         }
-        if step.expect.as_ref().is_some_and(|name| {
-            snap.controls
-                .iter()
-                .any(|c| c.name.eq_ignore_ascii_case(name))
-        }) {
-            return Err("Expected result already visible. Reinspect before acting.".into());
+        if let Some(name) = &step.expect {
+            require_absent(&snap.controls, name)?;
         }
         let index = snap.controls.iter().position(|c| c == control).unwrap();
         Ok(Some((control.clone(), snap.elements[index].clone())))
@@ -218,8 +321,25 @@ pub fn perform(
     step: &Step,
     active: &dyn Fn() -> bool,
 ) -> Result<Effect, String> {
+    let scope = if page {
+        inspect(hwnd, true)?.0
+    } else {
+        Scope {
+            window: hwnd,
+            document: None,
+        }
+    };
+    perform_scoped(&scope, step, active)
+}
+
+pub fn perform_scoped(
+    scope: &Scope,
+    step: &Step,
+    active: &dyn Fn() -> bool,
+) -> Result<Effect, String> {
     with_client(|client| {
-        let (control, element) = locate(client, hwnd, page, step, active)?;
+        let hwnd = scope.window;
+        let (control, element) = locate(client, scope, step, active)?;
         match step.action {
             Operation::Guide => return Ok(Effect::Guide(control)),
             Operation::Wait => return Ok(Effect::Verified),
@@ -227,9 +347,20 @@ pub fn perform(
         }
         let check = || -> WinResult<()> {
             unsafe {
+                if let Some(expected) = &scope.document {
+                    let window = client.ElementFromHandle(HWND(hwnd as _))?;
+                    let current = browser_root(client, &window).and_then(|doc| document_id(&doc));
+                    if current.as_ref().ok() != Some(expected) {
+                        return Err(windows::core::Error::new(
+                            windows::Win32::Foundation::E_ABORT,
+                            "Browser document changed",
+                        ));
+                    }
+                }
                 if !element.CurrentIsEnabled()?.as_bool()
                     || element.CurrentIsOffscreen()?.as_bool()
                     || element.CurrentIsPassword()?.as_bool()
+                    || role(element.CurrentControlType()?) != control.role
                     || element.CurrentName()? != control.name
                     || foreground() != hwnd
                     || !active()
@@ -242,12 +373,23 @@ pub fn perform(
             }
             Ok(())
         };
-        let mut effect = unsafe { act(&element, step, &check, active) }.map_err(|e| {
-            format!("Control unavailable or result uncertain. Reinspect before retrying. {e}")
-        })?;
+        let mut effect =
+            unsafe { act(&element, step, &check, &|| active() && foreground() == hwnd) }.map_err(
+                |e| {
+                    format!(
+                        "Control unavailable or result uncertain. Reinspect before retrying. {e}"
+                    )
+                },
+            )?;
+        if !active() || foreground() != hwnd {
+            return Err("Action sent once. Target changed or user took over. Reinspect.".into());
+        }
+        if step.text.is_some() && effect != Effect::Verified {
+            return Ok(Effect::Dispatched);
+        }
         if let Some(name) = &step.expect {
             until(Duration::from_secs(3), active, || {
-                let snap = snapshot(client, hwnd, page)?;
+                let snap = scoped(client, scope)?;
                 Ok(unique(&snap.controls, name, "")?
                     .filter(|c| c.enabled)
                     .map(|_| ()))

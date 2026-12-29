@@ -84,19 +84,23 @@ Change bindings and check registration under **Settings → Keyboard Shortcuts**
 
 ## Screen sharing and desktop control
 
-Press `Ctrl+Alt+G` when the primary display is ready to share. **Capture starts without a window picker.** Sage sends a full-screen image to Gemini, then checks for changes every two seconds. Visible notifications and other apps can be included. Close sensitive content first. There is no automatic masking.
+Press `Ctrl+Alt+G` when the primary display is ready to share. **Capture starts without a window picker.** Sage sends a full-screen image to Gemini, then checks a small local preview about every 160 ms. It refreshes the full capture after two seconds even if the preview looks unchanged. Visible notifications and other apps can be included. Close sensitive content first. There is no automatic masking.
 
 Starting continuous sharing by itself opens a Live connection without switching on the microphone. If voice is already running, sharing uses that session. Press `Ctrl+Alt+G` again to stop the images. End Live separately with `Ctrl+Alt+J`.
 
 - **Inspect** requests a fresh screen image through Live (up to 1920 px wide, with an optional detail crop in physical desktop pixels). Use it for a single question when continuous sharing is off. Continuous sharing polls locally with a thumbnail signature and sends changed frames at most once per second.
 - **Guide** can draw pointers, arrows, outlines, spotlights and step labels on a transparent overlay anchored to screen coordinates or accessible control bounds. Try the demos in **Connections → Computer Use Driver**.
-- **Desktop control** prefers native Windows UI Automation (`cua_controls`, then `cua_steps` with optional browser-document scope and post-action `expect` verification) and falls back to frame-mapped `SendInput` pointer/keyboard actions when controls are inaccessible. Choose **Instant**, **Adaptive**, or **Guided** cursor speed in **Connections → Computer Use Driver**. Physical mouse movement or voice interruption cancels pending input immediately, and drags always release the mouse button. The default mode can act across apps; Sage checks both native UIA password flags and focused external controls before typing or pasting.
+- **Desktop control** looks up controls by their exact Windows accessibility names and roles. For example, ask “Find the Print button in the active tab and point to it.” For browser pages, Sage can inspect just the web document, excluding the address bar and tabs. It checks the document identity before acting. If a tab changes, a split view is ambiguous or a page cannot be identified, inspect again.
+- **Verification** uses up to six named steps per request. Sage stops when a target is missing or ambiguous, or when it cannot confirm the result. A click marked **dispatched** means input was sent once. Check the result before repeating it. Screenshot clicks must land in the active window and use a frame no older than 2.5 seconds.
+- **Takeover** works with physical mouse input, key presses and Live interruption during a sequence. Choose **Instant**, **Adaptive** or **Guided** in **Connections → Computer Use Driver**. To try typing, choose **Observe windows**, enter harmless test text and click **Type in 4s** beside the intended window. Focus a plain text field there within four seconds. Sage checks the window and blocks password fields.
 
 ## Focus, widgets and memory
 
 - **Focus** manages countdowns, reminders, stopwatch laps and Pomodoro sessions. Timer alerts can appear while the main window is hidden. Optional system alerts cover battery, CPU, memory and available temperature readings.
 - **Eye care** is off by default. Configure the interval, break length and display under **Settings → 20-20-20 Eye Care**. `/202020` starts it. Strict mode blocks early dismissal during the break. The break also stops Live and desktop control.
-- **Widgets** can keep notes, checklists and sandboxed HTML panels above other windows. Edit items in place and use undo or redo for supported changes.
+- **Widgets** → **Create panel** saves a clock, timers, a checklist and notes. Optionally add CPU, memory and microphone meters. The mic meter uses only the level from an existing Live or dictation session. Choose **Float** to detach the panel. **Locked** prevents edits, dragging and resizing. Use **Unlock panels** from the tray if you enabled click-through.
+- **HTML cards** run in isolated frames. **Pin widget** saves and opens the card. Hover to see the drag handle. Choose **Edit HTML and CSS** to change a saved card. The surrounding window is transparent. For the card itself, use `background: var(--sage-surface)` to follow the theme or `background: transparent` to remove your own fill.
+- **Desk layouts** remember the position, size and settings of open panels. Arrange them, choose a name and select **Save layout**. Pick a saved name and **Restore layout** to reopen those panels with their current contents. Deleted widgets stay deleted. Other windows stay open.
 - **Memory** is scoped to a workspace. Pin important entries and exclude items that should stay out of the next Live session. Sage includes up to 12 entries by default, configurable up to 24. Start a fresh session after changing the context.
 
 ## Privacy and permissions

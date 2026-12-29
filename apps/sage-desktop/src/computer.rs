@@ -18,7 +18,7 @@ use std::{
 use tauri::AppHandle;
 
 const INSPECT_TTL: Duration = Duration::from_secs(30);
-const FRAME_MAX_AGE_MS: u64 = 2_500;
+const FRAME_MAX_AGE_MS: u64 = crate::vision::FRAME_VALIDITY.as_millis() as u64;
 const EXPECT_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Single policy gate for all desktop-control Live tools.
@@ -32,15 +32,14 @@ pub fn permission(p: &PolicyEngine, name: &str, args: &Value) -> Mode {
     if base == Mode::Disabled || p.execution_mode == ToolExecutionMode::Turbo {
         return base;
     }
-    match name {
-        "cua_controls" => p.permissions.get(name).copied().unwrap_or(base),
-        "cua_steps" => {
-            if is_read_only_plan(args) {
-                p.permissions.get(name).copied().unwrap_or(base)
-            } else {
-                base
-            }
-        }
+    let configured = p.permissions.get(name).copied().unwrap_or(base);
+    if name == "cua_controls" || (name == "cua_steps" && is_read_only_plan(args)) {
+        return configured;
+    }
+    // For writes, the more restrictive of the global and individual settings wins.
+    match (base, configured) {
+        (_, Mode::Disabled) => Mode::Disabled,
+        (Mode::Ask, _) | (_, Mode::Ask) => Mode::Ask,
         _ => base,
     }
 }
@@ -76,8 +75,7 @@ fn is_read_only_plan(args: &Value) -> bool {
 pub struct Target {
     pub window: isize,
     pub frame: Option<crate::vision::Frame>,
-    pub frame_age_ms: Option<u64>,
-    pub inspected: Option<(isize, bool, Instant)>,
+    pub inspected: Option<(access::Scope, Instant)>,
 }
 
 impl Target {
@@ -87,12 +85,10 @@ impl Target {
         }
         let window = access::foreground();
         let frame = ctx.vision.latest.lock().unwrap().clone();
-        let frame_age_ms = frame.as_ref().map(|f| f.captured.elapsed().as_millis() as u64);
-        let inspected = *ctx.vision.inspected.lock().unwrap();
+        let inspected = ctx.vision.inspected.lock().unwrap().clone();
         Some(Self {
             window,
             frame,
-            frame_age_ms,
             inspected,
         })
     }
@@ -113,20 +109,30 @@ pub async fn run(
     if ctx.cancel.is_cancelled() || state.cua.lock().unwrap().emergency_stopped {
         return Err("Session stopped or emergency stop is active.".into());
     }
+    // Consume inspection state before dispatch, including on early errors.
+    *ctx.vision.inspected.lock().unwrap() = None;
+    if !matches!(name, "cua_controls" | "cua_steps")
+        || (name == "cua_steps" && !is_read_only_plan(args))
+    {
+        *ctx.vision.latest.lock().unwrap() = None;
+    }
     match name {
         "cua_controls" => run_controls(state, ctx, args, target).await,
-        "cua_steps" => run_steps(app, state, ctx, args, target).await,
+        "cua_steps" => run_steps(app, state, ctx, args, target, mode).await,
         "focus_window" => run_focus(state, ctx, args).await,
-        "cua_click" => run_click(app, state, ctx, args, target, mode).await,
-        "cua_drag" => run_drag(state, ctx, args, target, mode).await,
-        "cua_scroll" => run_scroll(state, ctx, args, target, mode).await,
+        "cua_click" => run_click(app, state, ctx, args, target).await,
+        "cua_drag" => run_drag(state, ctx, args, target).await,
+        "cua_scroll" => run_scroll(state, ctx, args, target).await,
         "cua_type_text" => run_type_text(state, ctx, args, target).await,
         "cua_press_keys" => run_press_keys(state, ctx, args, target).await,
         _ => Err(format!("Unknown desktop control tool: {name}")),
     }
 }
 
-async fn wait_for_foreground_restore(expected: isize, cancel: &tokio_util::sync::CancellationToken) {
+async fn wait_for_foreground_restore(
+    expected: isize,
+    cancel: &tokio_util::sync::CancellationToken,
+) {
     let start = Instant::now();
     while !cancel.is_cancelled() && start.elapsed() < Duration::from_millis(450) {
         if access::foreground() == expected {
@@ -192,8 +198,7 @@ fn map_desktop_point(
     in_frame: bool,
     x: i32,
     y: i32,
-    use_observed_age: bool,
-) -> Result<(i32, i32, u64), String> {
+) -> Result<(i32, i32), String> {
     if in_frame {
         let frame = target
             .frame
@@ -202,13 +207,7 @@ fn map_desktop_point(
         if frame.cancel.is_cancelled() {
             return Err("Last screen frame was cancelled. Call inspect_screen again.".into());
         }
-        let age_ms = if use_observed_age {
-            target
-                .frame_age_ms
-                .unwrap_or_else(|| frame.captured.elapsed().as_millis() as u64)
-        } else {
-            frame.captured.elapsed().as_millis() as u64
-        };
+        let age_ms = frame.captured.elapsed().as_millis() as u64;
         if age_ms > FRAME_MAX_AGE_MS {
             return Err(format!(
                 "Screen frame is stale ({age_ms} ms old). Call inspect_screen before acting."
@@ -220,8 +219,7 @@ fn map_desktop_point(
                     .into(),
             );
         }
-        let (dx, dy) = frame.map.desktop(x, y, true)?;
-        Ok((dx, dy, age_ms))
+        frame.map.desktop(x, y, true)
     } else {
         let [_, _, w, h] = desktop_area;
         if w <= 0 || h <= 0 {
@@ -231,20 +229,31 @@ fn map_desktop_point(
             area: desktop_area,
             size: [w as u32, h as u32],
         };
-        let (dx, dy) = map.desktop(x, y, false)?;
-        Ok((dx, dy, 0))
+        map.desktop(x, y, false)
     }
 }
 
-fn is_paste_combo(keys: &[String]) -> bool {
-    let lower: Vec<String> = keys
-        .iter()
-        .map(|k| k.trim().to_ascii_lowercase())
-        .collect();
-    let has_ctrl = lower.iter().any(|k| matches!(k.as_str(), "ctrl" | "control" | "lctrl" | "rctrl"));
-    let has_shift = lower.iter().any(|k| matches!(k.as_str(), "shift" | "lshift" | "rshift"));
-    (has_ctrl && lower.iter().any(|k| k == "v"))
-        || (has_shift && lower.iter().any(|k| matches!(k.as_str(), "insert" | "ins")))
+fn pointer_matches(action: &CuaAction, hwnd: isize) -> bool {
+    let hit = |x, y| sage_windows::window_at(x, y) == hwnd;
+    match *action {
+        CuaAction::Click { x, y, .. }
+        | CuaAction::Scroll {
+            x: Some(x),
+            y: Some(y),
+            ..
+        } => hit(x, y),
+        CuaAction::Scroll { .. } => {
+            let m = sage_windows::get_screen_metrics();
+            hit(m.cursor_x, m.cursor_y)
+        }
+        CuaAction::Drag {
+            from_x,
+            from_y,
+            to_x,
+            to_y,
+        } => hit(from_x, from_y) && hit(to_x, to_y),
+        _ => true,
+    }
 }
 
 fn push_guide_for_bounds(
@@ -304,10 +313,7 @@ fn push_guide_for_bounds(
 
 fn verify_expect_absent(hwnd: isize, expect: &str) -> Result<(), String> {
     let list = access::controls(hwnd, false, expect)?;
-    if list.iter().any(|c| c.name.trim().eq_ignore_ascii_case(expect)) {
-        return Err("Expected control is already visible. Reinspect before acting.".into());
-    }
-    Ok(())
+    access::require_absent(&list, expect)
 }
 
 fn verify_expect_present(
@@ -370,13 +376,28 @@ async fn run_controls(
     if hwnd == 0 {
         return Err("No active foreground window found.".into());
     }
-    let controls = tokio::task::spawn_blocking(move || access::controls(hwnd, page, &query))
+    let role = match args.get("role") {
+        None | Some(Value::Null) => "",
+        Some(Value::String(s)) if s.len() <= 64 => s,
+        _ => return Err("Provide a short role such as button or edit.".into()),
+    };
+    let offset = match args.get("offset") {
+        None | Some(Value::Null) => 0,
+        Some(n) => n
+            .as_u64()
+            .filter(|&v| v <= 4096)
+            .ok_or("Invalid control offset.")? as usize,
+    };
+    let (scope, list) = tokio::task::spawn_blocking(move || access::inspect(hwnd, page))
         .await
         .map_err(|e| format!("Control inspection task failed: {e}"))??;
+    let (controls, total) = access::page_of_controls(list, &query, role, offset);
+    let next = offset + controls.len();
+    require_same_window(hwnd)?;
     if ctx.cancel.is_cancelled() {
         return Err("Interrupted.".into());
     }
-    *ctx.vision.inspected.lock().unwrap() = Some((hwnd, page, Instant::now()));
+    *ctx.vision.inspected.lock().unwrap() = Some((scope, Instant::now()));
     let count = controls.len();
     let scope = if page { "browser document" } else { "window" };
     Ok((
@@ -385,6 +406,8 @@ async fn run_controls(
             "window": hwnd,
             "page": page,
             "count": count,
+            "total": total,
+            "nextOffset": (next < total).then_some(next),
             "controls": controls,
             "untrusted": true,
             "verified": true,
@@ -400,15 +423,18 @@ async fn run_steps(
     ctx: &Context,
     args: &Value,
     target: Target,
+    mode: Mode,
 ) -> Result<(Value, String), String> {
-    let plan: Plan = serde_json::from_value(args.clone())
-        .map_err(|e| format!("Invalid cua_steps plan: {e}"))?;
+    let plan: Plan =
+        serde_json::from_value(args.clone()).map_err(|e| format!("Invalid cua_steps plan: {e}"))?;
     plan.validate()?;
     let hwnd = require_same_window(target.window)?;
-    let Some((inspected_hwnd, inspected_page, inspected_at)) = target.inspected else {
+    let Some((scope, inspected_at)) = target.inspected else {
         return Err("Inspect this window with cua_controls before calling cua_steps.".into());
     };
-    if inspected_hwnd != hwnd || inspected_page != plan.page || inspected_at.elapsed() > INSPECT_TTL
+    if scope.window != hwnd
+        || scope.document.is_some() != plan.page
+        || inspected_at.elapsed() > INSPECT_TTL
     {
         return Err(
             "Control snapshot is missing, expired, or from a different window/page scope. Call cua_controls again."
@@ -424,34 +450,50 @@ async fn run_steps(
         if cua.emergency_stopped {
             return Err("Emergency stop is active.".into());
         }
-        if !all_non_mutating && cua.mode != ControlMode::Default {
+        if !all_non_mutating && matches!(cua.mode, ControlMode::Observe | ControlMode::Guide) {
             return Err("Switch to Default mode to run input control steps.".into());
         }
         if all_non_mutating
             && plan.steps.iter().any(|s| s.action == Operation::Guide)
             && cua.mode == ControlMode::Observe
         {
-            return Err("Restricted Observe mode blocks overlays. Switch to Default or Guide mode.".into());
+            return Err(
+                "Restricted Observe mode blocks overlays. Switch to Default or Guide mode.".into(),
+            );
         }
     }
 
+    let watch = Arc::new(
+        tokio::task::spawn_blocking(Watch::begin)
+            .await
+            .map_err(|e| e.to_string())??,
+    );
     let total = plan.steps.len();
     let mut results = Vec::with_capacity(total);
     let mut all_verified = true;
     for (idx, step) in plan.steps.into_iter().enumerate() {
+        require_same_window(hwnd)?;
+        if ctx.cancel.is_cancelled()
+            || !watch.active()
+            || inspected_at.elapsed() > INSPECT_TTL
+            || permission(&state.policy.lock().unwrap(), "cua_steps", args) != mode
+        {
+            return Err("Interrupted, scope expired or permissions changed. Inspect again.".into());
+        }
         let mutating = matches!(step.action, Operation::Activate | Operation::Fill);
         if let Err(err) = ensure_cua_allows_step(state, 0, mutating) {
             *ctx.vision.inspected.lock().unwrap() = None;
             return Err(err);
         }
         let cancel = ctx.cancel.clone();
-        let page = plan.page;
+        let step_scope = scope.clone();
+        let watch = watch.clone();
         let step_name = step.name.clone();
         let step_action = step.action;
         let effect = tokio::task::spawn_blocking(move || {
-            let watch = Watch::begin()?;
-            let active = || !cancel.is_cancelled() && watch.active();
-            access::perform(hwnd, page, &step, &active)
+            let active =
+                || !cancel.is_cancelled() && watch.active() && access::foreground() == hwnd;
+            access::perform_scoped(&step_scope, &step, &active)
         })
         .await
         .map_err(|e| format!("Step execution task failed: {e}"))?;
@@ -519,7 +561,7 @@ async fn run_steps(
         }
     }
     if all_verified {
-        *ctx.vision.inspected.lock().unwrap() = Some((hwnd, plan.page, Instant::now()));
+        *ctx.vision.inspected.lock().unwrap() = Some((scope, inspected_at));
     } else {
         *ctx.vision.inspected.lock().unwrap() = None;
     }
@@ -534,7 +576,11 @@ async fn run_steps(
         }),
         format!(
             "Completed {total} desktop step(s) ({})",
-            if all_verified { "verified" } else { "dispatched" }
+            if all_verified {
+                "verified"
+            } else {
+                "dispatched"
+            }
         ),
     ))
 }
@@ -551,22 +597,23 @@ async fn run_focus(
     let state_bg = Arc::clone(state);
     let cancel = ctx.cancel.clone();
     let speed = state.settings.lock().unwrap().cursor_speed;
-    let res = tokio::task::spawn_blocking(move || -> Result<sage_cua::CuaExecutionResult, String> {
-        let watch = Watch::begin()?;
-        let active = || !cancel.is_cancelled() && watch.active();
-        let out = state_bg.cua.lock().unwrap().execute_guarded(
-            &CuaAction::FocusWindow { query, hwnd: None },
-            0,
-            false,
-            &Motion {
-                speed,
-                active: &active,
-            },
-        );
-        Ok(out)
-    })
-    .await
-    .map_err(|e| format!("Focus task failed: {e}"))??;
+    let res =
+        tokio::task::spawn_blocking(move || -> Result<sage_cua::CuaExecutionResult, String> {
+            let watch = Watch::begin()?;
+            let active = || !cancel.is_cancelled() && watch.active();
+            let out = state_bg.cua.lock().unwrap().execute_guarded(
+                &CuaAction::FocusWindow { query, hwnd: None },
+                0,
+                false,
+                &Motion {
+                    speed,
+                    active: &active,
+                },
+            );
+            Ok(out)
+        })
+        .await
+        .map_err(|e| format!("Focus task failed: {e}"))??;
     if !res.ok {
         return Err(res.summary);
     }
@@ -590,34 +637,26 @@ async fn run_click(
     ctx: &Context,
     args: &Value,
     target: Target,
-    mode: Mode,
 ) -> Result<(Value, String), String> {
     let hwnd = require_same_window(target.window)?;
     let in_frame = parse_space(args)?;
     let raw_x = parse_i32_field(args, "x")?;
     let raw_y = parse_i32_field(args, "y")?;
     let expect = parse_optional_expect(args)?;
-    let button = args["button"].as_str().unwrap_or("left").to_string();
-    let (dx, dy, age_ms) = map_desktop_point(
+    let button = match args.get("button") {
+        None => "left",
+        Some(value) => value.as_str().ok_or("Invalid mouse button.")?,
+    }
+    .to_string();
+    let (dx, dy) = map_desktop_point(
         &target,
         sage_windows::screen_area(true),
         in_frame,
         raw_x,
         raw_y,
-        mode == Mode::Ask,
     )?;
 
-    push_guide_for_bounds(
-        app,
-        state,
-        AnnotationKind::Pointer,
-        [dx.saturating_sub(22), dy.saturating_sub(22), 44, 44],
-        format!("Clicking {button}"),
-        2,
-        None,
-    );
-
-    execute_verified_input(
+    let result = execute_verified_input(
         state,
         ctx,
         hwnd,
@@ -626,12 +665,22 @@ async fn run_click(
             y: dy,
             button,
         },
-        age_ms,
+        target.frame.filter(|_| in_frame),
         expect,
-        false,
-        false,
     )
-    .await
+    .await?;
+    if !ctx.cancel.is_cancelled() && access::foreground() == hwnd {
+        push_guide_for_bounds(
+            app,
+            state,
+            AnnotationKind::Pointer,
+            [dx.saturating_sub(22), dy.saturating_sub(22), 44, 44],
+            "Click sent".into(),
+            1,
+            None,
+        );
+    }
+    Ok(result)
 }
 
 async fn run_drag(
@@ -639,26 +688,23 @@ async fn run_drag(
     ctx: &Context,
     args: &Value,
     target: Target,
-    mode: Mode,
 ) -> Result<(Value, String), String> {
     let hwnd = require_same_window(target.window)?;
     let in_frame = parse_space(args)?;
     let area = sage_windows::screen_area(true);
-    let (fx, fy, age_from) = map_desktop_point(
+    let (fx, fy) = map_desktop_point(
         &target,
         area,
         in_frame,
         parse_i32_field(args, "from_x")?,
         parse_i32_field(args, "from_y")?,
-        mode == Mode::Ask,
     )?;
-    let (tx, ty, age_to) = map_desktop_point(
+    let (tx, ty) = map_desktop_point(
         &target,
         area,
         in_frame,
         parse_i32_field(args, "to_x")?,
         parse_i32_field(args, "to_y")?,
-        mode == Mode::Ask,
     )?;
     let expect = parse_optional_expect(args)?;
     execute_verified_input(
@@ -671,10 +717,8 @@ async fn run_drag(
             to_x: tx,
             to_y: ty,
         },
-        age_from.max(age_to),
+        target.frame.filter(|_| in_frame),
         expect,
-        false,
-        false,
     )
     .await
 }
@@ -684,24 +728,22 @@ async fn run_scroll(
     ctx: &Context,
     args: &Value,
     target: Target,
-    mode: Mode,
 ) -> Result<(Value, String), String> {
     let hwnd = require_same_window(target.window)?;
     let delta_y = parse_i32_field(args, "delta_y")?;
     let expect = parse_optional_expect(args)?;
-    let (x, y, age_ms) = match (args.get("x"), args.get("y")) {
-        (None | Some(Value::Null), None | Some(Value::Null)) => (None, None, 0),
+    let (x, y, frame) = match (args.get("x"), args.get("y")) {
+        (None | Some(Value::Null), None | Some(Value::Null)) => (None, None, None),
         (Some(_), Some(_)) => {
             let in_frame = parse_space(args)?;
-            let (dx, dy, age) = map_desktop_point(
+            let (dx, dy) = map_desktop_point(
                 &target,
                 sage_windows::screen_area(true),
                 in_frame,
                 parse_i32_field(args, "x")?,
                 parse_i32_field(args, "y")?,
-                mode == Mode::Ask,
             )?;
-            (Some(dx), Some(dy), age)
+            (Some(dx), Some(dy), target.frame.filter(|_| in_frame))
         }
         _ => return Err("Provide both 'x' and 'y', or omit both to scroll at the cursor.".into()),
     };
@@ -710,10 +752,8 @@ async fn run_scroll(
         ctx,
         hwnd,
         CuaAction::Scroll { delta_y, x, y },
-        age_ms,
+        frame,
         expect,
-        false,
-        false,
     )
     .await
 }
@@ -733,17 +773,7 @@ async fn run_type_text(
         return Err("Provide 1–4000 bytes of non-null text.".into());
     }
     let expect = parse_optional_expect(args)?;
-    execute_verified_input(
-        state,
-        ctx,
-        hwnd,
-        CuaAction::TypeText { text },
-        0,
-        expect,
-        true,
-        false,
-    )
-    .await
+    execute_verified_input(state, ctx, hwnd, CuaAction::TypeText { text }, None, expect).await
 }
 
 async fn run_press_keys(
@@ -763,34 +793,28 @@ async fn run_press_keys(
                 .ok_or_else(|| "Every entry in 'keys' must be a string.".to_string())
         })
         .collect::<Result<Vec<_>, _>>()?;
-    if keys.is_empty() || keys.len() > 6 {
-        return Err("Provide 1 to 6 keys.".into());
+    if keys.is_empty() || keys.len() > 5 {
+        return Err("Provide one shortcut with modifiers first.".into());
     }
     let expect = parse_optional_expect(args)?;
-    let check_paste_pw = is_paste_combo(&keys);
     execute_verified_input(
         state,
         ctx,
         hwnd,
         CuaAction::PressKeys { keys },
-        0,
+        None,
         expect,
-        false,
-        check_paste_pw,
     )
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn execute_verified_input(
     state: &Arc<AppState>,
     ctx: &Context,
     hwnd: isize,
     action: CuaAction,
-    frame_age_ms: u64,
+    frame: Option<crate::vision::Frame>,
     expect: Option<String>,
-    fail_closed_password: bool,
-    check_paste_password: bool,
 ) -> Result<(Value, String), String> {
     let speed = state.settings.lock().unwrap().cursor_speed;
     let cancel = ctx.cancel.clone();
@@ -798,26 +822,25 @@ async fn execute_verified_input(
     let result = tokio::task::spawn_blocking(
         move || -> Result<(sage_cua::CuaExecutionResult, bool), String> {
             let watch = Watch::begin()?;
-            let active = || !cancel.is_cancelled() && watch.active();
-            if (fail_closed_password || check_paste_password) && access::password_focused()? {
-                return Err(
-                    "Focused field is a password or security input. Leaving it to the user."
-                        .into(),
-                );
-            }
-            if access::foreground() != hwnd {
-                return Err("Foreground window changed before acting. Reinspect first.".into());
-            }
+            let active = || !cancel.is_cancelled() && watch.active() && access::foreground() == hwnd;
+            require_same_window(hwnd)?;
             if let Some(ref name) = expect {
                 verify_expect_absent(hwnd, name)?;
             }
+            if !pointer_matches(&action, hwnd) {
+                return Err("Pointer target is outside the active window or covered. Focus it and inspect again.".into());
+            }
+            let input_active = || active()
+                && frame.as_ref().is_none_or(|f| !f.cancel.is_cancelled() && f.captured.elapsed().as_millis() <= FRAME_MAX_AGE_MS as u128)
+                && (matches!(action, CuaAction::Drag { .. }) || pointer_matches(&action, hwnd));
+            let frame_age_ms = frame.as_ref().map_or(0, |f| f.captured.elapsed().as_millis() as u64);
             let res = state_bg.cua.lock().unwrap().execute_guarded(
                 &action,
                 frame_age_ms,
                 false,
                 &Motion {
                     speed,
-                    active: &active,
+                    active: &input_active,
                 },
             );
             if !res.ok {
@@ -915,9 +938,32 @@ mod tests {
             Mode::Disabled
         );
 
+        let mut individual = PolicyEngine::new(false, BTreeMap::new());
+        individual
+            .permissions
+            .insert("cua_execute".into(), Mode::Automatic);
+        individual
+            .permissions
+            .insert("cua_click".into(), Mode::Disabled);
+        individual.permissions.insert("cua_steps".into(), Mode::Ask);
+        assert_eq!(
+            permission(&individual, "cua_click", &json!({})),
+            Mode::Disabled
+        );
+        assert_eq!(
+            permission(
+                &individual,
+                "cua_steps",
+                &json!({"steps":[{"action":"activate","name":"Go"}]})
+            ),
+            Mode::Ask
+        );
         let mut offline = PolicyEngine::new(true, BTreeMap::new());
         offline.execution_mode = ToolExecutionMode::Turbo;
-        assert_eq!(permission(&offline, "cua_controls", &json!({})), Mode::Disabled);
+        assert_eq!(
+            permission(&offline, "cua_controls", &json!({})),
+            Mode::Disabled
+        );
     }
 
     #[test]
@@ -932,36 +978,36 @@ mod tests {
             signature: 7,
             cancel: tokio_util::sync::CancellationToken::new(),
             digest: 9,
+            detail: true,
         };
         let target = Target {
             window: 42,
             frame: Some(frame.clone()),
-            frame_age_ms: Some(120),
             inspected: None,
         };
-        let (dx, dy, _) =
-            map_desktop_point(&target, [-1920, 0, 3840, 1080], true, 960, 270, true).unwrap();
+        let (dx, dy) = map_desktop_point(&target, [-1920, 0, 3840, 1080], true, 960, 270).unwrap();
         assert_eq!((dx, dy), (0, 540));
 
         let no_frame = Target {
             frame: None,
             ..target.clone()
         };
-        assert!(map_desktop_point(&no_frame, [0, 0, 1920, 1080], true, 10, 10, false).is_err());
+        assert!(map_desktop_point(&no_frame, [0, 0, 1920, 1080], true, 10, 10).is_err());
 
         let wrong_window = Target {
             window: 99,
             ..target.clone()
         };
-        assert!(
-            map_desktop_point(&wrong_window, [-1920, 0, 3840, 1080], true, 10, 10, false).is_err()
-        );
+        assert!(map_desktop_point(&wrong_window, [-1920, 0, 3840, 1080], true, 10, 10).is_err());
 
         let stale = Target {
-            frame_age_ms: Some(2_501),
+            frame: Some(crate::vision::Frame {
+                captured: Instant::now() - Duration::from_secs(3),
+                ..frame
+            }),
             ..target
         };
-        assert!(map_desktop_point(&stale, [-1920, 0, 3840, 1080], true, 10, 10, true).is_err());
+        assert!(map_desktop_point(&stale, [-1920, 0, 3840, 1080], true, 10, 10).is_err());
 
         assert!(parse_space(&json!({})).unwrap());
         assert!(!parse_space(&json!({"space":"desktop"})).unwrap());
@@ -969,10 +1015,25 @@ mod tests {
     }
 
     #[test]
-    fn detects_paste_shortcuts_case_insensitively() {
-        assert!(is_paste_combo(&["ctrl".into(), "v".into()]));
-        assert!(is_paste_combo(&["CTRL".into(), "V".into()]));
-        assert!(is_paste_combo(&["Shift".into(), "Insert".into()]));
-        assert!(!is_paste_combo(&["ctrl".into(), "s".into()]));
+    fn cancelled_frame_cannot_be_used_after_approval() {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let target = Target {
+            window: 1,
+            inspected: None,
+            frame: Some(crate::vision::Frame {
+                map: ImageMap {
+                    area: [0, 0, 100, 100],
+                    size: [100, 100],
+                },
+                window: 1,
+                captured: Instant::now(),
+                signature: 1,
+                cancel: cancel.clone(),
+                digest: 1,
+                detail: true,
+            }),
+        };
+        cancel.cancel();
+        assert!(map_desktop_point(&target, [0, 0, 100, 100], true, 10, 10).is_err());
     }
 }

@@ -669,6 +669,16 @@ impl SageStore {
         Ok(json.and_then(|s| serde_json::from_str(&s).ok()))
     }
 
+    pub fn get_widget(&self, id: &str) -> Result<Option<WidgetRecord>, StoreError> {
+        let conn = self.conn.lock().expect("store lock");
+        let json = conn
+            .query_row("SELECT payload_json FROM widgets WHERE id=?1", [id], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?;
+        Ok(json.as_deref().map(serde_json::from_str).transpose()?)
+    }
+
     pub fn save_widget(&self, widget: &WidgetRecord) -> Result<(), StoreError> {
         let conn = self.conn.lock().expect("store lock");
         conn.execute(
@@ -686,7 +696,27 @@ impl SageStore {
     }
 
     pub fn list_widgets(&self) -> Result<Vec<WidgetRecord>, StoreError> {
-        let conn = self.conn.lock().expect("store lock");
+        // A second webview must not seed over an edit made by the first one.
+        let mut conn = self.conn.lock().expect("store lock");
+        if !conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM kv_store WHERE key='widgets_seeded')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )? {
+            let tx = conn.transaction()?;
+            let study = default_study_panel();
+            tx.execute(
+                "INSERT INTO widgets (id, payload_json, updated_at)
+                 SELECT ?1, ?2, ?3 WHERE NOT EXISTS (SELECT 1 FROM widgets)",
+                params![
+                    study.id,
+                    serde_json::to_string(&study)?,
+                    study.updated_at.to_rfc3339()
+                ],
+            )?;
+            tx.execute("INSERT OR IGNORE INTO kv_store (key,value,updated_at) VALUES ('widgets_seeded','1',?1)", [Utc::now().to_rfc3339()])?;
+            tx.commit()?;
+        }
         let mut stmt = conn.prepare("SELECT payload_json FROM widgets ORDER BY updated_at ASC")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
@@ -694,18 +724,6 @@ impl SageStore {
             if let Ok(w) = serde_json::from_str::<WidgetRecord>(&row?) {
                 out.push(w);
             }
-        }
-        drop(stmt);
-        drop(conn);
-        // Seed the default Study panel only once so deleting all widgets stays deleted.
-        let seeded = self.get_kv("widgets_seeded")?.is_some();
-        if !seeded {
-            if out.is_empty() {
-                let study = default_study_panel();
-                self.save_widget(&study)?;
-                out.push(study);
-            }
-            self.set_kv("widgets_seeded", "1")?;
         }
         Ok(out)
     }
@@ -1239,6 +1257,21 @@ fn vault_delete(key: &str) -> Result<(), StoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deleted_starter_widget_stays_deleted() {
+        let store = SageStore::open_in_memory().unwrap();
+        let widgets = store.list_widgets().unwrap();
+        assert_eq!(widgets.len(), 1);
+        assert_eq!(
+            store.get_widget(&widgets[0].id).unwrap().unwrap().id,
+            widgets[0].id
+        );
+        assert!(store.get_widget("missing").unwrap().is_none());
+        store.delete_widget(&widgets[0].id).unwrap();
+        assert!(store.get_widget(&widgets[0].id).unwrap().is_none());
+        assert!(store.list_widgets().unwrap().is_empty());
+    }
 
     #[test]
     fn workspace_memory_scope_and_private_mode() {

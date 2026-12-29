@@ -127,11 +127,11 @@ flowchart TB
 | `sage-audio` | Audio state metadata, 16 kHz energy `SpeechGate`, Unicode/Indic-safe Gemini `Transcript` deduplicator | Actual mic capture, playback, chimes, and 5 s mic test live in `ui/` (`liveClient.ts`, `App.svelte`, `SettingsView.svelte`) |
 | `sage-models` | Gemini Live WebSocket client (`v1beta` → `v1alpha`, `full` → `builtin` → `minimal` fallback), dictation & translation setup, model listing, 23 built-in tool declarations | Gemini Live only (OpenRouter, Ollama, and Gemini text were removed) |
 | `sage-vision` | Frame metadata, `CropRect`, `RedactionMask`, `NewestFrameQueue`, Adler-32 `FrameFilter` | Native Win32 GDI loop (`vision.rs`) uses `FrameFilter`; `apply_rgba_redactions` and `NewestFrameQueue` are currently unused |
-| `sage-cua` | Win32 `SendInput` mouse/keyboard/drag/scroll/unicode typing, smooth cubic cursor movement, `CuaCoordinator`, dictation insertion (`Ctrl+V` vs Unicode) | Uses Win32 `SendInput` + `AttachThreadInput` (no UI Automation yet); starts in `ControlMode::Default` |
+| `sage-cua` | Win32 `SendInput` mouse/keyboard/drag/scroll/unicode typing, smooth cubic cursor movement, `CuaCoordinator`, dictation insertion (`Ctrl+V` vs Unicode) | Uses Windows UI Automation for named controls and document scope. Starts in `ControlMode::Default` |
 | `sage-overlay` | In-memory `OverlayStore` for 11 annotation kinds, `FrameMapping`, rest captions, toast/dictation models | Rendered in transparent Tauri WebView (`OverlayView.svelte`), not Direct2D |
 | `sage-focus` | Monotonic `FocusScheduler` (countdown, reminder, stopwatch, Pomodoro, idempotent request IDs), strict 20-20-20 `EyeCarePhase` machine | In-memory only (only `strict_eye_care_enabled` and `FocusSettings` persist across restarts) |
 | `sage-windows` | 32-entry Windows 11 Settings catalog, Start Menu `.lnk` app catalog, `sysinfo` health telemetry, media keys, window list/focus, GDI JPEG/PNG capture, native XML toasts, dictation target/menu helpers | `7` `Direct` (21.9%), `24` `Guided`, `1` `AdminRequired`; all open `ms-settings:` URIs only |
-| `sage-widgets` | `WidgetRecord`, 9 block types, regex HTML/CSS sanitizer (128 KB / 64 KB limits), CSP `srcdoc` builder with `--sage-*` vars, undo/redo (50), monitor clamping | `AudioMeter` and `ResourceGraph` have no UI renderer yet |
+| `sage-widgets` | `WidgetRecord`, 9 block types, regex HTML/CSS sanitizer (128 KB / 64 KB limits), CSP `srcdoc` builder with `--sage-*` vars, undo/redo (50), monitor clamping | `WidgetMeters.svelte` displays local CPU, RAM and active mic levels |
 | `sage-tools` | 22 tool descriptors, DuckDuckGo/Open-Meteo/Wikipedia/webpage fetch, Gemini image gen, approved-folder file reads, clipboard, idempotent Markdown note append+undo, 5 local utilities | `User-Agent: SageDesktop/0.1`; approved-folder checks enforce canonical prefix match |
 | `sage-policy` | `Normal` vs `Turbo`, `local_only`, `strict_blackout_active`, secret redaction (`AIza`, `sk-`, `hf_`, `ghp_`, `Bearer`), approval payload hashing | Host `tools.rs` uses `mode()`/`live_mode()` + native OS 60 s confirm dialog rather than `evaluate()` |
 | `sage-mcp` | `builtin` (5 Rust utilities), `stdio`, `streamable_http`/`http`, legacy `sse`; JSON-RPC `2025-06-18`; schema sanitizer (depth 8, budget 256, max 64 props) | Fresh transport session per call/probe; `stdio` clears env and copies allowlist + `envSecretRefs` |
@@ -144,7 +144,8 @@ flowchart TB
 | --- | --- |
 | `main.rs` | `.env` loading, tracing, `single_instance` (focuses `main`), autostart (`--hidden`), global shortcuts (with `mask_alt_menu_key()`), 1 s monotonic scheduler loop, 60 s system health monitor (quiet hours & cooldowns), hide-to-tray on close |
 | `state.rs` | `AppState` (`Arc<SageStore>` + `Mutex`-guarded subsystems), `emergency_stop_all()` |
-| `commands.rs` | 112 Tauri `invoke` commands covering chat, live, CUA, focus, widgets, memory, MCP, Hermes, settings, vault, audio, audit, dictations |
+| `widgets.rs` | Revision-checked widget writes, history, transparent windows and monitor-aware layout restoration |
+| `commands.rs` | Tauri `invoke` commands covering chat, live, CUA, focus, memory, MCP, Hermes, settings, vault, audio, audit, dictations |
 | `live.rs` | Gemini Live prompt builder, bidirectional WebSocket loop (`mpsc::channel(128)`), 23 built-in Live tool executors |
 | `dictation.rs` | Tool-free dictation/translation WS sessions (`mpsc::channel(100)`), tail-silence draining, insertion, history persistence, 5 IPC commands |
 | `vision.rs` | Native Win32 GDI capture (`max_width = 1280`, JPEG q72, 2 s cadence), Adler-32 dedup, `sage:screen-frame` preview emission |

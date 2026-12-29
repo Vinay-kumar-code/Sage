@@ -1,4 +1,4 @@
-//! Temporary physical mouse takeover. Only a cancellation bit crosses the hook boundary.
+//! Temporary physical mouse and keyboard takeover. Only a cancellation bit crosses the hook boundary.
 #[cfg(windows)]
 mod platform {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -6,6 +6,17 @@ mod platform {
     static INPUT: AtomicU64 = AtomicU64::new(0);
     unsafe extern "system" fn mouse(code: i32, w: usize, l: isize) -> isize {
         if code >= 0 && l != 0 && (*(l as *const MSLLHOOKSTRUCT)).flags & LLMHF_INJECTED == 0 {
+            INPUT.fetch_add(1, Ordering::Release);
+        }
+        CallNextHookEx(std::ptr::null_mut(), code, w, l)
+    }
+    // Only inspect the injection flag. Never read, record or forward a key value.
+    unsafe extern "system" fn keyboard(code: i32, w: usize, l: isize) -> isize {
+        if code >= 0
+            && l != 0
+            && matches!(w as u32, WM_KEYDOWN | WM_SYSKEYDOWN)
+            && (*(l as *const KBDLLHOOKSTRUCT)).flags & LLKHF_INJECTED == 0
+        {
             INPUT.fetch_add(1, Ordering::Release);
         }
         CallNextHookEx(std::ptr::null_mut(), code, w, l)
@@ -33,16 +44,29 @@ mod platform {
                     if hook.is_null() {
                         return;
                     }
+                    let keyboard_hook = SetWindowsHookExW(
+                        WH_KEYBOARD_LL,
+                        Some(keyboard),
+                        windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(
+                            std::ptr::null(),
+                        ),
+                        0,
+                    );
+                    if keyboard_hook.is_null() {
+                        UnhookWindowsHookEx(hook);
+                        return;
+                    }
                     if tx
                         .send(windows_sys::Win32::System::Threading::GetCurrentThreadId())
                         .is_ok()
                     {
                         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {}
                     }
+                    UnhookWindowsHookEx(keyboard_hook);
                     UnhookWindowsHookEx(hook);
                 })
                 .map_err(|e| e.to_string())?;
-            let thread = rx.recv().map_err(|_| "Cannot enable mouse takeover.")?;
+            let thread = rx.recv().map_err(|_| "Cannot enable input takeover.")?;
             Ok(Self {
                 thread,
                 start: INPUT.load(Ordering::Acquire),

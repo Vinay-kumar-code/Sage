@@ -27,6 +27,9 @@ pub struct ThemePalette {
 
 pub fn parse_hex_color(input: &str) -> Option<Rgb> {
     let trimmed = input.trim().trim_start_matches('#');
+    if !trimmed.as_bytes().iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
     match trimmed.len() {
         3 => {
             let mut chars = trimmed.chars();
@@ -176,5 +179,10 @@ mod tests {
     fn dark_accent_uses_light_text() {
         let palette = derive_palette("#1E3A8A", ThemeMode::Dark, 2);
         assert_eq!(palette.on_accent, "#FFFFFF");
+    }
+    #[test]
+    fn invalid_unicode_color_falls_back_without_slicing_a_code_point() {
+        assert!(parse_hex_color("aé123").is_none());
+        assert!(parse_hex_color("+1+2+3").is_none());
     }
 }

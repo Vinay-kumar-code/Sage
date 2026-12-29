@@ -12,6 +12,12 @@ mod platform_stub {
     pub fn foreground() -> isize {
         0
     }
+    pub fn inspect(_: isize, _: bool) -> Result<(Scope, Vec<Control>), String> {
+        Err("Windows UI Automation unavailable".into())
+    }
+    pub fn perform_scoped(_: &Scope, _: &Step, _: &dyn Fn() -> bool) -> Result<Effect, String> {
+        Err("Windows UI Automation unavailable".into())
+    }
     pub fn controls(_: isize, _: bool, _: &str) -> Result<Vec<Control>, String> {
         Err("Windows UI Automation unavailable".into())
     }
@@ -31,6 +37,64 @@ pub struct Control {
     pub role: String,
     pub enabled: bool,
     pub bounds: [i32; 4], // physical desktop x, y, width, height
+}
+
+/// Never expose provider identity or a browser URL to the model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Scope {
+    pub window: isize,
+    pub document: Option<Vec<i32>>,
+}
+
+impl Scope {
+    pub fn check(&self, current: &Self) -> Result<(), String> {
+        if self != current {
+            return Err(
+                "Window or browser document changed. Inspect again before continuing.".into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+pub const PAGE_SIZE: usize = 60;
+
+/// Only presentation is paginated. Verification must consider every matching control.
+pub fn page_of_controls(
+    mut list: Vec<Control>,
+    query: &str,
+    role: &str,
+    offset: usize,
+) -> (Vec<Control>, usize) {
+    let filter = query.trim().to_lowercase();
+    list.retain(|c| {
+        (role.trim().is_empty() || c.role.eq_ignore_ascii_case(role.trim()))
+            && c.name.to_lowercase().contains(&filter)
+    });
+    list.sort_by_key(|c| {
+        (
+            c.name.trim().to_lowercase() != filter,
+            matches!(c.role.as_str(), "text" | "other" | "document"),
+            !c.enabled,
+        )
+    });
+    let total = list.len();
+    (
+        list.into_iter().skip(offset).take(PAGE_SIZE).collect(),
+        total,
+    )
+}
+
+fn matches_name(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim(), b.trim());
+    a.eq_ignore_ascii_case(b) || (!a.is_ascii() && a.to_lowercase() == b.to_lowercase())
+}
+
+pub fn require_absent(controls: &[Control], name: &str) -> Result<(), String> {
+    if controls.iter().any(|c| matches_name(&c.name, name)) {
+        return Err("Expected result already visible. Reinspect before acting.".into());
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -113,8 +177,8 @@ pub fn unique<'a>(
     role: &str,
 ) -> Result<Option<&'a Control>, String> {
     let mut matches = items.iter().filter(|c| {
-        c.name.trim().eq_ignore_ascii_case(name.trim())
-            && (role.is_empty() || c.role.eq_ignore_ascii_case(role))
+        matches_name(&c.name, name)
+            && (role.trim().is_empty() || c.role.eq_ignore_ascii_case(role.trim()))
     });
     let first = matches.next();
     if matches.next().is_some() {
@@ -181,6 +245,60 @@ mod tests {
         );
         let p:Plan=serde_json::from_str(r#"{"page":true,"steps":[{"name":"Search","action":"fill","text":"test"},{"name":"Go","action":"activate","expect":"Results"}]}"#).unwrap();
         assert!(p.validate().is_ok());
+    }
+    #[test]
+    fn browser_scope_cannot_cross_tabs_or_fall_back_to_chrome() {
+        let page = Scope {
+            window: 1,
+            document: Some(vec![42, 1]),
+        };
+        assert!(page.check(&page).is_ok());
+        assert!(page
+            .check(&Scope {
+                window: 1,
+                document: Some(vec![42, 2])
+            })
+            .is_err());
+        assert!(page
+            .check(&Scope {
+                window: 1,
+                document: None
+            })
+            .is_err());
+        assert!(page
+            .check(&Scope {
+                window: 2,
+                document: page.document.clone()
+            })
+            .is_err());
+    }
+    #[test]
+    fn paging_preserves_ambiguity_and_exact_results_beyond_sixty() {
+        let mut rows = vec![
+            Control {
+                name: "Résumé link".into(),
+                role: "link".into(),
+                enabled: true,
+                bounds: [0, 0, 1, 1]
+            };
+            70
+        ];
+        let mut button = rows[0].clone();
+        button.role = "button".into();
+        button.name = " Résumé ".into();
+        rows.push(button.clone());
+        let (first, count) = page_of_controls(rows.clone(), "résumé", "", 0);
+        assert_eq!(count, 71);
+        assert_eq!(first.len(), PAGE_SIZE);
+        assert_eq!(first[0], button);
+        assert_eq!(
+            page_of_controls(rows.clone(), "", "", PAGE_SIZE).0.len(),
+            11
+        );
+        assert_eq!(page_of_controls(rows.clone(), "", "BUTTON", 0).1, 1);
+        assert!(require_absent(&rows, "RÉSUMÉ").is_err());
+        rows.push(button);
+        assert!(unique(&rows, "résumé", "").is_err());
     }
     #[test]
     fn recovers_on_second_observation_and_honors_stop() {
