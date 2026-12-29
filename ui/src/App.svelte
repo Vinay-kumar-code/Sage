@@ -145,6 +145,7 @@
     auditRetentionDays: 30,
     activeWorkspace: 'Default',
     assistantInstructions: 'Be concise, accurate, and explain what requires permission before acting.',
+    cursorSpeed: 'adaptive',
     cuaMaxActions: 20,
     cuaMaxDurationSecs: 120,
     externalCuaEndpoint: ''
@@ -202,7 +203,7 @@
   let shortcutsStatus: Record<string, string> = $state({});
   let audioAssets: BootstrapPayload['audio']['assets'] = $state([]);
   let cuaStatus: BootstrapPayload['cua'] = $state({
-    driverKind: 'win32_sendinput',
+    driverKind: 'windows_uia_sendinput',
     connected: true,
     version: appVersion,
     mode: 'default',

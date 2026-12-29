@@ -3409,7 +3409,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "sage-audio"
-version = "1.2.2"
+version = "1.5.0"
 dependencies = [
  "sage-core",
  "serde",
@@ -3418,7 +3418,7 @@ dependencies = [
 
 [[package]]
 name = "sage-core"
-version = "1.2.2"
+version = "1.5.0"
 dependencies = [
  "chrono",
  "hex",
@@ -3431,7 +3431,7 @@ dependencies = [
 
 [[package]]
 name = "sage-cua"
-version = "1.2.2"
+version = "1.5.0"
 dependencies = [
  "arboard",
  "chrono",
@@ -3439,12 +3439,13 @@ dependencies = [
  "sage-windows",
  "serde",
  "serde_json",
+ "windows 0.62.2",
  "windows-sys 0.59.0",
 ]
 
 [[package]]
 name = "sage-desktop"
-version = "1.2.2"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3484,7 +3485,7 @@ dependencies = [
 
 [[package]]
 name = "sage-focus"
-version = "1.2.2"
+version = "1.5.0"
 dependencies = [
  "chrono",
  "sage-core",
@@ -3495,7 +3496,7 @@ dependencies = [
 
 [[package]]
 name = "sage-hermes"
-version = "1.2.2"
+version = "1.5.0"
 dependencies = [
  "chrono",
  "futures-util",
@@ -3511,7 +3512,7 @@ dependencies = [
 
 [[package]]
 name = "sage-mcp"
-version = "1.2.2"
+version = "1.5.0"
 dependencies = [
  "chrono",
  "reqwest 0.12.28",
@@ -3527,7 +3528,7 @@ dependencies = [
 
 [[package]]
 name = "sage-models"
-version = "1.2.2"
+version = "1.5.0"
 dependencies = [
  "futures-util",
  "reqwest 0.12.28",
@@ -3542,7 +3543,7 @@ dependencies = [
 
 [[package]]
 name = "sage-overlay"
-version = "1.2.2"
+version = "1.5.0"
 dependencies = [
  "chrono",
  "serde",
@@ -3550,7 +3551,7 @@ dependencies = [
 
 [[package]]
 name = "sage-policy"
-version = "1.2.2"
+version = "1.5.0"
 dependencies = [
  "chrono",
  "regex",
@@ -3561,7 +3562,7 @@ dependencies = [
 
 [[package]]
 name = "sage-store"
-version = "1.2.2"
+version = "1.5.0"
 dependencies = [
  "chrono",
  "directories",
@@ -3577,7 +3578,7 @@ dependencies = [
 
 [[package]]
 name = "sage-tools"
-version = "1.2.2"
+version = "1.5.0"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -3597,7 +3598,7 @@ dependencies = [
 
 [[package]]
 name = "sage-vision"
-version = "1.2.2"
+version = "1.5.0"
 dependencies = [
  "chrono",
  "serde",
@@ -3605,7 +3606,7 @@ dependencies = [
 
 [[package]]
 name = "sage-widgets"
-version = "1.2.2"
+version = "1.5.0"
 dependencies = [
  "chrono",
  "regex",
@@ -3616,7 +3617,7 @@ dependencies = [
 
 [[package]]
 name = "sage-windows"
-version = "1.2.2"
+version = "1.5.0"
 dependencies = [
  "chrono",
  "image",

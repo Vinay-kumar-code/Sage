@@ -190,8 +190,8 @@ All Tauri windows load `index.html` and route based on `window.__SAGE_VIEW__` (i
 ## Key Differences from Original Spec ([SAGE.md](SAGE.md))
 
 - **Models**: Gemini Live only (OpenRouter, Ollama, Gemini text, and local wake/STT models are not implemented; `VoiceSettings.recognitionMode` still defaults to `"local"`).
-- **Screen capture**: Zero-click Win32 GDI `BitBlt` rather than Windows Graphics Capture picker with cropping/redactions.
-- **CUA**: Win32 `SendInput` + `AttachThreadInput` rather than UI Automation (`IUIAutomation`) with mandatory app grants.
+- **Screen capture**: Zero-click Win32 GDI `BitBlt` + `StretchBlt` thumbnail change signatures (`256×144`), up to `1920 px` detail crops and `1 FPS` Live gating with explicit `ImageMap` coordinate transforms back to virtual-desktop pixels.
+- **CUA**: Windows UI Automation (`IUIAutomation2` on dedicated MTA worker threads, browser-document isolation, exact unique matching, pattern verification, bounded `cua_steps` sequences, and `WH_MOUSE_LL` physical mouse takeover) with frame-mapped Win32 `SendInput` fallback and configurable `Instant` / `Adaptive` / `Guided` cursor speeds.
 - **Overlays**: Single primary-monitor transparent Tauri WebView rather than per-monitor Direct2D/DirectWrite overlays with edit handles.
 - **Windows Settings catalog**: 7/32 `Direct` entries (`21.9%` vs `80%` target); all entries open `ms-settings:` URIs only.
 - **Eye-care persistence**: Active elapsed seconds are not persisted across restarts, and OS lock/sleep hooks are not yet wired to `set_desktop_locked_or_asleep`.

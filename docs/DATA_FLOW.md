@@ -75,11 +75,11 @@ flowchart LR
     Trigger["Ctrl+Alt+G or AI bar"] --> UI["Main window selects current context"]
     UI --> Bind["Reuse Live or connect with microphone off"]
     Bind --> GDI
-    Tool["Live inspection or sharing tool"] --> GDI["Win32 GDI BitBlt + GetDIBits (max_width=1280, JPEG q72)"]
-    GDI --> Diff["FrameFilter (Adler-32 dedup, 2 s cadence; forced on inspect_screen)"]
-    Diff --> Live["realtimeInput.video -> Gemini Live WS"]
+    Tool["Live inspection or sharing tool"] --> GDI["Win32 GDI BitBlt/StretchBlt (1440-1920 px, optional detail crop)"]
+    GDI --> Diff["256×144 thumbnail signature (160 ms poll) + 1 FPS shared Live gate"]
+    Diff --> Live["realtimeInput.video -> Gemini Live WS (ack-gated, ImageMap retained)"]
     Diff --> Preview["sage:screen-frame -> ChatView thumbnail"]
-    Live --> Call["Gemini toolCall: highlight / clear_guide"]
+    Live --> Call["Gemini toolCall: highlight / clear_guide / cua_steps(guide)"]
     Call --> Store["OverlayStore (11 annotation kinds, lifetime expiry)"]
     Store --> Win["overlay-primary (transparent, WS_EX_NOACTIVATE, click-through)"]
     Win --> SVG["OverlayView.svelte renders SVG glow/mask/shapes/callouts"]
@@ -87,7 +87,7 @@ flowchart LR
 
 ## 4. CUA Control Loop & Emergency Stop
 
-- **Action execution**: Gemini Live or UI invokes `cua_click`, `cua_drag`, `cua_scroll`, `cua_type_text`, `cua_press_keys`, or `focus_window` → `CuaCoordinator::execute_action()`. In `ControlMode::Default`, actions run without an app lock; when locked via `grant_execute`, `CuaCoordinator` enforces `frame_age_ms <= 2500`, expiry, `max_actions` (default 20), and `allowed_process`. Cursor movement uses cubic ease-out (`3–10` steps, `8 ms`/step) before `SendInput`.
+- **Action execution**: Gemini Live invokes `cua_controls` then `cua_steps` (UI Automation first, optional `page=true` browser-document isolation, 1–6 verified steps with exact names/roles and `expect` post-conditions) or falls back to `cua_click`, `cua_drag`, `cua_scroll`, `cua_type_text`, `cua_press_keys`, and `focus_window` through `apps/sage-desktop/src/computer.rs`. Frame-space coordinates map back to virtual-desktop pixels through `ImageMap::desktop()` and reject missing, stale (`> 2500 ms`), cancelled, or wrong-window frames. A `WH_MOUSE_LL` physical-mouse takeover hook and Live `toolCallCancellation` / `serverContent.interrupted` cancel pending steps immediately (drags always release `LEFTUP`). Cursor motion uses configurable `CursorSpeed` (`instant`, `adaptive`, `guided`). UI `cua_execute` runs off the main thread on `spawn_blocking`, checks `password_focused()` on text entry, and redacts input payloads from SQLite audit logs.
 - **Emergency stop (`Ctrl+Alt+End`, tray, or TasksView)**: `AppState::emergency_stop_all()` performs atomically:
   1. Cancels and replaces `cancel_token`.
   2. Cancels active dictation and native screen share.

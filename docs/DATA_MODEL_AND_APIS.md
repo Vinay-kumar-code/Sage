@@ -121,10 +121,11 @@ erDiagram
 | CUA Control | `cua_click`, `cua_drag`, `cua_scroll`, `cua_type_text`, `cua_press_keys` |
 | Launch & Media | `open_application`, `open_website`, `media_control` |
 
-### From `apps/sage-desktop/src/tools.rs` (25 extra declarations)
+### From `apps/sage-desktop/src/tools.rs` (27 extra declarations)
 | Category | Tools |
 | --- | --- |
-| Screen & Vision | `get_active_window`, `inspect_screen`, `toggle_live_screen_vision`, `take_screenshot` |
+| Computer Use (UIA) | `cua_controls` (`page`, `query`), `cua_steps` (`page`, 1–6 `activate`/`fill`/`wait`/`guide` steps with `expect`) |
+| Screen & Vision | `get_active_window`, `inspect_screen` (optional `crop`), `toggle_live_screen_vision`, `take_screenshot` |
 | Memory *(omitted in private chat)* | `save_memory`, `recall_memories`, `pin_memory`, `delete_memory` |
 | Power | `power_control` (`lock`, `sleep`, `restart`, `shutdown`) |
 | Hermes Delegation | `delegate_to_hermes`, `list_hermes_tasks`, `check_hermes_task`, `steer_hermes_task`, `stop_hermes_task`, `respond_hermes_approval` |

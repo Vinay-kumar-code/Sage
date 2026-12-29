@@ -1,3 +1,5 @@
+pub mod access;
+pub mod takeover;
 use chrono::{DateTime, Duration, Utc};
 use sage_core::ControlMode;
 use serde::{Deserialize, Serialize};
@@ -103,12 +105,12 @@ impl Default for CuaCoordinator {
             mode: ControlMode::Default,
             grant: None,
             status: CuaDriverStatus {
-                driver_kind: "win32_sendinput".to_string(),
+                driver_kind: "windows_uia_sendinput".to_string(),
                 connected: cfg!(windows),
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 mode: ControlMode::Default,
                 supported_actions: vec![
-                    "find_control",
+                    "find_control", "invoke", "wait_for", "browser_document", "cua_steps",
                     "highlight",
                     "move",
                     "click",
@@ -241,6 +243,14 @@ impl CuaCoordinator {
             };
         }
 
+        if frame_age_ms > 2_500 {
+            return CuaCheckResult {
+                allowed: false,
+                outcome: "changed_target".to_string(),
+                reason: format!("Frame is stale ({frame_age_ms} ms old). Reacquire the target before acting."),
+            };
+        }
+
         // In unified Default mode without an explicit app lock, all observe/guide/execute tools work out of the box.
         if self.mode == ControlMode::Default && self.grant.is_none() {
             return CuaCheckResult {
@@ -255,14 +265,6 @@ impl CuaCoordinator {
                 allowed: false,
                 outcome: "blocked".to_string(),
                 reason: "Switch to Default mode to run input control actions.".to_string(),
-            };
-        }
-
-        if frame_age_ms > 2_500 {
-            return CuaCheckResult {
-                allowed: false,
-                outcome: "changed_target".to_string(),
-                reason: format!("Frame is stale ({frame_age_ms} ms old). Reacquire the target before acting."),
             };
         }
 
@@ -326,6 +328,10 @@ impl CuaCoordinator {
         frame_age_ms: u64,
         is_sensitive_field: bool,
     ) -> CuaExecutionResult {
+        self.execute_guarded(action,frame_age_ms,is_sensitive_field,&Motion{speed:CursorSpeed::Adaptive,active:&||true})
+    }
+
+    pub fn execute_guarded(&mut self, action:&CuaAction, frame_age_ms:u64, is_sensitive_field:bool, motion:&Motion<'_>)->CuaExecutionResult {
         let (fg_title, fg_proc) = sage_windows::get_active_window_summary();
         let fg_proc_str = fg_proc.clone().unwrap_or_default();
         self.status.active_window_title = fg_title.clone();
@@ -348,53 +354,43 @@ impl CuaCoordinator {
             };
         }
 
-        let exec = match action {
-            CuaAction::FindControl { query } => {
-                let matches: Vec<String> = sage_windows::list_open_windows()
-                    .into_iter()
-                    .filter(|w| {
-                        let q = query.to_lowercase();
-                        q.is_empty()
-                            || w.title.to_lowercase().contains(&q)
-                            || w.process_name.to_lowercase().contains(&q)
-                    })
-                    .take(10)
-                    .map(|w| format!("{} ({}) at ({},{}) {}x{}", w.title, w.process_name, w.x, w.y, w.width, w.height))
-                    .collect();
-                if matches.is_empty() {
-                    Ok(format!("No open window matched '{query}'."))
-                } else {
-                    Ok(format!("Matched windows: {}", matches.join(" | ")))
-                }
-            }
-            CuaAction::ReadValue { target_id } => Ok(format!(
-                "Active window for '{target_id}': {} ({})",
-                fg_title.as_deref().unwrap_or("none"),
-                fg_proc.as_deref().unwrap_or("unknown")
-            )),
+        let exec = motion.check().and_then(|_| match action {
+            CuaAction::FindControl { query } => access::controls(access::foreground(),false,query)
+                .map(|list|format!("Matched {} visible controls.",list.len())),
+            CuaAction::ReadValue { target_id } => access::controls(access::foreground(),false,target_id)
+                .and_then(|list|access::unique(&list,target_id,"")?.map(|c|format!("{} ({}) enabled: {}",c.name,c.role,c.enabled)).ok_or("No exact match.".into())),
             CuaAction::Highlight { label, .. } => Ok(format!("Highlight queued: {label}")),
             CuaAction::WaitFor { timeout_ms, target_id } => {
-                let sleep_ms = (*timeout_ms).min(2000);
-                std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
-                Ok(format!("Waited {sleep_ms}ms for '{target_id}'."))
+                let window=access::foreground();
+                access::until(std::time::Duration::from_millis((*timeout_ms).min(5000)),motion.active,||{
+                    let list=access::controls(window,false,target_id)?;
+                    Ok(access::unique(&list,target_id,"")?.filter(|c|c.enabled).map(|_|"Target ready.".into()))
+                })
             }
             CuaAction::FocusWindow { query, hwnd } => {
                 sage_windows::focus_window_by_query(query, *hwnd)
                     .map(|w| format!("Focused '{}' ({}).", w.title, w.process_name))
             }
-            CuaAction::Move { x, y } => win32_move_cursor(*x, *y),
-            CuaAction::Click { x, y, button } => win32_click(*x, *y, button),
-            CuaAction::Scroll { delta_y, x, y } => win32_scroll(*delta_y, *x, *y),
+            CuaAction::Move { x, y } => win32_move_cursor(*x, *y, motion),
+            CuaAction::Click { x, y, button } => win32_click(*x, *y, button, motion),
+            CuaAction::Scroll { delta_y, x, y } => win32_scroll(*delta_y, *x, *y, motion),
             CuaAction::Drag { from_x, from_y, to_x, to_y } => {
-                win32_drag(*from_x, *from_y, *to_x, *to_y)
+                win32_drag(*from_x, *from_y, *to_x, *to_y, motion)
             }
-            CuaAction::TypeText { text } => win32_type_text(text),
+            CuaAction::TypeText { text } => {
+                if text.is_empty() || text.len()>4000 { return Err("Supply 1–4000 bytes of text.".into()) }
+                for chunk in text.chars().collect::<Vec<_>>().chunks(32) {
+                    motion.check()?;
+                    win32_type_text(&chunk.iter().collect::<String>())?;
+                }
+                Ok(format!("Sent {} characters.",text.chars().count()))
+            },
             CuaAction::PressKeys { keys } => win32_press_keys(keys),
             CuaAction::Invoke { target_id } => {
-                sage_windows::focus_window_by_query(target_id, None)
-                    .map(|w| format!("Focused '{}' ({}).", w.title, w.process_name))
+                access::perform(access::foreground(),false,&access::Step{action:access::Operation::Activate,name:target_id.clone(),role:String::new(),text:None,expect:None}, motion.active)
+                    .map(|effect|format!("Control activation: {effect:?}"))
             }
-        };
+        });
 
         let metrics = sage_windows::get_screen_metrics();
         let (after_title, after_proc) = sage_windows::get_active_window_summary();
@@ -404,7 +400,7 @@ impl CuaCoordinator {
         match exec {
             Ok(summary) => CuaExecutionResult {
                 ok: true,
-                outcome: "ok".to_string(),
+                outcome: if matches!(action,CuaAction::Click{..}|CuaAction::Scroll{..}|CuaAction::Drag{..}|CuaAction::TypeText{..}|CuaAction::PressKeys{..}|CuaAction::Invoke{..}) {"dispatched"} else {"ok"}.into(),
                 summary,
                 foreground_window: after_title,
                 foreground_process: after_proc,
@@ -458,7 +454,7 @@ impl CuaCoordinator {
             self.status.last_self_test_ok = ok;
             self.status.last_self_test_message = if ok {
                 format!(
-                    "Win32 SendInput driver ready · Virtual desktop {}x{} · Cursor ({}, {}) · {} open window(s) · Active: {}",
+                    "Windows UI Automation + SendInput · Virtual desktop {}x{} · Cursor ({}, {}) · {} open window(s) · Active: {}",
                     metrics.virtual_width,
                     metrics.virtual_height,
                     metrics.cursor_x,
@@ -481,6 +477,27 @@ impl CuaCoordinator {
         }
 
         self.status.clone()
+    }
+}
+
+pub use sage_core::CursorSpeed;
+
+pub struct Motion<'a> {
+    pub speed: CursorSpeed,
+    pub active: &'a dyn Fn()->bool,
+}
+
+impl Motion<'_> {
+    pub fn check(&self) -> Result<(),String> {
+        if (self.active)() { Ok(()) } else { Err("Input interrupted by user or a changed target.".into()) }
+    }
+
+    pub fn timing(&self,distance:f64)->(i32,u64){
+        match self.speed {
+            CursorSpeed::Instant => (1,0),
+            CursorSpeed::Adaptive => ((distance / 165.0).ceil().clamp(1.0,8.0) as i32,5),
+            CursorSpeed::Guided => ((distance / 80.0).ceil().clamp(4.0,20.0) as i32,12),
+        }
     }
 }
 
@@ -582,20 +599,21 @@ fn vk_event(vk: u16, key_up: bool) -> windows_sys::Win32::UI::Input::KeyboardAnd
 }
 
 #[cfg(windows)]
-fn win32_move_cursor(x: i32, y: i32) -> Result<String, String> {
+fn win32_move_cursor(x: i32, y: i32, motion: &Motion<'_>) -> Result<String, String> {
     use windows_sys::Win32::Foundation::POINT;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, SetCursorPos};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
     let mut cur = POINT { x, y };
     let has_cur = unsafe { GetCursorPos(&mut cur) != 0 };
     if has_cur {
-        let dist = ((x - cur.x).pow(2) as f64 + (y - cur.y).pow(2) as f64).sqrt();
+        let dist = (x as f64 - cur.x as f64).hypot(y as f64 - cur.y as f64);
         if dist > 40.0 {
-            let steps = (dist / 120.0).clamp(3.0, 10.0) as i32;
+            let (steps,delay) = motion.timing(dist);
             for i in 1..steps {
+                motion.check()?;
                 let t = i as f64 / steps as f64;
                 // Smooth ease-out cubic so cursor movement is clearly trackable like Skydive.
                 let ease = 1.0 - (1.0 - t).powi(3);
@@ -608,10 +626,11 @@ fn win32_move_cursor(x: i32, y: i32) -> Result<String, String> {
                     0,
                     MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                 )]);
-                std::thread::sleep(std::time::Duration::from_millis(8));
+                std::thread::sleep(std::time::Duration::from_millis(delay));
             }
         }
     }
+    motion.check()?;
     let (nx, ny) = normalize_virtual_coords(x, y);
     send_inputs(&[mouse_event(
         nx,
@@ -619,25 +638,27 @@ fn win32_move_cursor(x: i32, y: i32) -> Result<String, String> {
         0,
         MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
     )])?;
-    unsafe {
-        let _ = SetCursorPos(x, y);
+    let mut actual = POINT { x:0, y:0 };
+    if unsafe {GetCursorPos(&mut actual)} == 0 || actual.x.abs_diff(x)>1 || actual.y.abs_diff(y)>1 {
+        return Err("Cursor moved or target outside the display.".into())
     }
     Ok(format!("Moved cursor to ({x}, {y})."))
 }
 
 #[cfg(not(windows))]
-fn win32_move_cursor(x: i32, y: i32) -> Result<String, String> {
+#[allow(unused_variables)]
+fn win32_move_cursor(x: i32, y: i32, motion: &Motion<'_>) -> Result<String, String> {
     Ok(format!("Dry-run move cursor to ({x}, {y})."))
 }
 
 #[cfg(windows)]
-fn win32_click(x: i32, y: i32, button: &str) -> Result<String, String> {
+fn win32_click(x: i32, y: i32, button: &str, motion: &Motion<'_>) -> Result<String, String> {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
         MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
     };
-    win32_move_cursor(x, y)?;
-    std::thread::sleep(std::time::Duration::from_millis(24));
+    win32_move_cursor(x, y, motion)?;
+    motion.check()?;
     let (down, up, double) = match button.trim().to_ascii_lowercase().as_str() {
         "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, false),
         "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, false),
@@ -650,6 +671,7 @@ fn win32_click(x: i32, y: i32, button: &str) -> Result<String, String> {
             mouse_event(0, 0, 0, up),
         ])?;
         std::thread::sleep(std::time::Duration::from_millis(55));
+        motion.check()?;
         send_inputs(&[
             mouse_event(0, 0, 0, down),
             mouse_event(0, 0, 0, up),
@@ -661,59 +683,70 @@ fn win32_click(x: i32, y: i32, button: &str) -> Result<String, String> {
 }
 
 #[cfg(not(windows))]
-fn win32_click(x: i32, y: i32, button: &str) -> Result<String, String> {
+#[allow(unused_variables)]
+fn win32_click(x: i32, y: i32, button: &str, motion: &Motion<'_>) -> Result<String, String> {
     Ok(format!("Dry-run click {button} at ({x}, {y})."))
 }
 
 #[cfg(windows)]
-fn win32_scroll(delta_y: i32, x: Option<i32>, y: Option<i32>) -> Result<String, String> {
+fn win32_scroll(delta_y: i32, x: Option<i32>, y: Option<i32>, motion: &Motion<'_>) -> Result<String, String> {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::MOUSEEVENTF_WHEEL;
     if let (Some(px), Some(py)) = (x, y) {
-        win32_move_cursor(px, py)?;
+        win32_move_cursor(px, py, motion)?;
     }
     // Treat small integers (-20..=20) as mouse wheel notches (120 units per notch).
-    let wheel = if delta_y.abs() <= 20 {
+    let wheel = if delta_y.unsigned_abs() <= 20 {
         delta_y.saturating_mul(120)
     } else {
         delta_y
     };
+    motion.check()?;
     send_inputs(&[mouse_event(0, 0, wheel as u32, MOUSEEVENTF_WHEEL)])?;
     Ok(format!("Scrolled wheel by {wheel} units."))
 }
 
 #[cfg(not(windows))]
-fn win32_scroll(delta_y: i32, x: Option<i32>, y: Option<i32>) -> Result<String, String> {
+#[allow(unused_variables)]
+fn win32_scroll(delta_y: i32, x: Option<i32>, y: Option<i32>, motion: &Motion<'_>) -> Result<String, String> {
     Ok(format!("Dry-run scroll {delta_y} at ({x:?}, {y:?})."))
 }
 
 #[cfg(windows)]
-fn win32_drag(from_x: i32, from_y: i32, to_x: i32, to_y: i32) -> Result<String, String> {
+fn win32_drag(from_x: i32, from_y: i32, to_x: i32, to_y: i32, motion: &Motion<'_>) -> Result<String, String> {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE,
         MOUSEEVENTF_VIRTUALDESK,
     };
-    win32_move_cursor(from_x, from_y)?;
+    win32_move_cursor(from_x, from_y, motion)?;
+    motion.check()?;
     send_inputs(&[mouse_event(0, 0, 0, MOUSEEVENTF_LEFTDOWN)])?;
-    let steps = 10;
+    let steps = match motion.speed {CursorSpeed::Guided=>18,CursorSpeed::Instant=>4,_=>10};
+    let drag = (|| -> Result<(),String> {
     for i in 1..=steps {
+        motion.check()?;
         let t = i as f64 / steps as f64;
         let ix = from_x + ((to_x - from_x) as f64 * t).round() as i32;
         let iy = from_y + ((to_y - from_y) as f64 * t).round() as i32;
         let (nx, ny) = normalize_virtual_coords(ix, iy);
-        let _ = send_inputs(&[mouse_event(
+        send_inputs(&[mouse_event(
             nx,
             ny,
             0,
             MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-        )]);
-        std::thread::sleep(std::time::Duration::from_millis(12));
+        )])?;
+        std::thread::sleep(std::time::Duration::from_millis(7));
     }
+    Ok(())
+    })();
+    // Always release a held mouse button even after an interruption.
     send_inputs(&[mouse_event(0, 0, 0, MOUSEEVENTF_LEFTUP)])?;
+    drag?;
     Ok(format!("Dragged from ({from_x}, {from_y}) to ({to_x}, {to_y})."))
 }
 
 #[cfg(not(windows))]
-fn win32_drag(from_x: i32, from_y: i32, to_x: i32, to_y: i32) -> Result<String, String> {
+#[allow(unused_variables)]
+fn win32_drag(from_x: i32, from_y: i32, to_x: i32, to_y: i32, motion: &Motion<'_>) -> Result<String, String> {
     Ok(format!("Dry-run drag from ({from_x}, {from_y}) to ({to_x}, {to_y})."))
 }
 
@@ -986,6 +1019,15 @@ mod tests {
         assert_eq!(cua.validate_action(&click, "notepad.exe", 100, false).outcome, "budget_exhausted");
         cua.grant_execute("notepad.exe".into(), "Untitled".into(), 5, 120);
         assert_eq!(cua.validate_action(&click, "teams.exe", 50, false).outcome, "changed_target");
+    }
+
+    #[test]
+    fn takeover_speed_and_stale_default(){
+        let motion=Motion{speed:CursorSpeed::Adaptive,active:&||false};
+        assert!(motion.check().is_err());
+        assert!(motion.timing(1000.).0>motion.timing(10.).0);
+        let action=CuaAction::Click{x:12,y:42,button:"left".into()};
+        assert!(!CuaCoordinator::default().validate_action(&action,"test",2501,false).allowed);
     }
 
     #[test]

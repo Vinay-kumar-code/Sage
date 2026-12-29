@@ -325,6 +325,10 @@ impl Default for FocusSettings {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum CursorSpeed { Instant, #[default] Adaptive, Guided }
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -348,6 +352,8 @@ pub struct AppSettings {
     pub audit_retention_days: u32,
     pub active_workspace: String,
     pub assistant_instructions: String,
+    #[serde(default)]
+    pub cursor_speed: CursorSpeed,
     pub cua_max_actions: u32,
     pub cua_max_duration_secs: u64,
     pub external_cua_endpoint: String,
@@ -382,6 +388,7 @@ impl Default for AppSettings {
             audit_retention_days: 30,
             active_workspace: "Default".to_string(),
             assistant_instructions: "Be concise, accurate, and explain what requires permission before acting.".to_string(),
+            cursor_speed: CursorSpeed::Adaptive,
             cua_max_actions: 20,
             cua_max_duration_secs: 120,
             external_cua_endpoint: String::new(),

@@ -144,7 +144,7 @@
   async function runCua(action: Record<string, unknown>) {
     try {
       const res = await onCuaExecute(action);
-      cuaMsg = `${res.ok ? 'OK' : res.outcome}: ${res.summary}`;
+      cuaMsg = `${res.outcome}: ${res.summary}`;
     } catch (e) {
       cuaMsg = String(e);
     }
@@ -291,7 +291,7 @@
     <div class="row-wrap" style="justify-content:space-between;">
       <div class="row">
         <Icon name="cursor" size={16} />
-        <h3 style="margin:0;">Computer Use Driver (Native Win32 SendInput)</h3>
+        <h3 style="margin:0;">Computer Use Driver (UI Automation + SendInput)</h3>
       </div>
       <span class={['badge', { 'badge-accent': cuaStatus.connected }]}>
         {cuaStatus.mode === 'default' ? 'Default unified' : cuaStatus.mode} · {cuaStatus.connected ? 'Ready' : 'Desktop-only'}
@@ -317,6 +317,16 @@
       {#if cuaStatus.mode !== 'default' || cuaStatus.targetApp}
         <button class="btn btn-sm btn-pill" onclick={onCuaClearGrant}>Reset to Default mode</button>
       {/if}
+    </div>
+
+    <div class="row-wrap">
+      <span class="subtle">Cursor speed:</span>
+      {#each [['instant', 'Instant'], ['adaptive', 'Adaptive'], ['guided', 'Guided']] as [value, label]}
+        <button
+          class={['btn btn-sm btn-pill', { 'btn-primary': (settings.cursorSpeed ?? 'adaptive') === value }]}
+          onclick={() => onSaveSettings({ ...settings, cursorSpeed: value as AppSettings['cursorSpeed'] })}
+        >{label}</button>
+      {/each}
     </div>
 
     <div class="row-wrap">

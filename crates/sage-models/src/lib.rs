@@ -725,10 +725,12 @@ pub fn sage_live_tool_declarations() -> serde_json::Value {
                 },
                 {
                     "name": "cua_click",
-                    "description": "Execute a mouse click at desktop pixel coordinates (works in Default mode).",
+                    "description": "Click in a recent screenshot using frame pixels by default.",
                     "parameters": {
                         "type": "OBJECT",
                         "properties": {
+                            "space": {"type":"STRING","enum":["frame","desktop"],"description":"Default frame pixels in the last image. Use desktop only for physical screen coordinates."},
+                            "expect": {"type":"STRING","description":"Exact name of a new control expected after this action."},
                             "x": { "type": "INTEGER" },
                             "y": { "type": "INTEGER" },
                             "button": { "type": "STRING", "description": "left, right, middle, or double" }
@@ -738,10 +740,12 @@ pub fn sage_live_tool_declarations() -> serde_json::Value {
                 },
                 {
                     "name": "cua_drag",
-                    "description": "Drag the mouse smoothly between two desktop coordinates.",
+                    "description": "Drag between two image coordinates. Default space is frame.",
                     "parameters": {
                         "type": "OBJECT",
                         "properties": {
+                            "space": {"type":"STRING","enum":["frame","desktop"],"description":"Default frame pixels in the last image. Use desktop only for physical screen coordinates."},
+                            "expect": {"type":"STRING","description":"Exact name of a new control expected after this action."},
                             "from_x": { "type": "INTEGER" },
                             "from_y": { "type": "INTEGER" },
                             "to_x": { "type": "INTEGER" },
@@ -756,6 +760,8 @@ pub fn sage_live_tool_declarations() -> serde_json::Value {
                     "parameters": {
                         "type": "OBJECT",
                         "properties": {
+                            "space": {"type":"STRING","enum":["frame","desktop"],"description":"Default frame pixels in the last image. Use desktop only for physical screen coordinates."},
+                            "expect": {"type":"STRING","description":"Exact name of a new control expected after this action."},
                             "delta_y": { "type": "INTEGER" },
                             "x": { "type": "INTEGER" },
                             "y": { "type": "INTEGER" }
@@ -769,6 +775,7 @@ pub fn sage_live_tool_declarations() -> serde_json::Value {
                     "parameters": {
                         "type": "OBJECT",
                         "properties": {
+                            "expect": {"type":"STRING","description":"Exact name of a new control expected after this action."},
                             "text": { "type": "STRING" }
                         },
                         "required": ["text"]
@@ -780,6 +787,7 @@ pub fn sage_live_tool_declarations() -> serde_json::Value {
                     "parameters": {
                         "type": "OBJECT",
                         "properties": {
+                            "expect": {"type":"STRING","description":"Exact name of a new control expected after this action."},
                             "keys": {
                                 "type": "ARRAY",
                                 "items": { "type": "STRING" }

@@ -216,3 +216,43 @@ fn dedup_allows_manual_inspection() {
     assert!(filter.accept(b"Wikipedia", true));
     assert!(filter.accept(b"changed", false));
 }
+
+/// Transform from the *delivered* image back to physical virtual-desktop pixels.
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize)]
+pub struct ImageMap {
+    pub area:[i32;4],
+    pub size:[u32;2],
+}
+impl ImageMap {
+    pub fn desktop(&self, x:i32, y:i32, in_frame:bool)->Result<(i32,i32),String>{
+        let [ox,oy,w,h]=self.area;
+        let axis=|p:i32,origin:i32,len:i32,dim:u32|{
+            let d=i64::from(dim);
+            let p=i64::from(p);
+            let value=if in_frame {
+                if p<0 || p>=d{return None}
+                (p*i64::from(len)+d/2)/d
+            }else{p-i64::from(origin)};
+            if value<0 || value>=i64::from(len) {return None}
+            origin.checked_add(value as i32)
+        };
+        axis(x,ox,w,self.size[0]).zip(axis(y,oy,h,self.size[1])).ok_or_else(||"Point outside the observed screen region.".into())
+    }
+}
+
+#[cfg(test)]
+mod map_tests {
+    use super::*;
+    #[test]
+    fn resized_negative_origin_and_detail_crop(){
+        let map=ImageMap{area:[-1920,0,3840,1080],size:[1920,540]};
+        assert_eq!(map.desktop(960,270,true).unwrap(),(0,540));
+        assert_eq!(map.desktop(-400,77,false).unwrap(),(-400,77));
+        let mut crop=map;
+        crop.area=[740,300,900,600];crop.size=[900,600];
+        assert_eq!(crop.desktop(30,100,true).unwrap(),(770,400));
+        assert!(crop.desktop(900,100,true).is_err());
+        assert!(crop.desktop(i32::MIN,0,false).is_err());
+        assert!(map.desktop(1920,10,true).is_err());
+    }
+}

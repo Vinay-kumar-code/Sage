@@ -1,5 +1,6 @@
 export type ThemeMode = 'dark' | 'light' | 'high_contrast';
 export type ControlMode = 'default' | 'observe' | 'guide' | 'execute';
+export type CursorSpeed = 'instant' | 'adaptive' | 'guided';
 export type ProviderRoute = 'gemini_live';
 export type ToolExecutionMode = 'normal' | 'turbo';
 export type ToolPermissionMode = 'automatic' | 'ask' | 'disabled';
@@ -239,6 +240,7 @@ export interface AppSettings {
   auditRetentionDays: number;
   activeWorkspace: string;
   assistantInstructions: string;
+  cursorSpeed: CursorSpeed;
   cuaMaxActions: number;
   cuaMaxDurationSecs: number;
   externalCuaEndpoint: string;

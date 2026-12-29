@@ -2,6 +2,7 @@
 
 mod blackout;
 mod commands;
+mod computer;
 mod dictation;
 mod integrations;
 mod live;

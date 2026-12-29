@@ -88,9 +88,9 @@ Press `Ctrl+Alt+G` when the primary display is ready to share. **Capture starts 
 
 Starting continuous sharing by itself opens a Live connection without switching on the microphone. If voice is already running, sharing uses that session. Press `Ctrl+Alt+G` again to stop the images. End Live separately with `Ctrl+Alt+J`.
 
-- **Inspect** requests a fresh screen image through Live. Use it for a single question when continuous sharing is off.
-- **Guide** can draw pointers, arrows, outlines, spotlights and step labels on a transparent overlay. Try the demos in **Connections → Computer Use Driver**.
-- **Desktop control** can focus a window, move the pointer, click, drag, scroll and type. The default mode can act across apps. Check the target before approving an action. Sage checks for native password controls, but individual fields inside a browser can share the same Windows control.
+- **Inspect** requests a fresh screen image through Live (up to 1920 px wide, with an optional detail crop in physical desktop pixels). Use it for a single question when continuous sharing is off. Continuous sharing polls locally with a thumbnail signature and sends changed frames at most once per second.
+- **Guide** can draw pointers, arrows, outlines, spotlights and step labels on a transparent overlay anchored to screen coordinates or accessible control bounds. Try the demos in **Connections → Computer Use Driver**.
+- **Desktop control** prefers native Windows UI Automation (`cua_controls`, then `cua_steps` with optional browser-document scope and post-action `expect` verification) and falls back to frame-mapped `SendInput` pointer/keyboard actions when controls are inaccessible. Choose **Instant**, **Adaptive**, or **Guided** cursor speed in **Connections → Computer Use Driver**. Physical mouse movement or voice interruption cancels pending input immediately, and drags always release the mouse button. The default mode can act across apps; Sage checks both native UIA password flags and focused external controls before typing or pasting.
 
 ## Focus, widgets and memory
 

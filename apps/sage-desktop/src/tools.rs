@@ -16,6 +16,20 @@ pub struct Context {
     pub private: bool,
     pub excluded: Vec<String>,
     pub cancel: tokio_util::sync::CancellationToken,
+    pub vision: Arc<crate::vision::Stream>,
+    pub pending: Arc<std::sync::Mutex<Option<tokio_util::sync::CancellationToken>>>,
+    pub actions: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Context {
+    pub fn batch(&self)->Self {
+        let mut next=self.clone();
+        next.cancel=self.pending.lock().unwrap().get_or_insert_with(||self.cancel.child_token()).child_token();
+        next
+    }
+    pub fn interrupt(&self){
+        if let Some(old)=self.pending.lock().unwrap().take(){old.cancel()}
+    }
 }
 
 fn declaration(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
@@ -37,14 +51,27 @@ pub fn extra(state: &AppState) -> Vec<Value> {
             &[],
         ),
         declaration(
+            "cua_controls",
+            "List visible accessible control names, roles and physical bounds in the active window. For browser page elements only set page=true. Query filters by substring.",
+            json!({"page":b,"query":s}), &[],
+        ),
+        declaration(
+            "cua_steps",
+            "Execute 1-6 local steps on exact named controls in the window read by cua_controls. Match page scope. Use role to disambiguate. Fill replaces a field. Guide tracks the target. For activation supply expect (required in sequences), the exact name of a NEW control that should appear. Never handle secrets.",
+            json!({"page":b,"steps":{"type":"ARRAY","items":{"type":"OBJECT","properties":{
+                "action":{"type":"STRING","enum":["activate","fill","wait","guide"]},
+                "name":s,"role":s,"text":s,"expect":s},"required":["name","action"]}}}),
+            &["steps"],
+        ),
+        declaration(
             "inspect_screen",
-            "Capture and send one fresh full-screen image immediately to Gemini Live without requiring the user to click a button.",
-            json!({"monitor":{"type":"STRING","enum":["primary","all"]}}),
+            "Inspect a fresh image. Optional crop [x,y,width,height] in physical desktop pixels for fine details, maximum 1920 per side.",
+            json!({"monitor":{"type":"STRING","enum":["primary","all"]},"crop":{"type":"ARRAY","items":{"type":"INTEGER"}}}),
             &[],
         ),
         declaration(
             "toggle_live_screen_vision",
-            "Start or stop continuous full-screen live vision sharing immediately without requiring the user to click a button. Captures every 2 seconds with change deduplication.",
+            "Start or stop continuous full-screen live vision sharing immediately without requiring the user to click a button. Changed frames at most once per second.",
             json!({"enabled":b,"monitor":{"type":"STRING","enum":["primary","all"]}}),
             &["enabled"],
         ),
@@ -356,8 +383,9 @@ pub async fn execute(
     let start = Instant::now();
     let (mode, exec_mode) = {
         let p = state.policy.lock().unwrap();
-        (p.live_mode(name), p.execution_mode)
+        (crate::computer::permission(&p,name,args), p.execution_mode)
     };
+    let target=crate::computer::Target::observe(ctx,name);
     let result = async {
         if mode == Mode::Disabled {
             return Err("Tool disabled.".into());
@@ -367,6 +395,10 @@ pub async fn execute(
         }
         if mode == Mode::Ask {
             let mut preview = args.to_string();
+            if target.is_some(){
+                let (title,process)=sage_windows::get_active_window_summary();
+                preview=format!("Foreground: {} ({})\n{}",title.unwrap_or_default(),process.unwrap_or_default(),preview);
+            }
             if name == "respond_hermes_approval" {
                 let runs = state
                     .store
@@ -382,10 +414,13 @@ pub async fn execute(
             confirm(app, name, &preview).await?;
         }
         if ctx.cancel.is_cancelled()
-            || state.policy.lock().unwrap().live_mode(name) != mode
+            || crate::computer::permission(&state.policy.lock().unwrap(),name,args) != mode
             || state.cua.lock().unwrap().emergency_stopped
         {
             return Err("Session stopped or permissions changed.".into());
+        }
+        if let Some(target)=target {
+            return crate::computer::run(app,state,ctx,name,args,target,mode).await;
         }
         dispatch(app, state, ctx, name, args).await
     }
@@ -396,10 +431,10 @@ pub async fn execute(
     } else {
         format!("{mode:?}")
     };
-    let safe_args: String = sage_policy::redact_secrets(&args.to_string())
+    let safe_args: String = if name.starts_with("cua_") { "[desktop input omitted]".into() } else { sage_policy::redact_secrets(&args.to_string())
         .chars()
         .take(220)
-        .collect();
+        .collect() };
     let safe_summary: String = sage_policy::redact_secrets(&summary)
         .chars()
         .take(200)
@@ -415,6 +450,8 @@ pub async fn execute(
             duration_ms: start.elapsed().as_millis() as u64,
             status: if output.get("error").is_some() {
                 "blocked_or_failed"
+            } else if output["output"]["verified"]==false {
+                "unverified"
             } else {
                 "ok"
             }
@@ -451,7 +488,8 @@ async fn dispatch(
         }
         "inspect_screen" => {
             let all_monitors = arg("monitor").eq_ignore_ascii_case("all");
-            crate::vision::capture_and_send_once(app, state, all_monitors).await?
+            let crop=args.get("crop").map(|v|serde_json::from_value(v.clone())).transpose().map_err(|_|"Use [x,y,width,height] for crop.")?;
+            crate::vision::capture_and_send_once(state,all_monitors,crop,ctx).await?
         }
         "toggle_live_screen_vision" => {
             let enabled = args["enabled"] == true;

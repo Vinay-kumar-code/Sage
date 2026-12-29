@@ -1041,6 +1041,11 @@ fn sanitize_screenshot_stem(raw: Option<&str>) -> String {
 
 #[cfg(windows)]
 fn capture_region_bgra(x: i32, y: i32, w: i32, h: i32) -> Result<(u32, u32, Vec<u8>), String> {
+    capture_scaled(x,y,w,h,w,h)
+}
+
+#[cfg(windows)]
+fn capture_scaled(x:i32,y:i32,src_w:i32,src_h:i32,w:i32,h:i32)->Result<(u32,u32,Vec<u8>),String>{
     use std::ptr::null_mut;
     use windows_sys::Win32::Graphics::Gdi::{
         BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
@@ -1067,7 +1072,12 @@ fn capture_region_bgra(x: i32, y: i32, w: i32, h: i32) -> Result<(u32, u32, Vec<
             return Err("Could not create screenshot bitmap.".into());
         }
         let old = SelectObject(mem_dc, bmp);
-        let ok = BitBlt(mem_dc, 0, 0, w, h, screen_dc, x, y, SRCCOPY);
+        let ok=if w==src_w && h==src_h {
+            BitBlt(mem_dc, 0, 0, w, h, screen_dc, x, y, SRCCOPY)
+        } else {
+            windows_sys::Win32::Graphics::Gdi::StretchBlt(mem_dc,0,0,w,h,screen_dc,x,y,src_w,src_h,SRCCOPY)
+        };
+        SelectObject(mem_dc,old);
         let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
         let mut bmi: BITMAPINFO = std::mem::zeroed();
         bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
@@ -1089,7 +1099,6 @@ fn capture_region_bgra(x: i32, y: i32, w: i32, h: i32) -> Result<(u32, u32, Vec<
         } else {
             0
         };
-        SelectObject(mem_dc, old);
         DeleteObject(bmp);
         DeleteDC(mem_dc);
         ReleaseDC(null_mut(), screen_dc);
@@ -1133,38 +1142,40 @@ fn downscale_bgra_to_rgb(bgra: &[u8], src_w: u32, src_h: u32, max_width: u32) ->
     (dst_w, dst_h, rgb)
 }
 
-/// Captures the full primary monitor (or virtual desktop spanning all monitors) as compressed JPEG bytes.
-pub fn capture_screen_jpeg_bytes(
-    max_width: u32,
-    quality: u8,
-    all_monitors: bool,
-) -> Result<(Vec<u8>, u32, u32, i32, i32), String> {
-    #[cfg(windows)]
-    {
-        let m = get_screen_metrics();
-        let (ox, oy, w, h) = if all_monitors {
-            (m.virtual_x, m.virtual_y, m.virtual_width, m.virtual_height)
-        } else {
-            (0, 0, m.primary_width, m.primary_height)
-        };
-        let (sw, sh, bgra) = capture_region_bgra(ox, oy, w, h)?;
-        let (dw, dh, rgb) = downscale_bgra_to_rgb(&bgra, sw, sh, max_width);
-        let mut out = Vec::with_capacity(64 * 1024);
-        let mut encoder =
-            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality.clamp(30, 95));
-        encoder
-            .encode(&rgb, dw, dh, image::ExtendedColorType::Rgb8)
-            .map_err(|e| format!("JPEG encode failed: {e}"))?;
-        Ok((out, dw, dh, ox, oy))
+/// A local thumbnail signature only. No JPEG allocation or upload on idle polls.
+pub fn preview_signature(area:[i32;4])->Result<u64,String>{
+    #[cfg(windows)] {
+        use std::hash::{DefaultHasher,Hasher};
+        let [x,y,w,h]=area;
+        let (_,_,pixels)=capture_scaled(x,y,w,h,256,144)?;
+        let mut hash=DefaultHasher::new();
+        hash.write(&pixels);
+        Ok(hash.finish())
     }
-    #[cfg(not(windows))]
-    {
-        let _ = (max_width, quality, all_monitors);
-        Err("Native full-screen capture requires Windows.".into())
-    }
+    #[cfg(not(windows))] {let _=area;Err("Windows only".into())}
 }
 
-/// Captures the primary display directly to a PNG file using native Win32 GDI + pure-Rust PNG.
+pub fn screen_area(all:bool)->[i32;4] {
+    let m=get_screen_metrics();
+    if all {[m.virtual_x,m.virtual_y,m.virtual_width,m.virtual_height]}
+    else {[0,0,m.primary_width,m.primary_height]}
+}
+
+/// Downsample and encode one bounded source rectangle. The area is retained for input mapping.
+pub fn capture_area(area:[i32;4],max_width:u32,quality:u8)->Result<(Vec<u8>,u32,u32),String>{
+    #[cfg(windows)] {
+        let [x,y,w,h]=area;
+        if w<=0 || h<=0 || i64::from(w)*i64::from(h)>64_000_000 {return Err("Invalid or oversized screen area.".into())}
+        let (sw,sh,bgra)=capture_region_bgra(x,y,w,h)?;
+        let (dw,dh,rgb)=downscale_bgra_to_rgb(&bgra,sw,sh,max_width);
+        let mut out=Vec::with_capacity(64*1024);
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out,quality.clamp(30,95))
+            .encode(&rgb,dw,dh,image::ExtendedColorType::Rgb8).map_err(|e|e.to_string())?;
+        Ok((out,dw,dh))
+    }
+    #[cfg(not(windows))] {let _=(area,max_width,quality); Err("Windows only".into())}
+}
+
 pub fn capture_primary_screen_png(
     out_dir: &std::path::Path,
     filename: Option<&str>,

@@ -24,6 +24,52 @@ pub fn monitor_scale_and_bounds(app: &AppHandle) -> (f64, f64, f64, f64, f64) {
     }
 }
 
+/// Maps physical virtual-desktop bounds `[x, y, width, height]` into logical DIP coordinates
+/// relative to the primary monitor, returning `None` if the rectangle does not intersect it.
+pub fn map_bounds_to_primary(
+    bounds: [i32; 4],
+    scale: f64,
+    origin_px: [i32; 2],
+    size_px: [u32; 2],
+) -> Option<(f32, f32, f32, f32)> {
+    let [bx, by, bw, bh] = bounds;
+    if bw <= 0 || bh <= 0 || size_px[0] == 0 || size_px[1] == 0 {
+        return None;
+    }
+    let sf = scale.max(1.0);
+    let left = i64::from(bx).max(i64::from(origin_px[0]));
+    let top = i64::from(by).max(i64::from(origin_px[1]));
+    let right = (i64::from(bx) + i64::from(bw)).min(i64::from(origin_px[0]) + i64::from(size_px[0]));
+    let bottom = (i64::from(by) + i64::from(bh)).min(i64::from(origin_px[1]) + i64::from(size_px[1]));
+    if right <= left || bottom <= top {
+        return None;
+    }
+    let x = ((left - i64::from(origin_px[0])) as f64 / sf) as f32;
+    let y = ((top - i64::from(origin_px[1])) as f64 / sf) as f32;
+    let w = ((right - left) as f64 / sf).max(1.0) as f32;
+    let h = ((bottom - top) as f64 / sf).max(1.0) as f32;
+    Some((x, y, w, h))
+}
+
+pub fn primary_rect_to_logical(app: &AppHandle, bounds: [i32; 4]) -> Option<(f32, f32, f32, f32)> {
+    if let Ok(Some(mon)) = app.primary_monitor() {
+        map_bounds_to_primary(
+            bounds,
+            mon.scale_factor(),
+            [mon.position().x, mon.position().y],
+            [mon.size().width, mon.size().height],
+        )
+    } else {
+        let m = sage_windows::get_screen_metrics();
+        map_bounds_to_primary(
+            bounds,
+            1.0,
+            [0, 0],
+            [m.primary_width.max(0) as u32, m.primary_height.max(0) as u32],
+        )
+    }
+}
+
 pub fn ensure_overlay_window(app: &AppHandle) -> Result<(), String> {
     let (_, x, y, w, h) = monitor_scale_and_bounds(app);
     if let Some(win) = app.get_webview_window(OVERLAY_LABEL) {
@@ -141,4 +187,25 @@ pub fn clear_annotations(app: &AppHandle, state: &Arc<AppState>) {
     }
     close_overlay_window(app);
     let _ = app.emit_to("main", "sage:annotations", Vec::<Annotation>::new());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_hidpi_and_skips_off_primary_bounds() {
+        assert_eq!(
+            map_bounds_to_primary([150, 300, 300, 150], 1.5, [0, 0], [1920, 1080]),
+            Some((100.0, 200.0, 200.0, 100.0))
+        );
+        assert_eq!(
+            map_bounds_to_primary([-1000, 100, 200, 80], 1.0, [0, 0], [1920, 1080]),
+            None
+        );
+        assert_eq!(
+            map_bounds_to_primary([1820, 100, 300, 80], 1.0, [0, 0], [1920, 1080]),
+            Some((1820.0, 100.0, 100.0, 80.0))
+        );
+    }
 }

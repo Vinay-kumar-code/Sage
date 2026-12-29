@@ -68,10 +68,23 @@ The web build and `svelte-check` verify compilation and types. They do not exerc
 
 All 32 entries currently open `ms-settings:` URIs via `rundll32 url.dll,FileProtocolHandler`; native Win32 read/write/rollback adapters are not yet implemented.
 
-## 6. Known Open Items & Cleanups
+## 6. Computer Use Benchmark Checklist (Windows 11)
+
+Run `scripts/benchmark-cua.ps1` in PowerShell on Windows 11 x64 to capture automated crate test timings and produce a JSON template (`sage-cua-benchmark.json`) for recording manual side-by-side latency, completion, and misclick rates across:
+- App launch and focus
+- Windows Settings navigation by accessible name
+- Browser document search (`page=true`) with `expect` verification
+- Editable form fill with `ValuePattern` verification
+- Physical mouse takeover interruption during `Guided` motion
+- Gemini Live voice interruption cancelling a queued tool batch
+- Detail-crop (`inspect_screen(crop=...)`) frame-coordinate click
+
+*(No Windows 11 side-by-side timings versus OpenAI Skydive have been measured in Linux CI.)*
+
+## 7. Known Open Items & Cleanups
 
 - **Per-window Tauri capabilities**: Splitting `capabilities/default.json` would apply least-privilege to `overlay-*`, `widget-*`, `timer-*`, and `compact-*`.
-- **CUA hardening**: Wiring live `frame_age_ms`, browser field inspection and UI Automation would align runtime behavior closer to `SAGE.md`.
+- **Multi-monitor overlay**: `overlay-primary` currently renders on the primary display only; controls on secondary displays report bounds and `overlayDrawn: false`.
 - **Eye-care persistence & power hooks**: Persisting `active_elapsed_secs` and handling `WM_WTSSESSION_CHANGE` / OS sleep events.
 - **Unwired UI/settings**: `follow_windows_accent`, `audit_retention_days`, `AudioMeter`/`ResourceGraph` widget renderers, `named_layouts` load/delete commands.
 - **Verification**: No formal test-evidence records exist in-repo for `SAGE.md`'s Jarvis parity checklist.

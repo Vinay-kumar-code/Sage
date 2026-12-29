@@ -1873,16 +1873,91 @@ pub fn cua_focus_window(
 }
 
 #[tauri::command]
-pub fn cua_execute(
+pub async fn cua_execute(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     action: sage_cua::CuaAction,
-) -> sage_cua::CuaExecutionResult {
-    let res = state
-        .cua
-        .lock()
-        .expect("cua lock")
-        .execute_action(&action, 0, false);
+) -> Result<sage_cua::CuaExecutionResult, String> {
+    let speed = state.settings.lock().unwrap().cursor_speed;
+    let token = state.cancel_token.lock().unwrap().clone();
+    let state_bg = Arc::clone(state.inner());
+    let action_bg = action.clone();
+    let is_text_entry = matches!(action, sage_cua::CuaAction::TypeText { .. });
+    let audit_action = match &action {
+        sage_cua::CuaAction::FindControl { .. } => "find_control",
+        sage_cua::CuaAction::ReadValue { .. } => "read_value",
+        sage_cua::CuaAction::Highlight { .. } => "highlight",
+        sage_cua::CuaAction::WaitFor { .. } => "wait_for",
+        sage_cua::CuaAction::FocusWindow { .. } => "focus_window",
+        sage_cua::CuaAction::Move { .. } => "move",
+        sage_cua::CuaAction::Click { .. } => "click",
+        sage_cua::CuaAction::Scroll { .. } => "scroll",
+        sage_cua::CuaAction::Drag { .. } => "drag",
+        sage_cua::CuaAction::TypeText { .. } => "type_text",
+        sage_cua::CuaAction::PressKeys { .. } => "press_keys",
+        sage_cua::CuaAction::Invoke { .. } => "invoke",
+    };
+    let res = tokio::task::spawn_blocking(move || {
+        let watch = match sage_cua::takeover::Watch::begin() {
+            Ok(w) => w,
+            Err(err) => {
+                let m = sage_windows::get_screen_metrics();
+                let (fg_title, fg_proc) = sage_windows::get_active_window_summary();
+                return sage_cua::CuaExecutionResult {
+                    ok: false,
+                    outcome: "blocked".into(),
+                    summary: err,
+                    foreground_window: fg_title,
+                    foreground_process: fg_proc,
+                    cursor_x: m.cursor_x,
+                    cursor_y: m.cursor_y,
+                };
+            }
+        };
+        let is_sensitive = if is_text_entry {
+            match sage_cua::access::password_focused() {
+                Ok(flag) => flag,
+                Err(err) => {
+                    let m = sage_windows::get_screen_metrics();
+                    let (fg_title, fg_proc) = sage_windows::get_active_window_summary();
+                    return sage_cua::CuaExecutionResult {
+                        ok: false,
+                        outcome: "blocked".into(),
+                        summary: err,
+                        foreground_window: fg_title,
+                        foreground_process: fg_proc,
+                        cursor_x: m.cursor_x,
+                        cursor_y: m.cursor_y,
+                    };
+                }
+            }
+        } else {
+            false
+        };
+        let active = || !token.is_cancelled() && watch.active();
+        state_bg.cua.lock().unwrap().execute_guarded(
+            &action_bg,
+            0,
+            is_sensitive,
+            &sage_cua::Motion {
+                speed,
+                active: &active,
+            },
+        )
+    })
+    .await
+    .unwrap_or_else(|e| {
+        let m = sage_windows::get_screen_metrics();
+        sage_cua::CuaExecutionResult {
+            ok: false,
+            outcome: "failed".into(),
+            summary: format!("Desktop action task failed: {e}"),
+            foreground_window: None,
+            foreground_process: None,
+            cursor_x: m.cursor_x,
+            cursor_y: m.cursor_y,
+        }
+    });
     if let sage_cua::CuaAction::Highlight { ref label, .. } = action {
         if res.ok {
             let m = sage_windows::get_screen_metrics();
@@ -1934,14 +2009,14 @@ pub fn cua_execute(
         session_id: Some(state.active_session_id.lock().unwrap().clone()),
         timestamp: Utc::now(),
         source: "cua".into(),
-        action: format!("{action:?}").chars().take(40).collect(),
+        action: audit_action.into(),
         decision: decision_label.into(),
         duration_ms: 0,
         status: if res.ok { "ok".into() } else { res.outcome.clone() },
         summary: res.summary.clone(),
     });
     let _ = app.emit("sage:state-changed", ());
-    res
+    Ok(res)
 }
 
 #[tauri::command]
@@ -2119,21 +2194,27 @@ pub async fn live_send_video(
     {
         return Ok(());
     }
-    let maybe_tx = state
-        .live
-        .lock()
-        .expect("live lock")
-        .as_ref()
-        .map(|h| h.tx.clone());
-    let Some(tx) = maybe_tx else {
-        return Err("Start Gemini Live before sharing your screen.".to_string());
-    };
-    tx.try_send(LiveOutgoing::Video {
-        data,
-        mime_type: mime_type.unwrap_or_else(|| "image/jpeg".to_string()),
-        cancel: None,
-    })
-    .map_err(|_| "Video frame dropped or Gemini Live session closed.".to_string())
+    let live=state.live.lock().unwrap().clone().ok_or("Start Gemini Live first.")?;
+    let mut gate=live.vision.gate.lock().await;
+    if gate.is_some_and(|t| t.elapsed()<std::time::Duration::from_secs(1)){return Ok(())}
+    if !state.share.lock().unwrap().active || state.settings.lock().unwrap().providers.local_only || state.is_eye_care_blackout(){return Err("Capture stopped.".into())}
+    let (sent,ack)=tokio::sync::oneshot::channel();
+    let live_cancel=live.cancel.clone();
+    live.tx.try_send(LiveOutgoing::Video {
+        data, mime_type:mime_type.unwrap_or_else(||"image/jpeg".to_string()),
+        sent:Some(sent),cancel:Some(live.cancel),
+    }).map_err(|_|"Video frame dropped.")?;
+    tokio::select!{
+        biased;
+        _=live_cancel.cancelled()=>return Err("Video stopped.".into()),
+        res=tokio::time::timeout(std::time::Duration::from_secs(8),ack)=>match res{
+            Ok(Ok(()))=>{},
+            _=>return Err("Video stopped.".into()),
+        }
+    }
+    *gate=Some(std::time::Instant::now());
+    *live.vision.latest.lock().unwrap()=None;
+    Ok(())
 }
 
 #[tauri::command]
