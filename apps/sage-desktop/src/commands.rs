@@ -2024,8 +2024,10 @@ pub fn clear_memories(state: State<'_, Arc<AppState>>, workspace: String) -> Res
 pub async fn test_provider(
     state: State<'_, Arc<AppState>>,
     provider: String,
+    voice: Option<sage_core::VoiceSettings>,
 ) -> Result<ConnectionTestResult, String> {
     let settings = state.settings.lock().expect("settings lock").clone();
+    let effective_voice = voice.unwrap_or(settings.voice);
     match provider.as_str() {
         "gemini_live" => {
             let key = state.store.get_secret("GEMINI_API_KEY").unwrap_or_default();
@@ -2033,7 +2035,18 @@ pub async fn test_provider(
                 &key,
                 &settings.providers.gemini_live_model,
                 &settings.providers.gemini_live_api_version,
-                &settings.voice.voice_name,
+                &effective_voice.voice_name,
+                settings.providers.local_only,
+            )
+            .await
+            .map_err(|e| e.to_string())
+        }
+        "gemini_dictation" | "gemini_translation" => {
+            let key = state.store.get_secret("GEMINI_API_KEY").unwrap_or_default();
+            sage_models::test_dictation_connection(
+                &key,
+                &effective_voice,
+                provider == "gemini_translation",
                 settings.providers.local_only,
             )
             .await

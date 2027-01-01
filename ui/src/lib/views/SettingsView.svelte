@@ -25,6 +25,25 @@
   let micTestLevel = $state(0);
   let micTestMsg = $state('');
   let micStopFn: (() => void) | null = null;
+  let speechTestMsg = $state('');
+  let speechTesting = $state(false);
+  async function testSpeechModel(provider: 'gemini_dictation' | 'gemini_translation') {
+    if (speechTesting) return;
+    speechTesting = true;
+    const label = provider === 'gemini_dictation' ? 'transcription' : 'translation';
+    speechTestMsg = `Testing ${label} handshake…`;
+    try {
+      const r = await invokeCmd<{ message: string }>('test_provider', {
+        provider,
+        voice: settings.voice
+      });
+      speechTestMsg = r.message;
+    } catch (e) {
+      speechTestMsg = String(e);
+    } finally {
+      speechTesting = false;
+    }
+  }
   async function devices() {
     try { inputs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'audioinput' && d.deviceId); }
     catch { inputs = []; }
@@ -540,7 +559,19 @@
         </div>
         {#if micTesting || micTestLevel > 0}<meter min="0" max="1" value={micTestLevel} style="width:100%;" aria-label="Microphone test level"></meter>{/if}
         {#if micTestMsg}<div class="subtle">{micTestMsg}</div>{/if}
-        <label class="field">Transcription<input class="input mono" bind:value={settings.voice.dictationModel}/></label>
+        <label class="field">Transcription<input class="input mono" bind:value={settings.voice.dictationModel} placeholder="gemini-transcribe-live-1"/></label>
+        <div class="row-wrap" style="gap:6px;">
+          <button
+            type="button"
+            class={['btn btn-sm btn-pill', { 'btn-primary': settings.voice.dictationModel === 'gemini-transcribe-live-1' }]}
+            onclick={() => (settings.voice.dictationModel = 'gemini-transcribe-live-1')}
+          >gemini-transcribe-live-1</button>
+          <button
+            type="button"
+            class={['btn btn-sm btn-pill', { 'btn-primary': settings.voice.dictationModel === 'gemini-3.5-transcribe-live' }]}
+            onclick={() => (settings.voice.dictationModel = 'gemini-3.5-transcribe-live')}
+          >gemini-3.5-transcribe-live</button>
+        </div>
         <label class="field">Translation<input class="input mono" bind:value={settings.voice.translationModel} placeholder="gemini-4-live-translate"/></label>
         <div class="row-wrap" style="gap:6px;">
           <button
@@ -554,7 +585,22 @@
             onclick={() => (settings.voice.translationModel = 'gemini-3.5-live-translate-preview')}
           >gemini-3.5-live-translate-preview</button>
         </div>
-        <div class="subtle">Live Translate connects over v1beta (v1alpha fallback) using audio output with live text transcripts. Spoken language hints, vocabulary, and filler-word settings apply to Dictation only.</div>
+        <div class="row-wrap" style="gap:6px;">
+          <button
+            type="button"
+            class="btn btn-sm btn-pill"
+            disabled={speechTesting || settings.providers.localOnly}
+            onclick={() => testSpeechModel('gemini_dictation')}
+          >Test transcription</button>
+          <button
+            type="button"
+            class="btn btn-sm btn-pill"
+            disabled={speechTesting || settings.providers.localOnly}
+            onclick={() => testSpeechModel('gemini_translation')}
+          >Test translation</button>
+        </div>
+        {#if speechTestMsg}<div class="subtle" role="status">{speechTestMsg}</div>{/if}
+        <div class="subtle">Dictation defaults to gemini-transcribe-live-1 (with fallback to gemini-3.5-transcribe-live if unavailable). Both workflows connect over v1beta (v1alpha fallback) and simplify unsupported setup fields automatically. Spoken language hints, vocabulary, and filler-word settings apply to Dictation only.</div>
       </div>
     </details>
   </section>

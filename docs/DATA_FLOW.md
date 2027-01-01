@@ -46,9 +46,9 @@ sequenceDiagram
 
 ## 2. Dictation & Live Translation Pipeline
 
-Dictation (`Ctrl+Alt+D`) and Translation (`Ctrl+Alt+T`) use dedicated **tool-free** Gemini Live sessions (`v1beta` → `v1alpha`, no retry on timeout):
-- **Dictation**: `dictation_model` (default `gemini-3.5-transcribe-live`), `responseModalities: ["TEXT"]`, `inputAudioTranscription` with language hints, `SMART`/`VERBATIM`, custom vocabulary.
-- **Translation**: `translation_model` (default `gemini-4-live-translate`), `responseModalities: ["AUDIO"]`, `translationConfig: { targetLanguageCode, echoTargetLanguage: false }`, empty `inputAudioTranscription: {}` & `outputAudioTranscription: {}` (incoming audio chunks ignored; text streamed from transcriptions).
+Dictation (`Ctrl+Alt+D`) and Translation (`Ctrl+Alt+T`) use dedicated **tool-free** Gemini Live sessions (`v1beta` → `v1alpha`, no retry on timeout or auth errors):
+- **Dictation**: `dictation_model` (default `gemini-transcribe-live-1`, fallback preset `gemini-3.5-transcribe-live` on model-not-found/unsupported), `responseModalities: ["TEXT"]`, `inputAudioTranscription` omitting empty `languageCodes`/`customVocabulary` (capped at 1,000 terms), `SMART`/`VERBATIM`, with field-rejection fallback (`dictation_no_mode` → `dictation_minimal`) and `modelTurn.parts[].text` fallback.
+- **Translation**: `translation_model` (default `gemini-4-live-translate`), `responseModalities: ["AUDIO"]`, `translationConfig: { targetLanguageCode, echoTargetLanguage: false }`, empty `inputAudioTranscription: {}` & `outputAudioTranscription: {}` (with `translate_minimal` fallback dropping `inputAudioTranscription` if rejected; incoming audio chunks ignored, text streamed from transcriptions).
 
 ```mermaid
 flowchart TD
@@ -59,8 +59,8 @@ flowchart TD
     Stream --> Dedup["SpeechGate (16 kHz energy) + Transcript dedup (Unicode/Indic-safe)"]
     Dedup --> Pill["Emit live preview to compact pill"]
     Dedup --> Done{"Second press or silence_ms > 0?"}
-    Done -- "Yes" --> Drain["Require gate.heard(); send tail silence (11x100 ms translate / 1 dictation) + audioStreamEnd"]
-    Drain --> Wait["Drain remaining events (<= 7.1 s translate / 2.5 s dictation)"]
+    Done -- "Yes" --> Drain["Require gate.heard(); send tail silence (11x100 ms translate / 4x100 ms dictation) + audioStreamEnd"]
+    Drain --> Wait["Drain remaining events (<= 8 s translate / 5 s dictation; early exit on turnComplete)"]
     Wait --> Mod["Wait modifiers released (<= 1200 ms); verify target unchanged; Esc if menu mode"]
     Mod --> Insert{"paste_multiline && (>240 chars or newline/tab)?"}
     Insert -- "Yes" --> Paste["Clipboard write + read-back + Ctrl+V scan codes (+650 ms restore if unchanged)"]

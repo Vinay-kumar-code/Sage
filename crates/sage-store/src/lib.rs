@@ -362,6 +362,9 @@ impl SageStore {
     }
 
     pub fn load_settings(&self) -> Result<AppSettings, StoreError> {
+        let mut migrated_dictation_model = false;
+        let migration_key = "migration:dictation_model_v2";
+        let already_migrated = self.get_kv(migration_key)?.is_some();
         let mut settings = match self.get_kv("app_settings")? {
             Some(json) => {
                 // Gracefully migrate legacy v0.1.0 settings that referenced removed text models.
@@ -382,6 +385,36 @@ impl SageStore {
                     }
                     if prov.get("geminiLiveApiVersion").is_none() {
                         prov.insert("geminiLiveApiVersion".to_string(), serde_json::json!("auto"));
+                    }
+                }
+                if let Some(voice) = val.get_mut("voice").and_then(|v| v.as_object_mut()) {
+                    let dict_model = voice
+                        .get("dictationModel")
+                        .and_then(|m| m.as_str())
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if dict_model.is_empty() {
+                        voice.insert(
+                            "dictationModel".to_string(),
+                            serde_json::json!(sage_core::DEFAULT_DICTATION_MODEL),
+                        );
+                    } else if !already_migrated && dict_model == "gemini-3.5-transcribe-live" {
+                        voice.insert(
+                            "dictationModel".to_string(),
+                            serde_json::json!(sage_core::DEFAULT_DICTATION_MODEL),
+                        );
+                        migrated_dictation_model = true;
+                    }
+                    let tr_empty = voice
+                        .get("translationModel")
+                        .and_then(|m| m.as_str())
+                        .map(|m| m.trim().is_empty())
+                        .unwrap_or(true);
+                    if tr_empty {
+                        voice.insert(
+                            "translationModel".to_string(),
+                            serde_json::json!(sage_core::DEFAULT_TRANSLATION_MODEL),
+                        );
                     }
                 }
                 // Only migrate the old default once. A newly chosen Alt+J is intentional.
@@ -440,6 +473,12 @@ impl SageStore {
         settings.providers.local_only |= Self::offline_required();
         settings.focus.eye_care_interval_secs = settings.focus.eye_care_interval_secs.max(60);
         settings.focus.eye_care_break_secs = settings.focus.eye_care_break_secs.max(5);
+        if migrated_dictation_model {
+            self.save_settings(&settings)?;
+        }
+        if !already_migrated {
+            self.set_kv(migration_key, "1")?;
+        }
         Ok(settings)
     }
 
@@ -1464,5 +1503,32 @@ mod tests {
         assert_eq!(store.list_dictations(None, 50).unwrap().len(), 1);
         store.clear_dictations().unwrap();
         assert_eq!(store.dictation_stats().unwrap().total_records, 0);
+    }
+
+    #[test]
+    fn migrates_legacy_dictation_model_once_and_fills_blank_models() {
+        let store = SageStore::open_in_memory().unwrap();
+        let mut legacy = AppSettings::default();
+        legacy.voice.dictation_model = "gemini-3.5-transcribe-live".into();
+        legacy.voice.translation_model = "  ".into();
+        store.save_settings(&legacy).unwrap();
+        let migrated = store.load_settings().unwrap();
+        assert_eq!(migrated.voice.dictation_model, sage_core::DEFAULT_DICTATION_MODEL);
+        assert_eq!(migrated.voice.translation_model, sage_core::DEFAULT_TRANSLATION_MODEL);
+
+        // User explicitly opting back into gemini-3.5-transcribe-live must be preserved.
+        let mut custom = migrated;
+        custom.voice.dictation_model = "gemini-3.5-transcribe-live".into();
+        store.save_settings(&custom).unwrap();
+        let reloaded = store.load_settings().unwrap();
+        assert_eq!(reloaded.voice.dictation_model, "gemini-3.5-transcribe-live");
+
+        // Blank dictationModel still falls back to the dedicated default.
+        custom.voice.dictation_model = "  ".into();
+        store.save_settings(&custom).unwrap();
+        assert_eq!(
+            store.load_settings().unwrap().voice.dictation_model,
+            sage_core::DEFAULT_DICTATION_MODEL
+        );
     }
 }

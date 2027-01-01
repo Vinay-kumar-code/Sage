@@ -397,21 +397,41 @@ impl Transcript {
         } else {
             ("inputTranscription", "interimInputTranscription")
         };
-        if translate {
-            if let Some(parts) = content["modelTurn"]["parts"].as_array() {
-                for p in parts.iter().filter(|p| p["thought"] != true) {
-                    let txt = p["text"].as_str().unwrap_or_default();
-                    if !txt.is_empty() {
-                        if let Some(cut) = suffix_prefix_overlap_bytes(&self.fallback, txt) {
-                            self.fallback.push_str(&txt[cut..]);
-                        } else if !self.fallback.trim().is_empty()
-                            && txt.trim().starts_with(self.fallback.trim())
-                        {
-                            self.fallback = txt.to_string();
+        if let Some(parts) = content["modelTurn"]["parts"].as_array() {
+            for p in parts.iter().filter(|p| p["thought"] != true) {
+                let txt = p["text"].as_str().unwrap_or_default();
+                if txt.is_empty() {
+                    continue;
+                }
+                let trimmed = txt.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let fb_words = tokenize_words(&self.fallback);
+                let txt_words = tokenize_words(trimmed);
+                if !fb_words.is_empty() && has_similar_prefix(&fb_words, &txt_words) {
+                    self.fallback = trimmed.to_string();
+                } else if !fb_words.is_empty()
+                    && txt_words.len() >= 3
+                    && txt_words.len() <= fb_words.len()
+                    && has_similar_prefix(&txt_words, &fb_words)
+                {
+                    continue;
+                } else if let Some(cut) = suffix_prefix_overlap_bytes(&self.fallback, txt) {
+                    let tail = &txt[cut..];
+                    if !tail.trim().is_empty() {
+                        if translate {
+                            self.fallback.push_str(tail);
                         } else {
-                            self.fallback.push_str(txt);
+                            append_spaced(&mut self.fallback, tail.trim_start(), false);
                         }
                     }
+                } else if !self.fallback.trim().is_empty()
+                    && trimmed.starts_with(self.fallback.trim())
+                {
+                    self.fallback = txt.to_string();
+                } else {
+                    append_spaced(&mut self.fallback, txt, translate);
                 }
             }
         }
@@ -587,5 +607,43 @@ mod dictation_tests {
         overlap.update(&json!({"outputTranscription": {"text": "Please open the settings page"}}), true);
         overlap.update(&json!({"outputTranscription": {"text": "the settings page and save."}}), true);
         assert_eq!(overlap.text(), "Please open the settings page and save.");
+    }
+
+    #[test]
+    fn dictation_accepts_model_turn_text_fallback_with_spacing_and_dedup() {
+        let mut t = Transcript::default();
+        t.update(
+            &json!({
+                "modelTurn": {
+                    "parts": [
+                        {"text": "internal reasoning", "thought": true},
+                        {"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": "AAAA"}},
+                        {"text": "Open the settings"}
+                    ]
+                }
+            }),
+            false,
+        );
+        t.update(
+            &json!({"modelTurn": {"parts": [{"text": "page now."}]}}),
+            false,
+        );
+        // Repeated cumulative chunk must not duplicate.
+        t.update(
+            &json!({"modelTurn": {"parts": [{"text": "Open the settings page now."}]}}),
+            false,
+        );
+        assert_eq!(t.text(), "Open the settings page now.");
+
+        // If inputTranscription is present, it takes precedence over modelTurn fallback.
+        let mut both = Transcript::default();
+        both.update(
+            &json!({
+                "inputTranscription": {"text": "Hello world."},
+                "modelTurn": {"parts": [{"text": "Hello world."}]}
+            }),
+            false,
+        );
+        assert_eq!(both.text(), "Hello world.");
     }
 }

@@ -308,6 +308,31 @@ async fn record(
         s = sage_models::connect_dictation(key, voice) => s.map_err(|e| e.to_string())?
     };
     let translate = !voice.translate_to.trim().is_empty();
+    let requested_model = sage_models::normalize_model_with_default(
+        if translate {
+            &voice.translation_model
+        } else {
+            &voice.dictation_model
+        },
+        if translate {
+            sage_models::DEFAULT_TRANSLATION_MODEL
+        } else {
+            sage_models::DEFAULT_DICTATION_MODEL
+        },
+    );
+    let expected_mode = if translate { "translate" } else { "dictation" };
+    if !session.model.eq_ignore_ascii_case(&requested_model)
+        || session.setup_mode != expected_mode
+    {
+        let _ = app.emit_to(
+            "main",
+            "sage:notice",
+            format!(
+                "Using {} via {} ({}).",
+                session.model, session.api_version, session.setup_mode
+            ),
+        );
+    }
     let (mut sink, mut stream) = session.ws.split();
     let mut gate = SpeechGate::default();
     let mut transcript = Transcript::default();
@@ -348,8 +373,9 @@ async fn record(
                 if !gate.heard() { return Err("No speech detected".into()) }
                 emit_chime(app, voice.chime_enabled, "dict_stop");
                 status(app, state, bar_mode, "processing", &preview, "Finishing…");
-                tail = if translate { 11 } else { 1 };
-                deadline = Instant::now() + Duration::from_millis(if translate { 7100 } else { 2500 });
+                tail = if translate { 11 } else { 4 };
+                next = Instant::now();
+                deadline = Instant::now() + Duration::from_millis(if translate { 8000 } else { 5000 });
                 continue;
             }
             _ = tokio::time::sleep_until(next), if tail > 0 => {
@@ -374,7 +400,10 @@ async fn record(
                     Some(Ok(Message::Ping(p))) => { sink.send(Message::Pong(p)).await.map_err(|e| e.to_string())?; continue; }
                     Some(Ok(Message::Pong(_))) => continue,
                     Some(Ok(Message::Close(frame))) => {
-                        if finishing && tail == 0 {
+                        let normal_close = frame.as_ref().is_none_or(|f| {
+                            f.code == tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Normal
+                        });
+                        if finishing && tail == 0 && (normal_close || !transcript.text().trim().is_empty()) {
                             break;
                         }
                         let detail = frame
@@ -398,6 +427,8 @@ async fn record(
                     return Err("Session expired (goAway). No text inserted.".into());
                 }
                 let content = &v["serverContent"];
+                let turn_done = content["turnComplete"].as_bool() == Some(true)
+                    || content["generationComplete"].as_bool() == Some(true);
                 let updated = transcript.update(content, translate);
                 if gate.heard() && updated != preview {
                     preview = updated;
@@ -407,8 +438,17 @@ async fn record(
                         bar_mode,
                         if finishing { "processing" } else { "listening" },
                         &preview,
-                        if translate { "Translating" } else { "Dictating" },
+                        if finishing {
+                            "Finishing…"
+                        } else if translate {
+                            "Translating"
+                        } else {
+                            "Dictating"
+                        },
                     );
+                }
+                if finishing && tail == 0 && turn_done && !transcript.text().trim().is_empty() {
+                    break;
                 }
                 if transcript.text().len() > 64000 {
                     return Err("Dictation too long".into());

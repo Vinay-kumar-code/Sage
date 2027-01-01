@@ -57,7 +57,7 @@ For a question outside the local commands, start a Live session first. Sage can 
 3. In **Settings → Voice & dictation → Microphone and model IDs**, choose the input device and test its level. Save the voice settings.
 4. Press `Ctrl+Alt+J` and wait for the connection. Ask a question, then press the same shortcut to end the session.
 
-Voice, dictation and translation use separate model settings. The defaults in the app are `gemini-4-live`, `gemini-3.5-transcribe-live` and `gemini-4-live-translate` respectively. The translation picker also offers `gemini-3.5-live-translate-preview`. Availability depends on your provider account. Testing voice alone does not test the two transcription workflows.
+Voice, dictation and translation use separate model settings. The defaults in the app are `gemini-4-live`, `gemini-transcribe-live-1` and `gemini-4-live-translate` respectively. The pickers also offer `gemini-3.5-transcribe-live` (legacy dictation) and `gemini-3.5-live-translate-preview`. Availability depends on your provider account; use **Test transcription** and **Test translation** in Settings to check each handshake directly.
 
 ### Dictate or translate into another app
 

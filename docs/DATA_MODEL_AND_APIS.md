@@ -107,7 +107,7 @@ erDiagram
 - `idx_audit_session` on `tool_audit_log(session_id, timestamp DESC)` + `trim_tool_audit` trigger keeping latest **500** rows.
 - `idx_dictations_created_at` on `dictations(created_at DESC)` + `trim_dictations` trigger keeping latest **500** rows.
 - **Conditional migrations**: adds `session_id` to `tool_audit_log` if absent; migrates legacy `audit_log` (latest 500 rows) once and renames to `legacy_audit_log`.
-- **Settings migration**: forces legacy `activeRoute != "gemini_live"` → `"gemini_live"`, fills empty `geminiLiveModel` with `"gemini-4-live"`, sets missing `geminiLiveApiVersion` to `"auto"`, and migrates `Alt+J` → `Ctrl+Alt+J` once when `dictation` binding was absent.
+- **Settings migration**: forces legacy `activeRoute != "gemini_live"` → `"gemini_live"`, fills empty `geminiLiveModel` with `"gemini-4-live"`, sets missing `geminiLiveApiVersion` to `"auto"`, fills empty `dictationModel`/`translationModel` with `"gemini-transcribe-live-1"`/`"gemini-4-live-translate"`, migrates the legacy `"gemini-3.5-transcribe-live"` default once via `migration:dictation_model_v2`, and migrates `Alt+J` → `Ctrl+Alt+J` once when `dictation` binding was absent.
 - **Vault (`sage-store`)**: `MANAGED_KEYS = ["GEMINI_API_KEY", "HERMES_API_KEY"]` (plus arbitrary secret refs for MCP). Uses Windows Credential Manager (`keyring` service `"dev.sage.desktop"`) with env-var fallback on Windows, and an in-memory `FALLBACK_VAULT` + env fallback on non-Windows.
 
 ## 2. Live Tool Catalog (53 Built-In + Dynamic MCP)

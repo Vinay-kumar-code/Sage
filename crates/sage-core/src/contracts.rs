@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 use uuid::Uuid;
 
 pub const DEFAULT_ACCENT: &str = "#58B994";
+pub const DEFAULT_DICTATION_MODEL: &str = "gemini-transcribe-live-1";
+pub const DEFAULT_TRANSLATION_MODEL: &str = "gemini-4-live-translate";
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -220,8 +222,8 @@ impl Default for VoiceSettings {
         Self {
             enabled: true,
             wake_word_enabled: false,
-            dictation_model: "gemini-3.5-transcribe-live".into(),
-            translation_model: "gemini-4-live-translate".into(),
+            dictation_model: DEFAULT_DICTATION_MODEL.into(),
+            translation_model: DEFAULT_TRANSLATION_MODEL.into(),
             translate_to: String::new(),
             dictation_languages: vec![],
             vocabulary: vec![],
